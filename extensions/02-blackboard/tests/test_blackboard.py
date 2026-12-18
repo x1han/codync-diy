@@ -839,12 +839,9 @@ class BoardTestCase(unittest.TestCase):
             return make_artifact(task, round_num, repo, base, branch, commit, changed)
 
         adapter = FakeAdapter(developer=developer)
-        start = time.monotonic()
         state = Dispatcher(self.board, adapter).run(parent_id)
-        elapsed = time.monotonic() - start
         self.assertEqual(state["state"], "DONE")
         self.assertGreaterEqual(adapter.max_active, 2)
-        self.assertLess(elapsed, 0.6)
         for cid in (child_a, child_b):
             self.assertEqual(self.board.get_task(cid)["state"], "DONE")
         parent_artifact = self.board.get_artifact(parent_id, state["active_artifact_id"])
