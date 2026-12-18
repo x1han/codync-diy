@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-blackboard:schema:history-event:1.0.0",
+  "title": "Board History Event",
+  "description": "One line of tasks/<task_id>/history.jsonl, the sole authoritative append-only log. Each event embeds the post-transition state snapshot and a SHA-256 hash chain (prev_hash -> entry_hash).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "seq",
+    "event",
+    "from_state",
+    "to_state",
+    "round",
+    "failed_rounds",
+    "at",
+    "payload",
+    "state",
+    "prev_hash",
+    "entry_hash"
+  ],
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "event": {
+      "enum": [
+        "CREATE",
+        "SPEC_UPDATED",
+        "DISPATCH",
+        "SUBMIT_ARTIFACT",
+        "GATE_PASS",
+        "GATE_FAIL",
+        "GATE_UNDECIDABLE",
+        "VERIFY_PASS",
+        "VERIFY_FAIL",
+        "VERIFY_UNDECIDABLE",
+        "ESCALATE",
+        "NOTIFY_ACK",
+        "CHILD_BLOCKED"
+      ]
+    },
+    "from_state": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/stateName"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "to_state": {
+      "$ref": "#/$defs/stateName"
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failed_rounds": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "payload": {
+      "type": "object"
+    },
+    "state": {
+      "$ref": "urn:agent-blackboard:schema:state:1.0.0"
+    },
+    "prev_hash": {
+      "$ref": "#/$defs/sha256"
+    },
+    "entry_hash": {
+      "$ref": "#/$defs/sha256"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "stateName": {
+      "type": "string",
+      "enum": [
+        "SPEC_READY",
+        "IN_PROGRESS",
+        "GATE_CHECKING",
+        "VERIFYING",
+        "DONE",
+        "BLOCKED_FOR_HUMAN"
+      ]
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    }
+  }
+}

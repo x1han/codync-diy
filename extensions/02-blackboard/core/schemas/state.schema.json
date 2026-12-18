@@ -1,0 +1,240 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-blackboard:schema:state:1.0.0",
+  "title": "Board Task State",
+  "description": "Materialized task state snapshot stored in state.json (inside an envelope with seq and history_head_hash) and inside every history event. It is rebuildable from history.jsonl.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "task_id",
+    "state",
+    "seq",
+    "round",
+    "failed_rounds",
+    "max_failed_rounds",
+    "spec_sha256",
+    "created_at",
+    "updated_at",
+    "round_started_at",
+    "active_attempt_id",
+    "active_artifact_id",
+    "active_artifact_sha256",
+    "last_verdict_id",
+    "last_verdict_sha256",
+    "finished_at",
+    "blocked_reason",
+    "notification",
+    "parent_task_id",
+    "child_task_ids"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "task_id": {
+      "$ref": "#/$defs/id"
+    },
+    "state": {
+      "$ref": "#/$defs/stateName"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failed_rounds": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "max_failed_rounds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10
+    },
+    "spec_sha256": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/sha256"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "created_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "updated_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "round_started_at": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "active_attempt_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/attemptId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "active_artifact_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "active_artifact_sha256": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/sha256"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "last_verdict_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "last_verdict_sha256": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/sha256"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "finished_at": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "blocked_reason": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "notification": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pending",
+            "event_id",
+            "state",
+            "created_at"
+          ],
+          "properties": {
+            "pending": {
+              "type": "boolean"
+            },
+            "event_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "state": {
+              "enum": [
+                "DONE",
+                "BLOCKED_FOR_HUMAN"
+              ]
+            },
+            "created_at": {
+              "$ref": "#/$defs/timestamp"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "parent_task_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "child_task_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/id"
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$"
+    },
+    "attemptId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "stateName": {
+      "type": "string",
+      "enum": [
+        "SPEC_READY",
+        "IN_PROGRESS",
+        "GATE_CHECKING",
+        "VERIFYING",
+        "DONE",
+        "BLOCKED_FOR_HUMAN"
+      ]
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    }
+  }
+}

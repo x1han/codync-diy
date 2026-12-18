@@ -1,6 +1,0 @@
-[submodule "modules/outreach"]
-	path = modules/outreach
-	url = https://github.com/x1han/codync-outreach.git
-[submodule "modules/blackboard"]
-	path = modules/blackboard
-	url = https://github.com/x1han/agent-blackboard.git

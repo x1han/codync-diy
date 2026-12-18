@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+.blackboard/
+.agent-blackboard/
 *.tmp
 *.log
 *.bak.*

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Install the Codync DIY umbrella stack.
+# Install the Codync DIY stack.
 #
 # 1. Print the compatibility matrix from compatibility.json.
-# 2. Unless --skip-outreach is given, run the pinned outreach module installer.
+# 2. Unless --skip-outreach is given, run the in-repo outreach extension installer.
 # 3. Register codync_outreach in Claude Code (~/.claude.json) for each explicit
 #    --claude-project and for existing bot workspaces under
 #    $CODYNC_HOME/bots/*/workspace.
@@ -14,7 +14,7 @@ CLAUDE_PROJECTS=()
 
 usage() {
   cat <<'USAGE'
-Install Codync DIY (compatibility summary, outreach module, Claude Code MCP
+Install Codync DIY (compatibility summary, outreach extension, Claude Code MCP
 registration).
 
 Usage: bash install-codync-diy.sh [options]
@@ -25,9 +25,9 @@ Options:
   --claude-project DIR   Register codync_outreach in Claude Code for DIR.
                          Repeatable. Existing bot workspaces under
                          $CODYNC_HOME/bots/*/workspace are also discovered.
-  --skip-outreach        Skip running the outreach module installer. Intended
-                         for isolated testing of the umbrella packaging layer;
-                         only the Claude Code registration is applied.
+  --skip-outreach        Skip running the outreach extension installer. Intended
+                         for isolated testing of the packaging layer; only the
+                         Claude Code registration is applied.
   -h, --help             Show this help and exit.
 
 Environment:
@@ -81,7 +81,7 @@ done
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPAT_JSON="$ROOT/compatibility.json"
 REGISTER_PY="$ROOT/ops/register-claude-mcp.py"
-OUTREACH_INSTALL="$ROOT/modules/outreach/extensions/01-outreach/ops/install-codync-outreach-mcp.sh"
+OUTREACH_INSTALL="$ROOT/extensions/01-outreach/ops/install-codync-outreach-mcp.sh"
 
 # Verify the repo root looks complete before doing anything.
 for required in "$COMPAT_JSON" "$REGISTER_PY" "$ROOT/registry.json"; do
@@ -137,11 +137,11 @@ def main(path):
     modules = data.get("modules", {})
     for module_id, details in modules.items():
         print(
-            "  module %s: pinned_tag=%s pinned_commit=%s"
+            "  module %s: version=%s path=%s"
             % (
                 module_id,
-                details.get("pinned_tag", "?"),
-                details.get("pinned_commit", "?"),
+                details.get("version", "?"),
+                details.get("path", "?"),
             )
         )
         for requirement in details.get("requirements", []):
@@ -156,21 +156,21 @@ PYEOF
 
 if [ "$SKIP_OUTREACH" -eq 0 ]; then
   if [ ! -f "$OUTREACH_INSTALL" ]; then
-    echo "  !! missing outreach module installer: $OUTREACH_INSTALL" >&2
-    echo "     run: git submodule update --init --recursive" >&2
+    echo "  !! missing outreach extension installer: $OUTREACH_INSTALL" >&2
+    echo "     checkout is missing the extension; re-clone the repo or run: git checkout -- extensions/01-outreach" >&2
     exit 1
   fi
-  echo "== Installing outreach module =="
+  echo "== Installing outreach extension =="
   outreach_args=()
   if [ "$ALLOW_DOWNGRADE" -eq 1 ]; then
     outreach_args+=(--allow-downgrade)
   fi
   if ! bash "$OUTREACH_INSTALL" "${outreach_args[@]}"; then
-    echo "  !! outreach module installer failed" >&2
+    echo "  !! outreach extension installer failed" >&2
     exit 1
   fi
 else
-  echo "== Skipping outreach module installer (--skip-outreach) =="
+  echo "== Skipping outreach extension installer (--skip-outreach) =="
 fi
 
 # Collect explicit project directories plus existing auto-discovered bot

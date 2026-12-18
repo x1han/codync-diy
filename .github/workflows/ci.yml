@@ -9,25 +9,84 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Install test dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip jsonschema
+
+      - name: Sanitization gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import os
+          import re
+          import sys
+
+          # The forbidden-token pattern is encoded so this workflow file
+          # itself never contains a literal token; the scan covers the whole
+          # repo including .github and only skips .git and __pycache__.
+          pattern = base64.b64decode(
+              "c0FJdHVybnxkZXZhbXzlhrDnrrHkuInljLp8XGJFdmVcYnxcYklyZW5cYnxcYk9yZW5cYnxcYktzaVxifFxiRmllblxifFxiU2llblxifFxiQm9cYg=="
+          ).decode("utf-8")
+          rx = re.compile(pattern)
+          bad = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
+              for name in files:
+                  path = os.path.join(root, name)
+                  try:
+                      data = open(path, "rb").read()
+                  except OSError:
+                      continue
+                  if b"\x00" in data:
+                      continue
+                  try:
+                      text = data.decode("utf-8")
+                  except UnicodeDecodeError:
+                      continue
+                  for lineno, line in enumerate(text.splitlines(), 1):
+                      if rx.search(line):
+                          rel = path.replace(os.sep, "/")
+                          bad.append("%s:%d: %s" % (rel, lineno, line[:160]))
+          if bad:
+              print("\n".join(bad))
+              print("::error::sanitization gate failed: internal names/paths found in public files")
+              sys.exit(1)
+          print("sanitization gate: clean")
+          PY
 
       - name: Compile Python files
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m py_compile \
-            ops/register-claude-mcp.py \
-            tests/test_codync_diy.py
+          python3 - <<'PY'
+          import py_compile
+          from pathlib import Path
+
+          files = sorted(
+              path
+              for path in Path(".").rglob("*.py")
+              if ".git" not in path.parts and "__pycache__" not in path.parts
+          )
+          for path in files:
+              py_compile.compile(str(path), doraise=True)
+          print(f"compiled {len(files)} python files")
+          PY
 
       - name: Check installer syntax
         shell: bash
         run: |
           set -euo pipefail
           bash -n install-codync-diy.sh
+          bash -n extensions/01-outreach/ops/install-codync-outreach-mcp.sh
+          bash -n extensions/01-outreach/tests/test-installer-migration.sh
 
       - name: Check UTF-8 no BOM and LF
         shell: bash
@@ -59,8 +118,56 @@ jobs:
           print("text hygiene: clean")
           PY
 
-      - name: Run tests
+      - name: Run root tests
         shell: bash
         run: |
           set -euo pipefail
           python3 -m unittest discover -s tests -v
+
+      - name: Run blackboard tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s extensions/02-blackboard/tests -v
+
+      - name: Run outreach tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 extensions/01-outreach/tests/test-outreach.py \
+            extensions/01-outreach/codync-outreach-mcp.py \
+            extensions/01-outreach/codync-outreach-deliver.py
+
+      - name: Run outreach installer migration test
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash extensions/01-outreach/tests/test-installer-migration.sh
+
+  mutation-blackboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run blackboard mutation harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 extensions/02-blackboard/tests/mutation-blackboard.py
+
+  mutation-outreach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run outreach mutation harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 extensions/01-outreach/mutation-outreach.py

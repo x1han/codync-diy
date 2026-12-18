@@ -7,7 +7,6 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.txt text eol=lf
-.gitmodules text eol=lf
 .gitignore text eol=lf
 .gitattributes text eol=lf
 install-codync-diy text eol=lf

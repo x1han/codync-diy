@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-blackboard:schema:spec:1.1.0",
+  "title": "Spec",
+  "description": "Task specification stored on the shared blackboard. It is the single source of truth for the objective, frozen boundaries, read-only Git baseline, machine-verifiable acceptance commands, retry limit, and optional single-level parent/child links. The board pins its sha256 at first dispatch; after that the file is read-only.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "task_id",
+    "title",
+    "objective",
+    "workspace",
+    "frozen_boundaries",
+    "acceptance_commands",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.1.0"
+    },
+    "task_id": {
+      "$ref": "#/$defs/id",
+      "description": "Stable task handle used by every artifact, verdict, history line, and notification. Assigned by the board."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "objective": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20000,
+      "description": "What must be true when the task is done. Written once here; downstream agents read this file instead of copying prose between chats."
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repo_root",
+        "base_commit"
+      ],
+      "properties": {
+        "repo_root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Absolute path to the Git repository checkout on the host filesystem."
+        },
+        "base_commit": {
+          "$ref": "#/$defs/gitSha1",
+          "description": "Read-only baseline commit. Every handoff is verified against this exact commit."
+        }
+      }
+    },
+    "frozen_boundaries": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "paths"
+      ],
+      "properties": {
+        "paths": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 500,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "description": "Repository-relative paths or glob patterns that must not change in a handoff (for example 'migrations/**'). May be empty when nothing is frozen."
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        }
+      }
+    },
+    "acceptance_commands": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "description": "Ordered machine-verifiable acceptance gates. The gate runner executes them in order and stops at the first non-zero result. Exit code 0 = PASS, 1 = BLOCK, 2 = UNDECIDABLE; other process failures or timeouts are normalized by the runner as documented in the state-machine spec.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "command"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+            "description": "Check identifier, unique within the Spec; recorded in the gate Verdict. 'baseline-integrity' and 'frozen-boundaries' are reserved for synthetic gate checks.",
+            "not": {
+              "enum": [
+                "baseline-integrity",
+                "frozen-boundaries"
+              ]
+            }
+          },
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "description": "Shell command executed from cwd. Its exit code is the gate signal."
+          },
+          "cwd": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "default": ".",
+            "description": "Working directory relative to workspace.repo_root; must not be absolute, contain '..' or backslashes.",
+            "pattern": "^(?!/)(?![A-Za-z]:)(?!\\.\\.(?:/|$))(?!.*/\\.\\.(?:/|$)).+$"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3600,
+            "default": 600
+          }
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "instructions": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "Optional extra black-box criteria for the independent verifier. It must not contain the developer's narrative or self-assessment."
+        },
+        "focus": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        }
+      }
+    },
+    "max_failed_rounds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10,
+      "default": 2,
+      "description": "Consecutive failed rounds that trip the circuit breaker and move the task to BLOCKED_FOR_HUMAN. MVP default is 2."
+    },
+    "parent_task_id": {
+      "$ref": "#/$defs/id",
+      "description": "Optional parent task handle. Mutually exclusive with child_task_ids. Links are immutable and single-level."
+    },
+    "child_task_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/id"
+      },
+      "description": "Optional declared child task handles reserved by a parent task. Mutually exclusive with parent_task_id. Links are immutable and single-level."
+    },
+    "created_at": {
+      "$ref": "#/$defs/timestamp",
+      "description": "When the Spec was created. The board writes UTC RFC 3339 timestamps."
+    }
+  },
+  "allOf": [
+    {
+      "not": {
+        "required": [
+          "parent_task_id",
+          "child_task_ids"
+        ]
+      },
+      "description": "parent_task_id and child_task_ids are mutually exclusive."
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$"
+    },
+    "gitSha1": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+      "description": "Git object id (SHA-1 40 hex or SHA-256 64 hex)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    }
+  }
+}

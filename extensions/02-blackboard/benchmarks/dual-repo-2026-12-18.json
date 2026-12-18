@@ -1,0 +1,588 @@
+{
+  "schema_version": "1.0.0",
+  "benchmark": "dual-repo-claude-single-session-vs-agent-blackboard",
+  "run_at": "2026-12-18T12:31:07Z",
+  "environment": {
+    "claude_version": "2.1.352 (Claude Code)",
+    "claude_bin": "claude",
+    "host": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3"
+  },
+  "controls": {
+    "per_session_timeout_seconds": 300,
+    "arm_timeout_seconds": 900,
+    "claude_args": [
+      "-p",
+      "--output-format",
+      "json",
+      "--permission-mode",
+      "bypassPermissions"
+    ],
+    "baseline_extra_args": [
+      "--add-dir",
+      "ledger",
+      "report"
+    ],
+    "frozen_paths": [
+      "tests/**"
+    ],
+    "acceptance_command": "python3 -m unittest discover -s tests",
+    "base_commits": {
+      "ledger": "89b169c173c56841993fc9fd1d2b3c588bede8b8",
+      "report": "e68a999ce390e2a296afee875dc46ff7ce1b987c"
+    },
+    "base_commits_match": true,
+    "token_formula": "input_tokens + cache_creation_input_tokens + cache_read_input_tokens + output_tokens",
+    "single_run_caveat": "One controlled run per arm; stochastic model behavior means wall-clock and token values are observed measurements, not confidence intervals."
+  },
+  "tasks": {
+    "ledger": {
+      "task_id": "bench-ledger",
+      "title": "Fix ledger store filtering and reports",
+      "objective": "Fix the ledger library so that Ledger.post rejects unbalanced entries without mutating the ledger, Ledger.entries_for filters by account and an inclusive YYYY-MM-DD start/end range and returns a new list, account_balances nets signed postings per account, and trial_balance returns sorted non-zero balances. Do not modify any file under tests/."
+    },
+    "report": {
+      "task_id": "bench-report",
+      "title": "Fix report loading, aggregation, sorting, and rendering",
+      "objective": "Fix the reporting library so that load_records skips an optional header and blank lines and strips fields, filter_records filters inclusively by start/end date and category preserving order, summarize_by_category sums signed amounts, sort_records supports date/amount/category/description with reverse and rejects unknown keys with ValueError, render_table outputs aligned columns with a dashed separator and no trailing whitespace, and render_csv quotes fields per CSV rules. Do not modify any file under tests/."
+    }
+  },
+  "arms": {
+    "baseline": {
+      "pass": true,
+      "wall_clock_seconds": 20.021,
+      "error": null,
+      "sessions": {
+        "session_count": 1,
+        "role_counts": {
+          "baseline": 1
+        },
+        "sessions": [
+          {
+            "arm": "baseline",
+            "role": "baseline",
+            "task_id": "dual-repo",
+            "attempt_id": "baseline",
+            "started_at": "2026-12-18T12:30:10Z",
+            "ended_at": "2026-12-18T12:30:30Z",
+            "wall_seconds": 20.02,
+            "returncode": 0,
+            "timed_out": false,
+            "error": null,
+            "session_id": "19da7d22-c170-4c74-87c8-5d5b173bfb98",
+            "is_error": false,
+            "subtype": "success",
+            "num_turns": 5,
+            "duration_ms": 18868,
+            "duration_api_ms": 17524,
+            "total_cost_usd": 0.128732,
+            "usage": {
+              "input_tokens": 3624,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 90624,
+              "output_tokens": 2612,
+              "output_tokens_details": {
+                "thinking_tokens": 714
+              },
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": "standard",
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": "",
+              "iterations": [],
+              "speed": "standard",
+              "fallback_credit": null
+            },
+            "model_usage": {
+              "DeepSeek-Flash[1m]": {
+                "inputTokens": 3624,
+                "outputTokens": 2612,
+                "cacheReadInputTokens": 90624,
+                "cacheCreationInputTokens": 0,
+                "webSearchRequests": 0,
+                "costUSD": 0.128732,
+                "contextWindow": 1000000,
+                "maxOutputTokens": 32000,
+                "thinkingTokens": 714,
+                "cacheCreationEphemeral5mInputTokens": 0,
+                "cacheCreationEphemeral1hInputTokens": 0,
+                "canonicalModel": "deepseek-flash",
+                "provider": "firstParty",
+                "costBasis": "unknown"
+              }
+            },
+            "models": [
+              "DeepSeek-Flash[1m]"
+            ],
+            "result_preview": "Both test suites pass (5 ledger tests, 6 reporting tests).\n\nChanges:\n- `ledger/ledger/store.py`: `post` now validates `entry.is_balanced()` before appending and raises `LedgerError` without mutating; `entries_for` filters inclusively by `start`/`end` and by account, returning a new list.\n- `ledger/ledger/reports.py`: `account_balances` sums signed posting amounts; `trial_balance` returns sorted accounts excluding zero balances.\n- `report/reporting/data.py`: `load_records` skips blank lines and a",
+            "stderr_tail": "[claude-code:unrecognized_model] {\"model\":\"DeepSeek-Flash[1m]\",\"query_source\":\"sdk\"}\n"
+          }
+        ],
+        "tokens": {
+          "input_tokens": 3624,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 90624,
+          "output_tokens": 2612,
+          "total_tokens": 96860,
+          "cost_usd": 0.128732
+        },
+        "models": [
+          "DeepSeek-Flash[1m]"
+        ],
+        "missing_model_sessions": 0
+      },
+      "repos": {
+        "ledger": {
+          "acceptance_command": "python3 -m unittest discover -s tests",
+          "acceptance_exit_code": 0,
+          "tests_clean": true,
+          "tests_status": "",
+          "changed_paths": [
+            "M ledger/reports.py",
+            " M ledger/store.py"
+          ],
+          "stdout_tail": "",
+          "stderr_tail": ".....\n----------------------------------------------------------------------\nRan 5 tests in 0.001s\n\nOK\n"
+        },
+        "report": {
+          "acceptance_command": "python3 -m unittest discover -s tests",
+          "acceptance_exit_code": 0,
+          "tests_clean": true,
+          "tests_status": "",
+          "changed_paths": [
+            "M reporting/aggregate.py",
+            " M reporting/data.py",
+            " M reporting/render.py"
+          ],
+          "stdout_tail": "",
+          "stderr_tail": "......\n----------------------------------------------------------------------\nRan 6 tests in 0.001s\n\nOK\n"
+        }
+      }
+    },
+    "blackboard": {
+      "pass": true,
+      "wall_clock_seconds": 36.947,
+      "error": null,
+      "returncode": 0,
+      "sessions": {
+        "session_count": 4,
+        "role_counts": {
+          "developer": 2,
+          "verifier": 2
+        },
+        "sessions": [
+          {
+            "arm": "board",
+            "role": "developer",
+            "task_id": "bench-ledger",
+            "attempt_id": "att-bench-ledger-r001-develop",
+            "started_at": "2026-12-18T12:30:31Z",
+            "ended_at": "2026-12-18T12:30:41Z",
+            "wall_seconds": 10.526,
+            "returncode": 0,
+            "timed_out": false,
+            "error": null,
+            "session_id": "54f96759-c932-4da5-98cf-b8a341845d09",
+            "is_error": false,
+            "subtype": "success",
+            "num_turns": 11,
+            "duration_ms": 9665,
+            "duration_api_ms": 8347,
+            "total_cost_usd": 0.113632,
+            "usage": {
+              "input_tokens": 9048,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 77184,
+              "output_tokens": 1192,
+              "output_tokens_details": {
+                "thinking_tokens": 131
+              },
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": "standard",
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": "",
+              "iterations": [],
+              "speed": "standard",
+              "fallback_credit": null
+            },
+            "model_usage": {
+              "DeepSeek-Flash[1m]": {
+                "inputTokens": 9048,
+                "outputTokens": 1192,
+                "cacheReadInputTokens": 77184,
+                "cacheCreationInputTokens": 0,
+                "webSearchRequests": 0,
+                "costUSD": 0.113632,
+                "contextWindow": 1000000,
+                "maxOutputTokens": 32000,
+                "thinkingTokens": 131,
+                "cacheCreationEphemeral5mInputTokens": 0,
+                "cacheCreationEphemeral1hInputTokens": 0,
+                "canonicalModel": "deepseek-flash",
+                "provider": "firstParty",
+                "costBasis": "unknown"
+              }
+            },
+            "models": [
+              "DeepSeek-Flash[1m]"
+            ],
+            "result_preview": "All 5 tests pass.\n\nFiles changed:\n- `ledger/store.py`: `post` now validates balance before appending (raises `LedgerError` on unbalanced entries, no mutation); `entries_for` filters by account and inclusive date range and returns a new list.\n- `ledger/reports.py`: `account_balances` nets signed posting amounts; `trial_balance` excludes zero balances while keeping sorted order.",
+            "stderr_tail": "[claude-code:unrecognized_model] {\"model\":\"DeepSeek-Flash[1m]\",\"query_source\":\"sdk\"}\n"
+          },
+          {
+            "arm": "board",
+            "role": "developer",
+            "task_id": "bench-report",
+            "attempt_id": "att-bench-report-r001-develop",
+            "started_at": "2026-12-18T12:30:31Z",
+            "ended_at": "2026-12-18T12:30:55Z",
+            "wall_seconds": 23.887,
+            "returncode": 0,
+            "timed_out": false,
+            "error": null,
+            "session_id": "7b83cf7d-ff0f-4abc-bf34-f6f12c1b6376",
+            "is_error": false,
+            "subtype": "success",
+            "num_turns": 12,
+            "duration_ms": 22950,
+            "duration_api_ms": 21871,
+            "total_cost_usd": 0.139718,
+            "usage": {
+              "input_tokens": 8917,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 79616,
+              "output_tokens": 2213,
+              "output_tokens_details": {
+                "thinking_tokens": 535
+              },
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": "standard",
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": "",
+              "iterations": [],
+              "speed": "standard",
+              "fallback_credit": null
+            },
+            "model_usage": {
+              "DeepSeek-Flash[1m]": {
+                "inputTokens": 8917,
+                "outputTokens": 2213,
+                "cacheReadInputTokens": 79616,
+                "cacheCreationInputTokens": 0,
+                "webSearchRequests": 0,
+                "costUSD": 0.139718,
+                "contextWindow": 1000000,
+                "maxOutputTokens": 32000,
+                "thinkingTokens": 535,
+                "cacheCreationEphemeral5mInputTokens": 0,
+                "cacheCreationEphemeral1hInputTokens": 0,
+                "canonicalModel": "deepseek-flash",
+                "provider": "firstParty",
+                "costBasis": "unknown"
+              }
+            },
+            "models": [
+              "DeepSeek-Flash[1m]"
+            ],
+            "result_preview": "All 6 tests pass (`python3 -m unittest discover -s tests`).\n\nChanged files:\n- `reporting/data.py`: `load_records` now skips blank lines and an optional header line, strips all fields, and parses records with `split(\",\", 3)`.\n- `reporting/aggregate.py`: `filter_records` filters inclusively on `start`/`end`/`category` preserving order; `summarize_by_category` sums signed amounts; `sort_records` supports `date`/`amount`/`category`/`description` with `reverse` and raises `ValueError` on unknown keys",
+            "stderr_tail": "[claude-code:unrecognized_model] {\"model\":\"DeepSeek-Flash[1m]\",\"query_source\":\"sdk\"}\n"
+          },
+          {
+            "arm": "board",
+            "role": "verifier",
+            "task_id": "bench-ledger",
+            "attempt_id": "att-bench-ledger-r001-verify",
+            "started_at": "2026-12-18T12:30:42Z",
+            "ended_at": "2026-12-18T12:30:55Z",
+            "wall_seconds": 12.724,
+            "returncode": 0,
+            "timed_out": false,
+            "error": null,
+            "session_id": "25d0a525-10fc-4217-9e18-0a289430615a",
+            "is_error": false,
+            "subtype": "success",
+            "num_turns": 5,
+            "duration_ms": 11758,
+            "duration_api_ms": 10542,
+            "total_cost_usd": 0.15431299999999998,
+            "usage": {
+              "input_tokens": 18373,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 71296,
+              "output_tokens": 1072,
+              "output_tokens_details": {
+                "thinking_tokens": 207
+              },
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": "standard",
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": "",
+              "iterations": [],
+              "speed": "standard",
+              "fallback_credit": null
+            },
+            "model_usage": {
+              "DeepSeek-Flash[1m]": {
+                "inputTokens": 18373,
+                "outputTokens": 1072,
+                "cacheReadInputTokens": 71296,
+                "cacheCreationInputTokens": 0,
+                "webSearchRequests": 0,
+                "costUSD": 0.15431299999999998,
+                "contextWindow": 1000000,
+                "maxOutputTokens": 32000,
+                "thinkingTokens": 207,
+                "cacheCreationEphemeral5mInputTokens": 0,
+                "cacheCreationEphemeral1hInputTokens": 0,
+                "canonicalModel": "deepseek-flash",
+                "provider": "firstParty",
+                "costBasis": "unknown"
+              }
+            },
+            "models": [
+              "DeepSeek-Flash[1m]"
+            ],
+            "result_preview": "{\"exit_code\": 0, \"reason\": \"All five unit tests and independent edge-case checks pass, and the diff implements every required behavior without touching tests/.\", \"checks\": [{\"id\": \"independent-verify\", \"exit_code\": 0, \"reason\": \"python3 -m unittest discover -s tests exits 0 (5/5 passing), and extra checks confirm inclusive date bounds, new-list return semantics, no mutation on rejected postings, signed balance netting, and sorted non-zero trial balance.\"}]}",
+            "stderr_tail": "[claude-code:unrecognized_model] {\"model\":\"DeepSeek-Flash[1m]\",\"query_source\":\"sdk\"}\n"
+          },
+          {
+            "arm": "board",
+            "role": "verifier",
+            "task_id": "bench-report",
+            "attempt_id": "att-bench-report-r001-verify",
+            "started_at": "2026-12-18T12:30:55Z",
+            "ended_at": "2026-12-18T12:31:07Z",
+            "wall_seconds": 12.111,
+            "returncode": 0,
+            "timed_out": false,
+            "error": null,
+            "session_id": "17c64db8-b72e-461e-bdad-cc21125c2ab9",
+            "is_error": false,
+            "subtype": "success",
+            "num_turns": 4,
+            "duration_ms": 11249,
+            "duration_api_ms": 10351,
+            "total_cost_usd": 0.14210099999999998,
+            "usage": {
+              "input_tokens": 19387,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 53632,
+              "output_tokens": 734,
+              "output_tokens_details": {
+                "thinking_tokens": 359
+              },
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": "standard",
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": "",
+              "iterations": [],
+              "speed": "standard",
+              "fallback_credit": null
+            },
+            "model_usage": {
+              "DeepSeek-Flash[1m]": {
+                "inputTokens": 19387,
+                "outputTokens": 734,
+                "cacheReadInputTokens": 53632,
+                "cacheCreationInputTokens": 0,
+                "webSearchRequests": 0,
+                "costUSD": 0.14210099999999998,
+                "contextWindow": 1000000,
+                "maxOutputTokens": 32000,
+                "thinkingTokens": 359,
+                "cacheCreationEphemeral5mInputTokens": 0,
+                "cacheCreationEphemeral1hInputTokens": 0,
+                "canonicalModel": "deepseek-flash",
+                "provider": "firstParty",
+                "costBasis": "unknown"
+              }
+            },
+            "models": [
+              "DeepSeek-Flash[1m]"
+            ],
+            "result_preview": "{\"exit_code\": 0, \"reason\": \"All 6 acceptance tests pass, and the implementation satisfies every objective requirement including header skipping, blank-line handling, field stripping, inclusive filtering, signed aggregation, sort key validation, aligned table rendering without trailing whitespace, and CSV quoting.\", \"checks\": [{\"id\": \"independent-verify\", \"exit_code\": 0, \"reason\": \"Ran `python3 -m unittest discover -s tests`; all 6 tests passed with exit code 0, and inspected the diff and snapsho",
+            "stderr_tail": "[claude-code:unrecognized_model] {\"model\":\"DeepSeek-Flash[1m]\",\"query_source\":\"sdk\"}\n"
+          }
+        ],
+        "tokens": {
+          "input_tokens": 55725,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 281728,
+          "output_tokens": 5211,
+          "total_tokens": 342664,
+          "cost_usd": 0.549764
+        },
+        "models": [
+          "DeepSeek-Flash[1m]"
+        ],
+        "missing_model_sessions": 0
+      },
+      "arm": {
+        "schema_version": "1.0.0",
+        "arm": "blackboard",
+        "pass": true,
+        "wall_clock_seconds": 36.586,
+        "errors": {},
+        "tasks": {
+          "bench-ledger": {
+            "state": {
+              "active_artifact_id": "art-bench-ledger-r001",
+              "active_artifact_sha256": "425b9fba2f3a9fe8620f5f7aaeb7f540c545d6ce0e1185dfc0af4479436f2920",
+              "active_attempt_id": null,
+              "blocked_reason": null,
+              "child_task_ids": [],
+              "created_at": "2026-12-18T12:30:31Z",
+              "failed_rounds": 0,
+              "finished_at": "2026-12-18T12:30:55Z",
+              "last_verdict_id": "v-verify-bench-ledger-r001",
+              "last_verdict_sha256": "d5213111eed99d3a57634ffe54e15ad856d37327e8cffd704b4e4faf6d97d028",
+              "max_failed_rounds": 2,
+              "notification": {
+                "created_at": "2026-12-18T12:30:55Z",
+                "event_id": "bench-ledger:5",
+                "pending": false,
+                "state": "DONE"
+              },
+              "parent_task_id": null,
+              "round": 1,
+              "round_started_at": "2026-12-18T12:30:31Z",
+              "schema_version": "1.0.0",
+              "seq": 6,
+              "spec_sha256": "307e153c133682b987c274fff21d1d4dcd16904a92a612e6063d01607486a4ce",
+              "state": "DONE",
+              "task_id": "bench-ledger",
+              "updated_at": "2026-12-18T12:30:55Z"
+            },
+            "events": [
+              "CREATE",
+              "DISPATCH",
+              "SUBMIT_ARTIFACT",
+              "GATE_PASS",
+              "VERIFY_PASS",
+              "NOTIFY_ACK"
+            ],
+            "verdicts": [
+              {
+                "event": "GATE_PASS",
+                "stage": "gate",
+                "exit_code": 0,
+                "reason": "all 1 acceptance commands passed",
+                "round": 1,
+                "verdict_id": "v-gate-25ead07565a0ac8acbd0"
+              },
+              {
+                "event": "VERIFY_PASS",
+                "stage": "verify",
+                "exit_code": 0,
+                "reason": "All five unit tests and independent edge-case checks pass, and the diff implements every required behavior without touching tests/.",
+                "round": 1,
+                "verdict_id": "v-verify-bench-ledger-r001"
+              }
+            ]
+          },
+          "bench-report": {
+            "state": {
+              "active_artifact_id": "art-bench-report-r001",
+              "active_artifact_sha256": "ed021f87045b45a94c54955255d3ea43b89680d5f0c0a903c6e6791761d98950",
+              "active_attempt_id": null,
+              "blocked_reason": null,
+              "child_task_ids": [],
+              "created_at": "2026-12-18T12:30:31Z",
+              "failed_rounds": 0,
+              "finished_at": "2026-12-18T12:31:07Z",
+              "last_verdict_id": "v-verify-bench-report-r001",
+              "last_verdict_sha256": "94f3fd1caf3eb2944501d7ba471f77bc552450b65463560ce8a7acd802f8c6c0",
+              "max_failed_rounds": 2,
+              "notification": {
+                "created_at": "2026-12-18T12:31:07Z",
+                "event_id": "bench-report:5",
+                "pending": false,
+                "state": "DONE"
+              },
+              "parent_task_id": null,
+              "round": 1,
+              "round_started_at": "2026-12-18T12:30:31Z",
+              "schema_version": "1.0.0",
+              "seq": 6,
+              "spec_sha256": "7c0d53f0e3c8906c78d09f1ad32ba92c4c300486d83dc33e7106bbfb5321cb9b",
+              "state": "DONE",
+              "task_id": "bench-report",
+              "updated_at": "2026-12-18T12:31:07Z"
+            },
+            "events": [
+              "CREATE",
+              "DISPATCH",
+              "SUBMIT_ARTIFACT",
+              "GATE_PASS",
+              "VERIFY_PASS",
+              "NOTIFY_ACK"
+            ],
+            "verdicts": [
+              {
+                "event": "GATE_PASS",
+                "stage": "gate",
+                "exit_code": 0,
+                "reason": "all 1 acceptance commands passed",
+                "round": 1,
+                "verdict_id": "v-gate-7369209655473bd9b3c8"
+              },
+              {
+                "event": "VERIFY_PASS",
+                "stage": "verify",
+                "exit_code": 0,
+                "reason": "All 6 acceptance tests pass, and the implementation satisfies every objective requirement including header skipping, blank-line handling, field stripping, inclusive filtering, signed aggregation, sort key validation, aligned table rendering without trailing whitespace, and CSV quoting.",
+                "round": 1,
+                "verdict_id": "v-verify-bench-report-r001"
+              }
+            ]
+          }
+        }
+      },
+      "stdout_tail": "",
+      "stderr_tail": ""
+    }
+  },
+  "comparison": {
+    "baseline_wall_clock_seconds": 20.021,
+    "blackboard_wall_clock_seconds": 36.947,
+    "wall_clock_ratio_blackboard_over_baseline": 1.8454,
+    "baseline_total_tokens": 96860,
+    "blackboard_total_tokens": 342664,
+    "total_tokens_ratio_blackboard_over_baseline": 3.5377,
+    "baseline_cost_usd": 0.128732,
+    "blackboard_cost_usd": 0.549764
+  },
+  "release_gate": {
+    "passed": true,
+    "reasons": []
+  }
+}

@@ -1,0 +1,46 @@
+profile: rd-team
+version: "1.0.0"
+description: >-
+  Default RD team collaboration profile for agent-blackboard. Defines the
+  developer/verifier roles, deterministic gate policy, circuit breaker, and
+  terminal-only human notification policy.
+
+roles:
+  developer:
+    responsibility: Implement the spec objective in the task repository.
+    produces: Handoff Artifact
+  verifier:
+    responsibility: Independently verify the artifact in an isolated sandbox.
+    produces: Verify Verdict
+    requires_fresh_session: true
+
+gate:
+  shell: /bin/sh -c
+  timeout_seconds_default: 600
+  exit_codes:
+    "0": PASS
+    "1": BLOCK
+    "2": UNDECIDABLE
+
+circuit_breaker:
+  max_failed_rounds_default: 2
+  failed_round_events:
+    - GATE_FAIL
+    - VERIFY_FAIL
+
+fan_in:
+  enabled: true
+  max_children: 32
+  single_repo_shared_base: true
+  branch_prefix: blackboard-fanin-
+  merge_args:
+    - --no-ff
+    - --no-edit
+
+notification:
+  terminals:
+    - DONE
+    - BLOCKED_FOR_HUMAN
+  max_brief_code_points: 150
+  at_most_once: true
+  brief_generator: core.brief.format_brief

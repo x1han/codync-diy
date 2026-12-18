@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-blackboard:schema:artifact:1.0.0",
+  "title": "Handoff Artifact",
+  "description": "A lightweight handle produced by an execution subagent (or the coordinator) for one round: branch, commit SHA, read-only base commit, changed file paths, and a short digest. Full context stays in files and Git; downstream consumers receive handles and read the baseline/diff themselves.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "artifact_id",
+    "task_id",
+    "round",
+    "producer",
+    "workspace",
+    "changed_files",
+    "summary",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "artifact_id": {
+      "$ref": "#/$defs/id",
+      "description": "Handle for this handoff, unique within the task (at most one artifact per task_id and artifact_id). Supplied by the producer and validated by the board."
+    },
+    "task_id": {
+      "$ref": "#/$defs/id",
+      "description": "The Spec this handoff answers."
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Execution round that produced this handoff; must match the board's current round."
+    },
+    "producer": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Identifier of the execution subagent or worker that produced the handoff (for example a spawned subagent id or a CLI adapter id)."
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repo_root",
+        "base_commit",
+        "branch",
+        "commit_sha"
+      ],
+      "properties": {
+        "repo_root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "base_commit": {
+          "$ref": "#/$defs/gitSha1",
+          "description": "Read-only baseline from the Spec; the verifier receives only this baseline and the resulting diff."
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Git branch containing the produced commit."
+        },
+        "commit_sha": {
+          "$ref": "#/$defs/gitSha1",
+          "description": "Commit containing the produced artifact. Must differ from base_commit and descend from it."
+        }
+      }
+    },
+    "changed_files": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 5000,
+      "description": "File paths changed between base_commit and commit_sha (repository-relative POSIX path; duplicates rejected by the board; empty only for a valid empty-diff commit). The gate runner checks actual diff and frozen_boundaries before running acceptance commands.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "change_type"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "pattern": "^(?!/)(?![A-Za-z]:)(?!\\.\\.(?:/|$))(?!.*/\\.\\.(?:/|$)).+$"
+          },
+          "change_type": {
+            "enum": [
+              "added",
+              "modified",
+              "deleted",
+              "renamed"
+            ]
+          },
+          "old_path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "pattern": "^(?!/)(?![A-Za-z]:)(?!\\.\\.(?:/|$))(?!.*/\\.\\.(?:/|$)).+$"
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "change_type": {
+                  "const": "renamed"
+                }
+              },
+              "required": [
+                "change_type"
+              ]
+            },
+            "then": {
+              "required": [
+                "old_path"
+              ]
+            },
+            "else": {
+              "not": {
+                "required": [
+                  "old_path"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000,
+      "description": "Bounded digest for the board and human readers. The independent verifier must not treat this self-report as evidence."
+    },
+    "artifacts": {
+      "type": "array",
+      "maxItems": 128,
+      "description": "Additional output file handles produced by the round. Paths are repository-relative POSIX paths (not inlined); each handle carries a sha256 digest.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "sha256"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "pattern": "^(?!/)(?![A-Za-z]:)(?!\\.\\.(?:/|$))(?!.*/\\.\\.(?:/|$)).+$"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        }
+      }
+    },
+    "created_at": {
+      "$ref": "#/$defs/timestamp"
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$"
+    },
+    "gitSha1": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+      "description": "Git object id (SHA-1 40 hex or SHA-256 64 hex)."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    }
+  }
+}

@@ -1,0 +1,268 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-blackboard:schema:verdict:1.0.0",
+  "title": "Verdict",
+  "description": "Structured result of a mechanical gate run or an independent black-box verification. The three-valued result is 0=PASS, 1=BLOCK, 2=UNDECIDABLE; every non-zero verdict carries a reason and log handles rather than pasted full text.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "verdict_id",
+    "task_id",
+    "artifact_id",
+    "attempt_id",
+    "round",
+    "stage",
+    "exit_code",
+    "result",
+    "reason",
+    "produced_by",
+    "created_at",
+    "checks"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "verdict_id": {
+      "$ref": "#/$defs/id",
+      "description": "Stable handle for this verdict, unique within the board."
+    },
+    "task_id": {
+      "$ref": "#/$defs/id"
+    },
+    "artifact_id": {
+      "$ref": "#/$defs/id",
+      "description": "Handoff artifact this verdict judges."
+    },
+    "attempt_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$",
+      "description": "Board-issued attempt handle for the current phase/round (for example att-<task_id>-r001-gate). Binds the verdict to one active attempt; the board rejects stale or mismatched attempts."
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "stage": {
+      "enum": [
+        "gate",
+        "verify"
+      ],
+      "description": "gate = mechanical acceptance commands; verify = independent isolated subagent black-box verification."
+    },
+    "exit_code": {
+      "enum": [
+        0,
+        1,
+        2
+      ],
+      "description": "0 = PASS, 1 = BLOCK (retryable failure), 2 = UNDECIDABLE (requires human decision)."
+    },
+    "result": {
+      "enum": [
+        "PASS",
+        "BLOCK",
+        "UNDECIDABLE"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "description": "Why this verdict was produced. For BLOCK/UNDECIDABLE it names the failing check or ambiguity; never empty."
+    },
+    "produced_by": {
+      "enum": [
+        "gate_runner",
+        "independent_subagent"
+      ]
+    },
+    "producer_session_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Fresh verifier session/launch handle. Required for stage=verify so the board can record which isolated subagent run produced the verdict; gate verdicts may omit it."
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "description": "Required, non-empty. For gate: per-command results in execution order, including a single reserved synthetic check when baseline integrity or frozen boundaries fail. For verify: one or more independent black-box checks (at least 'independent-verify'). Full stdout/stderr stay in files referenced by log handles resolved relative to the task directory.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "exit_code"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Check identifier; for gate runs it must match the Spec acceptance_commands[].id sequence (or a reserved synthetic id); for verify runs use 'independent-verify' or another free-form id."
+          },
+          "exit_code": {
+            "enum": [
+              0,
+              1,
+              2
+            ]
+          },
+          "raw_exit_code": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255,
+            "description": "Process exit status before 0/1/2 normalization, when a process actually exited."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400000
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "log": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path"
+            ],
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              },
+              "sha256": {
+                "$ref": "#/$defs/sha256"
+              }
+            }
+          }
+        }
+      }
+    },
+    "created_at": {
+      "$ref": "#/$defs/timestamp"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "exit_code": {
+            "const": 0
+          }
+        },
+        "required": [
+          "exit_code"
+        ]
+      },
+      "then": {
+        "properties": {
+          "result": {
+            "const": "PASS"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "exit_code": {
+            "const": 1
+          }
+        },
+        "required": [
+          "exit_code"
+        ]
+      },
+      "then": {
+        "properties": {
+          "result": {
+            "const": "BLOCK"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "exit_code": {
+            "const": 2
+          }
+        },
+        "required": [
+          "exit_code"
+        ]
+      },
+      "then": {
+        "properties": {
+          "result": {
+            "const": "UNDECIDABLE"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "stage": {
+            "const": "gate"
+          }
+        },
+        "required": [
+          "stage"
+        ]
+      },
+      "then": {
+        "properties": {
+          "produced_by": {
+            "const": "gate_runner"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "stage": {
+            "const": "verify"
+          }
+        },
+        "required": [
+          "stage"
+        ]
+      },
+      "then": {
+        "properties": {
+          "produced_by": {
+            "const": "independent_subagent"
+          }
+        },
+        "required": [
+          "producer_session_id"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    }
+  }
+}

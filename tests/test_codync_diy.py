@@ -21,9 +21,8 @@ HELPER = ROOT / "ops" / "register-claude-mcp.py"
 INSTALLER = ROOT / "install-codync-diy.sh"
 REGISTRY = ROOT / "registry.json"
 COMPAT = ROOT / "compatibility.json"
-
-PINNED_COMMIT = "cfbd9cfb6e9d10132bbd6adfe93bf56ce335d6df"
-PINNED_BLACKBOARD_COMMIT = "12df72109c788932e1dbc7d30991e3bfdeb927d4"
+OUTREACH_DIR = ROOT / "extensions" / "01-outreach"
+BLACKBOARD_DIR = ROOT / "extensions" / "02-blackboard"
 BACKUP_RE = re.compile(r"\.bak\.\d{8}T\d{6}Z$")
 
 
@@ -63,7 +62,7 @@ def run_installer(fake_home, cody_home, args, extra_env=None):
 class SchemaTests(unittest.TestCase):
     def test_registry_json_schema(self):
         data = json.loads(REGISTRY.read_text(encoding="utf-8"))
-        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(data["schema_version"], 2)
         self.assertIsInstance(data["schema"], dict)
         self.assertTrue(data["schema"].get("description"))
         self.assertIsInstance(data["schema"].get("fields"), dict)
@@ -73,12 +72,8 @@ class SchemaTests(unittest.TestCase):
             [item["id"] for item in data["modules"]], ["outreach", "blackboard"]
         )
         outreach = data["modules"][0]
-        self.assertEqual(
-            outreach["repo"], "https://github.com/x1han/codync-outreach.git"
-        )
-        self.assertEqual(outreach["submodule"], "modules/outreach")
-        self.assertEqual(outreach["pinned_tag"], "v1.0.0")
-        self.assertEqual(outreach["pinned_commit"], PINNED_COMMIT)
+        self.assertEqual(outreach["path"], "extensions/01-outreach")
+        self.assertEqual(outreach["version"], "1.0.0")
         self.assertEqual(outreach["layer"], "L4/L5 transport")
         self.assertEqual(outreach["entry"], "extensions/01-outreach")
         self.assertIs(outreach["frozen"], True)
@@ -87,21 +82,23 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(outreach["verify"])
 
         blackboard = data["modules"][1]
-        self.assertEqual(
-            blackboard["repo"], "https://github.com/x1han/agent-blackboard.git"
-        )
-        self.assertEqual(blackboard["submodule"], "modules/blackboard")
-        self.assertEqual(blackboard["pinned_tag"], "v0.1.0")
-        self.assertEqual(blackboard["pinned_commit"], PINNED_BLACKBOARD_COMMIT)
-        self.assertRegex(blackboard["pinned_commit"], r"^[0-9a-f]{40}$")
+        self.assertEqual(blackboard["path"], "extensions/02-blackboard")
+        self.assertEqual(blackboard["version"], "0.1.0")
         self.assertEqual(blackboard["layer"], "L7 collaboration protocol")
-        self.assertEqual(blackboard["entry"], "core")
+        self.assertEqual(blackboard["entry"], "extensions/02-blackboard/core")
         self.assertIs(blackboard["frozen"], False)
         self.assertEqual(blackboard["tested_hosts"], ["codync-host 2.64.3"])
         self.assertIsInstance(blackboard["verify"], list)
         self.assertTrue(blackboard["verify"])
         for module in data["modules"]:
-            self.assertRegex(module["pinned_commit"], r"^[0-9a-f]{40}$")
+            self.assertNotIn("repo", module)
+            self.assertNotIn("submodule", module)
+            self.assertNotIn("pinned_tag", module)
+            self.assertNotIn("pinned_commit", module)
+            self.assertTrue((ROOT / module["path"]).is_dir())
+            self.assertTrue((ROOT / module["entry"]).is_dir())
+            for command in module["verify"]:
+                self.assertNotIn("modules/", command)
 
     def test_compatibility_json_schema(self):
         data = json.loads(COMPAT.read_text(encoding="utf-8"))
@@ -123,15 +120,20 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("Python 3", data["supported_runtime"])
         self.assertIn("does not enforce", data["installer_behavior"])
         self.assertIn("preflight", data["installer_behavior"])
+        self.assertIn("No submodules are required", data["installer_behavior"])
         self.assertIsInstance(data["modules"], dict)
         outreach = data["modules"]["outreach"]
-        self.assertEqual(outreach["pinned_tag"], "v1.0.0")
-        self.assertEqual(outreach["pinned_commit"], PINNED_COMMIT)
+        self.assertEqual(outreach["version"], "1.0.0")
+        self.assertEqual(outreach["path"], "extensions/01-outreach")
+        self.assertNotIn("pinned_tag", outreach)
+        self.assertNotIn("pinned_commit", outreach)
         self.assertIsInstance(outreach["requirements"], list)
         self.assertTrue(outreach["requirements"])
         blackboard = data["modules"]["blackboard"]
-        self.assertEqual(blackboard["pinned_tag"], "v0.1.0")
-        self.assertEqual(blackboard["pinned_commit"], PINNED_BLACKBOARD_COMMIT)
+        self.assertEqual(blackboard["version"], "0.1.0")
+        self.assertEqual(blackboard["path"], "extensions/02-blackboard")
+        self.assertNotIn("pinned_tag", blackboard)
+        self.assertNotIn("pinned_commit", blackboard)
         self.assertIsInstance(blackboard["requirements"], list)
         self.assertTrue(blackboard["requirements"])
 
@@ -146,39 +148,39 @@ class SchemaTests(unittest.TestCase):
         for module in registry["modules"]:
             module_id = module["id"]
             self.assertEqual(
-                compat["modules"][module_id]["pinned_commit"], module["pinned_commit"]
+                compat["modules"][module_id]["version"], module["version"]
             )
-            self.assertEqual(
-                compat["modules"][module_id]["pinned_tag"], module["pinned_tag"]
-            )
+            self.assertEqual(compat["modules"][module_id]["path"], module["path"])
             self.assertEqual(module["tested_hosts"], expected_hosts)
 
-    def test_gitlinks_match_registry_pins(self):
-        registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
+    def test_extension_paths_exist(self):
+        self.assertTrue(OUTREACH_DIR.is_dir())
+        self.assertTrue(BLACKBOARD_DIR.is_dir())
+        self.assertTrue(
+            (OUTREACH_DIR / "ops" / "install-codync-outreach-mcp.sh").is_file()
+        )
+        self.assertTrue((OUTREACH_DIR / "USAGE.md").is_file())
+        self.assertTrue((BLACKBOARD_DIR / "core" / "board.py").is_file())
+        for extension in (OUTREACH_DIR, BLACKBOARD_DIR):
+            self.assertEqual(list(extension.rglob(".git")), [])
+
+    def test_no_gitmodules_or_gitlinks(self):
+        self.assertFalse((ROOT / ".gitmodules").exists())
+        if not (ROOT / ".git").exists():
+            self.skipTest("not a git checkout")
         proc = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(ROOT),
-                "ls-files",
-                "--stage",
-                "modules/outreach",
-                "modules/blackboard",
-            ],
+            ["git", "-C", str(ROOT), "ls-files", "--stage"],
             capture_output=True,
             text=True,
             encoding="utf-8",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        gitlinks = {}
-        for line in proc.stdout.splitlines():
-            meta, _, path = line.partition(chr(9))
-            mode, sha, stage = meta.split()
-            self.assertEqual(stage, "0")
-            self.assertEqual(mode, "160000")
-            gitlinks[path] = sha
-        for module in registry["modules"]:
-            self.assertEqual(gitlinks.get(module["submodule"]), module["pinned_commit"])
+        gitlinks = [
+            line
+            for line in proc.stdout.splitlines()
+            if line.startswith("160000 ")
+        ]
+        self.assertEqual(gitlinks, [])
 
 
 class HelperTests(unittest.TestCase):
@@ -467,7 +469,7 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("compatibility matrix", result.stdout)
-        self.assertIn("Skipping outreach module installer", result.stdout)
+        self.assertIn("Skipping outreach extension installer", result.stdout)
         self.assertIn("Summary", result.stdout)
 
         config_path = self.fake_home / ".claude.json"
@@ -508,8 +510,8 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((self.fake_home / ".claude.json").exists())
 
     def test_missing_outreach_installer_fails_without_skip(self):
-        # Simulate a fresh clone without submodules in a temporary copy; never
-        # invoke the real outreach installer.
+        # Simulate a checkout missing extensions/01-outreach in a temporary
+        # copy; never invoke the real outreach installer.
         temp_root = self.base / "repo-copy"
         (temp_root / "ops").mkdir(parents=True)
         for relative in (
@@ -531,7 +533,9 @@ class InstallerTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertNotEqual(missing.returncode, 0)
-        self.assertIn("missing outreach module installer", missing.stderr)
+        self.assertIn("missing outreach extension installer", missing.stderr)
+        self.assertIn("git checkout -- extensions/01-outreach", missing.stderr)
+        self.assertNotIn("git submodule", missing.stderr)
 
     def test_allow_downgrade_forwarded_and_failure_propagates(self):
         temp_root = self.base / "repo-fake-outreach"
@@ -545,8 +549,6 @@ class InstallerTests(unittest.TestCase):
             shutil.copy2(ROOT / relative, temp_root / relative)
         fake_install = (
             temp_root
-            / "modules"
-            / "outreach"
             / "extensions"
             / "01-outreach"
             / "ops"
@@ -595,12 +597,12 @@ class InstallerTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("outreach module installer failed", failed.stderr)
+        self.assertIn("outreach extension installer failed", failed.stderr)
 
 
 class RepositoryHygieneTests(unittest.TestCase):
     def test_text_files_are_utf8_no_bom_lf(self):
-        skip_dirs = {".git", "__pycache__", "modules"}
+        skip_dirs = {".git", "__pycache__", ".pytest_cache", ".venv"}
         bad = []
         for path in ROOT.rglob("*"):
             if not path.is_file():
