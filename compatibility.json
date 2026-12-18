@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "schema": {
+    "description": "Compatibility matrix for the Codync DIY umbrella repo and its pinned modules. The installer prints this matrix but does not enforce the codync-host version; the outreach installer/preflight performs the runtime checks."
+  },
+  "host": "codync-host",
+  "tested": [
+    {
+      "version": "2.64.3",
+      "status": "tested",
+      "verified_at": "2026-12-18",
+      "notes": "Linux + systemd --user; live acceptance in isolated test group; Claude Code backend required manual MCP registration before codync-diy"
+    }
+  ],
+  "supported_runtime": "Linux + systemd --user, Python 3 stdlib",
+  "installer_behavior": "Prints the compatibility matrix summary from compatibility.json; does not enforce host version. The outreach installer and its preflight perform the actual runtime checks (host service, token, database, host API, systemd user timer).",
+  "modules": {
+    "outreach": {
+      "pinned_tag": "v1.0.0",
+      "pinned_commit": "cfbd9cfb6e9d10132bbd6adfe93bf56ce335d6df",
+      "requirements": [
+        "Linux + systemd --user",
+        "Python 3 (stdlib only)",
+        "codync-host service running with local API on 127.0.0.1:19222",
+        "~/.codync/token and ~/.codync/codync.db present",
+        "Claude Code backend bots need codync_outreach registered in their project config"
+      ]
+    },
+    "blackboard": {
+      "pinned_tag": "v0.1.0",
+      "pinned_commit": "12df72109c788932e1dbc7d30991e3bfdeb927d4",
+      "requirements": [
+        "Python 3 (stdlib only)",
+        "Git for workspace commits and git archive verifier sandbox",
+        "No codync-host runtime dependency; tested baseline codync-host 2.64.3",
+        "Optional developer/verifier backend CLI; Claude Code 2.1.352 was used for the v0.1.0 benchmark"
+      ]
+    }
+  }
+}

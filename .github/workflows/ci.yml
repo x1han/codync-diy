@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile Python files
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile \
+            ops/register-claude-mcp.py \
+            tests/test_codync_diy.py
+
+      - name: Check installer syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n install-codync-diy.sh
+
+      - name: Check UTF-8 no BOM and LF
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import sys
+
+          root = pathlib.Path(".")
+          skip_dirs = {".git", "__pycache__", ".pytest_cache", ".venv"}
+          bad = []
+          for path in root.rglob("*"):
+              if not path.is_file():
+                  continue
+              if any(part in skip_dirs for part in path.parts):
+                  continue
+              if path.suffix in {".pyc", ".pyo"}:
+                  continue
+              data = path.read_bytes()
+              rel = path.as_posix()
+              if data.startswith(b"\xef\xbb\xbf"):
+                  bad.append("%s: UTF-8 BOM" % rel)
+              if b"\r" in data:
+                  bad.append("%s: CRLF/CR line ending" % rel)
+          if bad:
+              print("\n".join(bad))
+              sys.exit(1)
+          print("text hygiene: clean")
+          PY
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -v

@@ -1,0 +1,13 @@
+# Enforce LF line endings for all text files in this repo and its patches.
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.txt text eol=lf
+.gitmodules text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+install-codync-diy text eol=lf

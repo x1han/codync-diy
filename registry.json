@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "schema": {
+    "description": "Codync DIY umbrella registry. Describes the independent component repos assembled here as git submodules locked by tag and commit SHA, plus compatibility and verification information. This file is descriptive metadata; tests validate its structure.",
+    "fields": {
+      "schema_version": "Integer schema revision for this registry format.",
+      "modules": "Ordered list of component modules assembled by this umbrella repo.",
+      "modules[].id": "Stable module identifier (for example: outreach).",
+      "modules[].repo": "Canonical public git repository URL for the module.",
+      "modules[].submodule": "Path of the module git submodule inside this repo.",
+      "modules[].pinned_tag": "Module release tag locked for this umbrella revision.",
+      "modules[].pinned_commit": "Exact commit SHA (40 hex chars) checked out in the submodule.",
+      "modules[].layer": "Architectural layer provided by the module.",
+      "modules[].entry": "Module entry directory relative to the submodule root.",
+      "modules[].frozen": "Whether the module is frozen and accepts no feature changes.",
+      "modules[].tested_hosts": "codync-host version identifiers on which the module was verified.",
+      "modules[].verify": "Commands that verify the pinned module.",
+      "future_modules": "Planned modules not yet added as submodules."
+    }
+  },
+  "modules": [
+    {
+      "id": "outreach",
+      "repo": "https://github.com/x1han/codync-outreach.git",
+      "submodule": "modules/outreach",
+      "pinned_tag": "v1.0.0",
+      "pinned_commit": "cfbd9cfb6e9d10132bbd6adfe93bf56ce335d6df",
+      "layer": "L4/L5 transport",
+      "entry": "extensions/01-outreach",
+      "frozen": true,
+      "tested_hosts": [
+        "codync-host 2.64.3"
+      ],
+      "verify": [
+        "bash modules/outreach/extensions/01-outreach/ops/install-codync-outreach-mcp.sh --help",
+        "python3 modules/outreach/extensions/01-outreach/tests/test-outreach.py modules/outreach/extensions/01-outreach/codync-outreach-mcp.py modules/outreach/extensions/01-outreach/codync-outreach-deliver.py",
+        "python3 modules/outreach/extensions/01-outreach/codync-outreach-mcp.py --preflight"
+      ]
+    },
+    {
+      "id": "blackboard",
+      "repo": "https://github.com/x1han/agent-blackboard.git",
+      "submodule": "modules/blackboard",
+      "pinned_tag": "v0.1.0",
+      "pinned_commit": "12df72109c788932e1dbc7d30991e3bfdeb927d4",
+      "layer": "L7 collaboration protocol",
+      "entry": "core",
+      "frozen": false,
+      "tested_hosts": [
+        "codync-host 2.64.3"
+      ],
+      "verify": [
+        "python3 -m unittest discover -s modules/blackboard/tests",
+        "python3 modules/blackboard/tests/mutation-blackboard.py"
+      ]
+    }
+  ],
+  "future_modules": []
+}
