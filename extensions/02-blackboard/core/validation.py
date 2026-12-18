@@ -809,6 +809,11 @@ def validate_verdict_aggregate(spec: dict, verdict: dict, task_dir: str | os.Pat
                 )
             if top_exit != checks[0]["exit_code"]:
                 _fail("verdict.exit_code", "must equal the synthetic check exit_code")
+            if checks[0]["exit_code"] not in (1, 2):
+                _fail(
+                    "verdict.checks[0].exit_code",
+                    "synthetic gate checks must report failure exit_code 1 or 2",
+                )
             return
         if any(cid in RESERVED_CHECK_IDS for cid in ids):
             _fail(

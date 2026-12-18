@@ -101,7 +101,7 @@
 
 - 所有 check 的 `log.path` 必须通过任务目录解析+symlink 逃逸检查；带 `sha256` 时必须与文件当前字节一致。
 - `stage="gate"`：
-  - `checks` 非空；若首条为合成 check，则 `id` 只能是 `baseline-integrity` 或 `frozen-boundaries`，且必须是唯一 check，顶层 `exit_code` 等于该 check；
+  - `checks` 非空；若首条为合成 check，则 `id` 只能是 `baseline-integrity` 或 `frozen-boundaries`，且必须是唯一 check，顶层 `exit_code` 等于该 check，且该 check 的 `exit_code` 只能是 `1` 或 `2`（合成 check 不允许表示 PASS，防止外部伪造 gate pass）；
   - 否则 `checks[].id` 必须严格等于 `Spec.acceptance_commands[].id` 的前缀（按 Spec 顺序，不能跳、不能重复），不能出现保留合成 id；
   - 第一条非 0 check 之前的 check 必须为 0；顶层 `exit_code` == 第一条非 0 check 的 `exit_code`；全部 0 时顶层必须 0，且 `checks` 必须覆盖全部 Spec 验收命令、全 0。
 - `stage="verify"`：`checks` 非空；每条 check 的 `id` 唯一；若存在非 0，顶层 `exit_code` 必须等于第一条非 0；全 0 则顶层必须 0（Verify PASS 不允许夹带非 0 check）。

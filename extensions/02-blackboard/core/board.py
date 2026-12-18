@@ -273,15 +273,45 @@ class Board:
                 continue
         return children
 
-    def _lock_targets(self, task_id: str) -> list[str]:
+    def _existing_child_lock_targets_locked(self, task_id: str) -> list[str]:
+        """Existing declared child ids to lock after the parent lock.
+
+        Callers that base lock acquisition on this result must already hold
+        the parent lock so the declared/existing child set cannot change
+        underneath them.
+        """
         children = self._declared_children_unsafe(task_id)
-        targets = [task_id]
+        targets: list[str] = []
         for child_id in sorted(set(children)):
             if child_id == task_id:
                 continue
             if ID_RE.match(child_id) and (self.root / "tasks" / child_id).is_dir():
                 targets.append(child_id)
         return targets
+
+    def _lock_targets(self, task_id: str) -> list[str]:
+        return [task_id] + self._existing_child_lock_targets_locked(task_id)
+
+    @contextmanager
+    def _acquire_task_locks(self, task_id: str) -> Iterator[None]:
+        """Acquire parent lock first, then existing child locks under it.
+
+        Lock ordering is always parent first, then existing declared children
+        sorted lexicographically. The child set is read only while the parent
+        lock is held; if it still changes before the child locks are acquired,
+        all locks are released and the target set is recomputed.
+        """
+        validate_id(task_id, "task_id")
+        while True:
+            with self._acquire_one_lock(task_id):
+                child_ids = self._existing_child_lock_targets_locked(task_id)
+                with self._acquire_locks(child_ids):
+                    if (
+                        self._existing_child_lock_targets_locked(task_id)
+                        == child_ids
+                    ):
+                        yield
+                        return
 
     # ------------------------------------------------------------------ persistence helpers
 
@@ -782,7 +812,7 @@ class Board:
         if not isinstance(spec, dict):
             raise ValidationError("spec must be an object")
         result: dict | None = None
-        with self._acquire_locks(self._lock_targets(task_id)):
+        with self._acquire_task_locks(task_id):
             loaded = self._load_locked(task_id)
             loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
             old_state = loaded["state"]
@@ -835,7 +865,7 @@ class Board:
         now_str = self._now(now)
         validate_id(task_id, "task_id")
         result_state: dict | None = None
-        with self._acquire_locks(self._lock_targets(task_id)):
+        with self._acquire_task_locks(task_id):
             loaded = self._load_locked(task_id)
             loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
             state = loaded["state"]
@@ -896,7 +926,7 @@ class Board:
         if artifact["task_id"] != task_id:
             raise ValidationError("artifact.task_id must match task_id")
         result_state: dict | None = None
-        with self._acquire_locks(self._lock_targets(task_id)):
+        with self._acquire_task_locks(task_id):
             loaded = self._load_locked(task_id)
             loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
             state = loaded["state"]
@@ -983,7 +1013,7 @@ class Board:
             raise ValidationError("verdict.task_id must match task_id")
         result_state: dict | None = None
         propagate_parent = False
-        with self._acquire_locks(self._lock_targets(task_id)):
+        with self._acquire_task_locks(task_id):
             loaded = self._load_locked(task_id)
             loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
             state = loaded["state"]
@@ -1172,7 +1202,7 @@ class Board:
             raise ValidationError("escalate reason must be at most 4000 characters")
         result_state: dict | None = None
         propagate_parent = False
-        with self._acquire_locks(self._lock_targets(task_id)):
+        with self._acquire_task_locks(task_id):
             loaded = self._load_locked(task_id)
             loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
             old_state = loaded["state"]
@@ -1205,7 +1235,7 @@ class Board:
                 "parent_task_id"
             )
         target = parent_id if parent_id and parent_id != task_id else task_id
-        with self._acquire_locks(self._lock_targets(target)):
+        with self._acquire_task_locks(target):
             loaded = self._load_locked(target)
             if loaded["state"]["child_task_ids"]:
                 loaded = self._reconcile_parent_locked(target, loaded, now_str)
@@ -1217,7 +1247,7 @@ class Board:
         if not isinstance(event_id, str) or not event_id:
             raise ValidationError("event_id must be a non-empty string")
         result_state: dict | None = None
-        with self._acquire_locks(self._lock_targets(task_id)):
+        with self._acquire_task_locks(task_id):
             loaded = self._load_locked(task_id)
             state = loaded["state"]
             if state["state"] not in TERMINAL_STATES:
@@ -1241,7 +1271,7 @@ class Board:
     def get_task(self, task_id: str) -> dict:
         validate_id(task_id, "task_id")
         now_str = self._now(None)
-        with self._acquire_locks(self._lock_targets(task_id)):
+        with self._acquire_task_locks(task_id):
             loaded = self._load_locked(task_id)
             loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
             return copy.deepcopy(loaded["state"])

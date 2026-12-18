@@ -91,6 +91,20 @@ MUTANTS = [
         "                if merge.returncode != 0:",
         "                if False:",
     ),
+    (
+        "parent task locks skip existing child locks",
+        "core/board.py",
+        "                child_ids = self._existing_child_lock_targets_locked(task_id)\n"
+        "                with self._acquire_locks(child_ids):",
+        "                child_ids = self._existing_child_lock_targets_locked(task_id)\n"
+        "                with self._acquire_locks([]):",
+    ),
+    (
+        "forged synthetic gate pass accepted",
+        "core/validation.py",
+        '            if checks[0]["exit_code"] not in (1, 2):',
+        "            if False:",
+    ),
 ]
 
 

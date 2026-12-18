@@ -1644,6 +1644,79 @@ class BoardTestCase(unittest.TestCase):
         state = GateRunner(self.board).run(task_id)
         self.assertEqual(state["state"], "VERIFYING")
 
+    def test_task_locks_cover_parent_and_existing_children(self):
+        parent_id = "task-lock-parent"
+        child_a = "task-lock-child-a"
+        child_b = "task-lock-child-b"
+        self.create_task(parent_id, children=[child_b, child_a])
+        self.create_task(child_a, parent=parent_id)
+        self.create_task(child_b, parent=parent_id)
+        contender = Board(
+            self.board_root, clock=fixed_clock, lock_timeout=0.05
+        )
+        with self.board._acquire_task_locks(parent_id):
+            for target in (parent_id, child_a, child_b):
+                with self.assertRaises(LockTimeout):
+                    with contender._acquire_locks([target]):
+                        pass
+        # All locks are released on exit.
+        with contender._acquire_task_locks(parent_id):
+            pass
+
+    def test_task_lock_targets_recomputed_under_parent_lock(self):
+        parent_id = "task-lock-recheck"
+        child_id = "task-lock-recheck-child"
+        self.create_task(parent_id, children=[child_id])
+        self.create_task(child_id, parent=parent_id)
+        calls: list[str] = []
+        real = self.board._existing_child_lock_targets_locked
+
+        def stale_first(task_id):
+            calls.append(task_id)
+            if len(calls) == 1:
+                # Simulate a child appearing after an unsafe pre-lock read.
+                return []
+            return real(task_id)
+
+        contender = Board(
+            self.board_root, clock=fixed_clock, lock_timeout=0.05
+        )
+        with mock.patch.object(
+            self.board,
+            "_existing_child_lock_targets_locked",
+            side_effect=stale_first,
+        ):
+            with self.board._acquire_task_locks(parent_id):
+                with self.assertRaises(LockTimeout):
+                    with contender._acquire_locks([child_id]):
+                        pass
+        # Stale read, recheck, then recomputed read + final recheck.
+        self.assertGreaterEqual(len(calls), 4)
+
+    def test_synthetic_gate_pass_verdict_rejected(self):
+        task_id = "task-forged-gate"
+        self.create_task(task_id, commands=[{"id": "ok", "command": "true"}])
+        self.board.dispatch(task_id)
+        artifact = self.artifact_for(task_id, {"out.txt": "ok\n"})
+        self.board.submit_artifact(task_id, artifact)
+        spec = self.board.get_spec(task_id)
+        task_dir = self.board.task_dir(task_id)
+        for check_id in ("baseline-integrity", "frozen-boundaries"):
+            forged = make_gate_verdict(
+                task_id,
+                artifact["artifact_id"],
+                f"att-{task_id}-r001-gate",
+                1,
+                exit_code=0,
+                checks=[{"id": check_id, "exit_code": 0}],
+                verdict_id=f"v-forged-{check_id}",
+            )
+            with self.assertRaises(ValidationError):
+                validate_verdict_aggregate(spec, forged, task_dir)
+            with self.assertRaises(ValidationError):
+                self.board.record_verdict(task_id, forged)
+        self.assertEqual(self.board.get_task(task_id)["state"], "GATE_CHECKING")
+
     def test_gate_aggregate_consistency_and_log_escape(self):
         spec = make_spec(
             "task-agg",
@@ -1733,6 +1806,8 @@ class BoardTestCase(unittest.TestCase):
                 ],
                 0,
             ),
+            gate([{"id": "baseline-integrity", "exit_code": 0}], 0),
+            gate([{"id": "frozen-boundaries", "exit_code": 0}], 0),
             gate(
                 [
                     {"id": "baseline-integrity", "exit_code": 1},
