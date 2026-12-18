@@ -1,5 +1,10 @@
 # Changelog
 
+## Versioning and tags
+
+- Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
+- Components do not get separate git tags; component versions live in `registry.json`.
+
 ## 0.2.0 — 2026-12-18
 
 - Consolidated both components into one self-contained monorepo:

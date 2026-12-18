@@ -12,7 +12,7 @@
       "notes": "Linux + systemd --user; live acceptance in isolated test group; Claude Code backend required manual MCP registration before codync-diy"
     }
   ],
-  "supported_runtime": "Linux + systemd --user, Python 3 stdlib",
+  "supported_runtime": "Linux + systemd --user, Python 3.12 (stdlib only)",
   "installer_behavior": "Prints the compatibility matrix summary from compatibility.json; does not enforce host version. The bundled extensions/01-outreach installer and its preflight perform the actual runtime checks (host service, token, database, host API, systemd user timer). No submodules are required.",
   "modules": {
     "outreach": {
@@ -20,7 +20,7 @@
       "path": "extensions/01-outreach",
       "requirements": [
         "Linux + systemd --user",
-        "Python 3 (stdlib only)",
+        "Python 3.12 (stdlib only)",
         "codync-host service running with local API on 127.0.0.1:19222",
         "~/.codync/token and ~/.codync/codync.db present",
         "Claude Code backend bots need codync_outreach registered in their project config"
@@ -30,7 +30,7 @@
       "version": "0.1.0",
       "path": "extensions/02-blackboard",
       "requirements": [
-        "Python 3 (stdlib only)",
+        "Python 3.12 (stdlib only)",
         "Git for workspace commits and git archive verifier sandbox",
         "No codync-host runtime dependency; tested baseline codync-host 2.64.3",
         "Optional developer/verifier backend CLI; Claude Code 2.1.352 was used for the v0.1.0 benchmark"
