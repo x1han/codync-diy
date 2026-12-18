@@ -17,7 +17,7 @@ codync-diy 是 Codync 的外部增强扩展集合，所有能力都运行在宿�
 
 ## 快速开始
 
-前提：Linux + systemd `--user`，Python 3，正在运行的 `codync-host`，以及 `~/.codync/token` 和 `~/.codync/codync.db`。
+前提：Linux + systemd `--user`，Python 3.12，正在运行的 `codync-host`，以及 `~/.codync/token` 和 `~/.codync/codync.db`。
 
 ```bash
 git clone https://github.com/x1han/codync-diy.git
