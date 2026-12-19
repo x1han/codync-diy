@@ -1,6 +1,6 @@
 # codync-outreach
 
-> **Component guide**: this is the component guide for the `extensions/01-outreach` outreach extension inside the [x1han/codync-diy](https://github.com/x1han/codync-diy) monorepo (folded in from the former standalone `codync-outreach` repo). Paths written as `extensions/01-outreach/...` are relative to the `codync-diy` repo root; inside this component directory, use the same paths without that prefix (for example `bash ops/install-codync-outreach-mcp.sh`). Whole-stack installation and the compatibility matrix live at the `codync-diy` repo root.
+> **Component guide**: this is the component guide for the `extensions/outreach` outreach extension inside the [x1han/codync-diy](https://github.com/x1han/codync-diy) monorepo (folded in from the former standalone `codync-outreach` repo). Paths written as `extensions/outreach/...` are relative to the `codync-diy` repo root; inside this component directory, use the same paths without that prefix (for example `bash ops/install-codync-outreach-mcp.sh`). Whole-stack installation and the compatibility matrix live at the `codync-diy` repo root.
 
 [English TL;DR](#english-tldr--quick-start) · [安装](#安装) · [预检](#预检-preflight) · [工具](#工具一览) · [权限与信任模型](#权限与信任模型) · [Live acceptance](#live-acceptance-codync-host-2643)
 
@@ -29,15 +29,15 @@ Two lanes:
 - **Lane A — reach a bot**: post a work order (`body` by default; legacy/strict three-part fields optional) into another bot's own chat and let its turn start a background thread; the delivery timer brings the result back to the caller's chat and wakes it.
 - **Lane B — reach a room**: post a trigger line into a group and wake one member; that member answers in the room in its own voice.
 
-The transport layer does **not** install or require team roles, reporting hierarchy, or a writing style. `strict_workorder` defaults to `false`; wording templates are neutral and configurable in `group_policy.json`. An optional sanitized team/writing template is provided at `extensions/01-outreach/examples/team-rules-template.md` for reference only and is not installed by default.
+The transport layer does **not** install or require team roles, reporting hierarchy, or a writing style. `strict_workorder` defaults to `false`; wording templates are neutral and configurable in `group_policy.json`. An optional sanitized team/writing template is provided at `extensions/outreach/examples/team-rules-template.md` for reference only and is not installed by default.
 
 Quick start on Linux (systemd --user, Python 3):
 
 ```bash
 git clone https://github.com/x1han/codync-diy.git
 cd codync-diy
-bash extensions/01-outreach/ops/install-codync-outreach-mcp.sh
-# 或在 extensions/01-outreach 目录内：bash ops/install-codync-outreach-mcp.sh
+bash extensions/outreach/ops/install-codync-outreach-mcp.sh
+# 或在 extensions/outreach 目录内：bash ops/install-codync-outreach-mcp.sh
 python3 ~/.local/bin/codync-outreach-mcp.py --preflight
 ```
 
@@ -46,10 +46,10 @@ The installer copies the server and modules into `~/.local/bin`, registers `cody
 Verify locally:
 
 ```bash
-python3 extensions/01-outreach/tests/test-outreach.py \
-  extensions/01-outreach/codync-outreach-mcp.py \
-  extensions/01-outreach/codync-outreach-deliver.py
-python3 extensions/01-outreach/mutation-outreach.py
+python3 extensions/outreach/tests/test-outreach.py \
+  extensions/outreach/codync-outreach-mcp.py \
+  extensions/outreach/codync-outreach-deliver.py
+python3 extensions/outreach/mutation-outreach.py
 ```
 
 Requires a running Codync host with `~/.codync/token` and `~/.codync/codync.db`. Tested against `codync-host 2.64.3` — live acceptance passed on 2026-12-18 (see Live acceptance). Not affiliated with Codync / leepokai. MIT licensed.
@@ -84,7 +84,7 @@ Requires a running Codync host with `~/.codync/token` and `~/.codync/codync.db`.
 ## 目录结构
 
 ```text
-extensions/01-outreach/
+extensions/outreach/
 ├── README.md
 ├── USAGE.md                            # 本完整说明（原独立仓库 README）
 ├── HISTORY.md
@@ -166,7 +166,7 @@ extensions/01-outreach/
 ```bash
 git clone https://github.com/x1han/codync-diy.git
 cd codync-diy
-bash extensions/01-outreach/ops/install-codync-outreach-mcp.sh
+bash extensions/outreach/ops/install-codync-outreach-mcp.sh
 ```
 
 安装脚本会做这些事：
@@ -185,14 +185,14 @@ bash extensions/01-outreach/ops/install-codync-outreach-mcp.sh
 
 ### 升级、旧版迁移与回滚
 
-- **正常升级**：重新运行 `bash extensions/01-outreach/ops/install-codync-outreach-mcp.sh`。安装脚本比较暂存 `SERVER_VERSION` 与已安装 `SERVER_VERSION`；新版本或相同版本允许继续，暂存版本更旧时默认拒绝，避免陈旧目录覆盖已安装版本。
+- **正常升级**：重新运行 `bash extensions/outreach/ops/install-codync-outreach-mcp.sh`。安装脚本比较暂存 `SERVER_VERSION` 与已安装 `SERVER_VERSION`；新版本或相同版本允许继续，暂存版本更旧时默认拒绝，避免陈旧目录覆盖已安装版本。
 - **旧版迁移**：若已安装的是旧部署且 `SERVER_VERSION` 更老（例如旧版记录为 `5.0.0`，公开版本为 `1.0.0`），确认这是从旧部署迁移到本组件后，显式运行：
 
   ```bash
-  bash extensions/01-outreach/ops/install-codync-outreach-mcp.sh --allow-downgrade
+  bash extensions/outreach/ops/install-codync-outreach-mcp.sh --allow-downgrade
   ```
 
-  脚本会打印 warning 并继续安装 `1.0.0`；不带该参数时仍会拒绝并提示使用 `--allow-downgrade`。`bash extensions/01-outreach/ops/install-codync-outreach-mcp.sh --help` 查看用法。迁移不会删除旧状态目录；`group_policy.json` 若已存在则不会被覆盖。
+  脚本会打印 warning 并继续安装 `1.0.0`；不带该参数时仍会拒绝并提示使用 `--allow-downgrade`。`bash extensions/outreach/ops/install-codync-outreach-mcp.sh --help` 查看用法。迁移不会删除旧状态目录；`group_policy.json` 若已存在则不会被覆盖。
 - **回滚**：本扩展不修改宿主二进制。回滚到旧部署时，重新部署旧版本文件并运行旧版安装流程，或按下方“卸载与回滚”移除本扩展安装物；MCP 配置备份位于 `~/.gemini/config/mcp_config.json.bak.*`。不要用 `--allow-downgrade` 把陈旧暂存目录当作正常升级来绕过版本检查。
 
 ---
@@ -252,21 +252,21 @@ python3 ~/.local/bin/codync-outreach-mcp.py --preflight
 
 ## 常驻指令（standing instructions）
 
-宿主把 bot 的 `description` 字段当作系统提示词。`extensions/01-outreach/tools/codync-set-instructions.py` 只替换其中一个 `## <section>` 段，其余内容保留。该脚本依赖宿主内部的 `updateBot` API（不是公开稳定契约，宿主升级后可能变化）。
+宿主把 bot 的 `description` 字段当作系统提示词。`extensions/outreach/tools/codync-set-instructions.py` 只替换其中一个 `## <section>` 段，其余内容保留。该脚本依赖宿主内部的 `updateBot` API（不是公开稳定契约，宿主升级后可能变化）。
 
 ```bash
 # 先看会改什么，不写入
-python3 extensions/01-outreach/tools/codync-set-instructions.py \
+python3 extensions/outreach/tools/codync-set-instructions.py \
   --bot "<bot-name>" \
   --section "outreach transport" \
-  --file extensions/01-outreach/templates/codync-outreach-rules.md \
+  --file extensions/outreach/templates/codync-outreach-rules.md \
   --dry-run
 
 # 实际写入（会先备份）
-python3 extensions/01-outreach/tools/codync-set-instructions.py \
+python3 extensions/outreach/tools/codync-set-instructions.py \
   --bot "<bot-name>" \
   --section "outreach transport" \
-  --file extensions/01-outreach/templates/codync-outreach-rules.md
+  --file extensions/outreach/templates/codync-outreach-rules.md
 ```
 
 注意：
@@ -424,22 +424,22 @@ python3 extensions/01-outreach/tools/codync-set-instructions.py \
 ```bash
 # 语法检查
 python3 -m py_compile \
-  extensions/01-outreach/codync-outreach-mcp.py \
-  extensions/01-outreach/codync-outreach-deliver.py \
-  extensions/01-outreach/codync-outreach-workorder.py \
-  extensions/01-outreach/codync-outreach-state.py \
-  extensions/01-outreach/codync-outreach-room.py \
-  extensions/01-outreach/mutation-outreach.py \
-  extensions/01-outreach/tools/codync-set-instructions.py \
-  extensions/01-outreach/tests/test-outreach.py
+  extensions/outreach/codync-outreach-mcp.py \
+  extensions/outreach/codync-outreach-deliver.py \
+  extensions/outreach/codync-outreach-workorder.py \
+  extensions/outreach/codync-outreach-state.py \
+  extensions/outreach/codync-outreach-room.py \
+  extensions/outreach/mutation-outreach.py \
+  extensions/outreach/tools/codync-set-instructions.py \
+  extensions/outreach/tests/test-outreach.py
 
 # 安装脚本语法与旧版迁移测试
-bash -n extensions/01-outreach/ops/install-codync-outreach-mcp.sh
-bash -n extensions/01-outreach/tests/test-installer-migration.sh
-bash extensions/01-outreach/tests/test-installer-migration.sh
+bash -n extensions/outreach/ops/install-codync-outreach-mcp.sh
+bash -n extensions/outreach/tests/test-installer-migration.sh
+bash extensions/outreach/tests/test-installer-migration.sh
 
 # 单元测试（输出 every check passed 表示全部通过）
-cd extensions/01-outreach
+cd extensions/outreach
 python3 tests/test-outreach.py codync-outreach-mcp.py codync-outreach-deliver.py
 
 # 变异测试（预期 53/53 全部被抓住）

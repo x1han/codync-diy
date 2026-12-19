@@ -81,7 +81,7 @@ done
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPAT_JSON="$ROOT/compatibility.json"
 REGISTER_PY="$ROOT/ops/register-claude-mcp.py"
-OUTREACH_INSTALL="$ROOT/extensions/01-outreach/ops/install-codync-outreach-mcp.sh"
+OUTREACH_INSTALL="$ROOT/extensions/outreach/ops/install-codync-outreach-mcp.sh"
 
 # Verify the repo root looks complete before doing anything.
 for required in "$COMPAT_JSON" "$REGISTER_PY" "$ROOT/registry.json"; do
@@ -157,7 +157,7 @@ PYEOF
 if [ "$SKIP_OUTREACH" -eq 0 ]; then
   if [ ! -f "$OUTREACH_INSTALL" ]; then
     echo "  !! missing outreach extension installer: $OUTREACH_INSTALL" >&2
-    echo "     checkout is missing the extension; re-clone the repo or run: git checkout -- extensions/01-outreach" >&2
+    echo "     checkout is missing the extension; re-clone the repo or run: git checkout -- extensions/outreach" >&2
     exit 1
   fi
   echo "== Installing outreach extension =="

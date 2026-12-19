@@ -8,12 +8,12 @@ codync-diy 是 Codync 的外部增强扩展集合，所有能力都运行在宿�
 
 | 扩展 | 版本 | 解决什么 | 何时使用 |
 |---|---|---|---|
-| [`01-outreach`](extensions/01-outreach/README.md) | 1.0.0 | 跨 bot 通信：工作单投递与结果回传、群聊触发、群安全护栏 | bot 需要在私聊或群聊之间传递工作并回收结果时 |
-| [`02-blackboard`](extensions/02-blackboard/README.md) | 0.1.0 | 基于共享黑板的开发协作状态机：确定性门禁与独立复验 | 中大型、高可靠要求的开发任务需要可验证交付流程时 |
+| [`outreach`](extensions/outreach/README.md) | 1.0.0 | 跨 bot 通信：工作单投递与结果回传、群聊触发、群安全护栏 | bot 需要在私聊或群聊之间传递工作并回收结果时 |
+| [`blackboard`](extensions/blackboard/README.md) | 0.1.0 | 基于共享黑板的开发协作状态机：确定性门禁与独立复验 | 中大型、高可靠要求的开发任务需要可验证交付流程时 |
 
 ## 分层关系
 
-`01-outreach` 位于 L4/L5 传输层，`02-blackboard` 位于 L7 协作执行层，两者解耦，可独立使用，也可组合使用。
+`outreach` 位于 L4/L5 传输层，`blackboard` 位于 L7 协作执行层，两者解耦，可独立使用，也可组合使用。
 
 ## 快速开始
 
@@ -31,18 +31,18 @@ bash install-codync-diy.sh --claude-project /path/to/workspace
 python3 ~/.local/bin/codync-outreach-mcp.py --preflight
 ```
 
-`--claude-project` 可重复；完整参数见 `bash install-codync-diy.sh --help`。`02-blackboard` 是库组件，不通过 MCP 注册，按[组件说明](extensions/02-blackboard/README.md)使用。
+`--claude-project` 可重复；完整参数见 `bash install-codync-diy.sh --help`。`blackboard` 是库组件，不通过 MCP 注册，按[组件说明](extensions/blackboard/README.md)使用。
 
 ## 环境与兼容
 
 - 运行时：Linux + systemd `--user`，Python 3.12（仅标准库），已测试 `codync-host 2.64.3`；详见 `compatibility.json`。
-- `01-outreach` 只读访问本地 SQLite，并调用 `127.0.0.1:19222` 本地 API。
-- `02-blackboard` 不依赖宿主运行时，需要 Python 标准库与 Git。
+- `outreach` 只读访问本地 SQLite，并调用 `127.0.0.1:19222` 本地 API。
+- `blackboard` 不依赖宿主运行时，需要 Python 标准库与 Git。
 
 ## 目录导航
 
-- `extensions/01-outreach/` — outreach 扩展（[README](extensions/01-outreach/README.md) / [USAGE](extensions/01-outreach/USAGE.md)）
-- `extensions/02-blackboard/` — blackboard 扩展（[README](extensions/02-blackboard/README.md)）
+- `extensions/outreach/` — outreach 扩展（[README](extensions/outreach/README.md) / [USAGE](extensions/outreach/USAGE.md)）
+- `extensions/blackboard/` — blackboard 扩展（[README](extensions/blackboard/README.md)）
 - `install-codync-diy.sh`、`ops/register-claude-mcp.py` — 统一安装与 Claude Code 注册
 - `registry.json`、`compatibility.json` — 组件注册表与兼容矩阵
 - `CHANGELOG.md`、`HISTORY.md` — 版本与历史记录

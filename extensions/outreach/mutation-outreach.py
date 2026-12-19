@@ -6,7 +6,7 @@ fail (red) on the check that covers that fix.  A mutation that leaves the
 suite green means the fix is not covered by any test - which means the fix
 could be undone without anybody noticing.
 
-    python3 extensions/01-outreach/mutation-outreach.py
+    python3 extensions/outreach/mutation-outreach.py
 
 The server is in four files now - the server itself, the work order's
 rules, the state between turns and the room's budget - so a mutation may

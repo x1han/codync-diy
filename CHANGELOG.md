@@ -8,12 +8,12 @@
 ## 0.2.0 — 2026-12-18
 
 - Consolidated both components into one self-contained monorepo:
-  - `extensions/01-outreach` now contains the outreach extension code, templates,
+  - `extensions/outreach` now contains the outreach extension code, templates,
     installer, tools, tests, mutation harness, README, and usage guide (provenance:
     `codync-outreach` v1.0.0, commit
     `cfbd9cfb6e9d10132bbd6adfe93bf56ce335d6df`). Former root `README.md` is preserved
     as `USAGE.md`; `LICENSE`, `CHANGELOG.md`, and `HISTORY.md` are copied alongside.
-  - `extensions/02-blackboard` now contains the blackboard component
+  - `extensions/blackboard` now contains the blackboard component
     (`core/`, `adapters/`, `benchmarks/`, `profiles/`, `schema/`, `tests/`, `docs/`,
     `README.md`, `LICENSE`, `CHANGELOG.md`, `HISTORY.md`; provenance:
     `agent-blackboard` v0.1.0, commit
@@ -28,9 +28,9 @@
 - Updated `compatibility.json` module entries to `version` / `path` / `requirements`
   and documented that the bundled extensions require no submodules.
 - Updated `install-codync-diy.sh`: delegates to
-  `extensions/01-outreach/ops/install-codync-outreach-mcp.sh`, prints component
+  `extensions/outreach/ops/install-codync-outreach-mcp.sh`, prints component
   `version` / `path` in the compatibility summary, and reports a missing extension
-  checkout with re-clone or `git checkout -- extensions/01-outreach` guidance.
+  checkout with re-clone or `git checkout -- extensions/outreach` guidance.
 - Updated root tests and CI for the monorepo: extension path and no-gitlink checks,
   full-tree text hygiene and sanitization gates, blackboard unit/mutation jobs, and
   outreach unit/installer-migration/mutation jobs.

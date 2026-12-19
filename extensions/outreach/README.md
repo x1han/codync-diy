@@ -1,6 +1,6 @@
-# 01-outreach
+# outreach
 
-`01-outreach` 是 codync-diy 的 L4/L5 传输层扩展（1.0.0，核心已冻结），供 Codync bot 在宿主之外跨会话通信：
+`outreach` 是 codync-diy 的 L4/L5 传输层扩展（1.0.0，核心已冻结），供 Codync bot 在宿主之外跨会话通信：
 
 - 把工作单投进目标 bot 的私聊，并由回传定时器把结果带回派活者；
 - 把触发语投进群聊并唤醒指定成员，在群内用自己的话回答；

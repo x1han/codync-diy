@@ -85,8 +85,8 @@ jobs:
         run: |
           set -euo pipefail
           bash -n install-codync-diy.sh
-          bash -n extensions/01-outreach/ops/install-codync-outreach-mcp.sh
-          bash -n extensions/01-outreach/tests/test-installer-migration.sh
+          bash -n extensions/outreach/ops/install-codync-outreach-mcp.sh
+          bash -n extensions/outreach/tests/test-installer-migration.sh
 
       - name: Check UTF-8 no BOM and LF
         shell: bash
@@ -128,21 +128,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s extensions/02-blackboard/tests -v
+          python3 -m unittest discover -s extensions/blackboard/tests -v
 
       - name: Run outreach tests
         shell: bash
         run: |
           set -euo pipefail
-          python3 extensions/01-outreach/tests/test-outreach.py \
-            extensions/01-outreach/codync-outreach-mcp.py \
-            extensions/01-outreach/codync-outreach-deliver.py
+          python3 extensions/outreach/tests/test-outreach.py \
+            extensions/outreach/codync-outreach-mcp.py \
+            extensions/outreach/codync-outreach-deliver.py
 
       - name: Run outreach installer migration test
         shell: bash
         run: |
           set -euo pipefail
-          bash extensions/01-outreach/tests/test-installer-migration.sh
+          bash extensions/outreach/tests/test-installer-migration.sh
 
   mutation-blackboard:
     runs-on: ubuntu-latest
@@ -156,7 +156,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 extensions/02-blackboard/tests/mutation-blackboard.py
+          python3 extensions/blackboard/tests/mutation-blackboard.py
 
   mutation-outreach:
     runs-on: ubuntu-latest
@@ -170,4 +170,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 extensions/01-outreach/mutation-outreach.py
+          python3 extensions/outreach/mutation-outreach.py

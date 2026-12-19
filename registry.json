@@ -19,33 +19,33 @@
   "modules": [
     {
       "id": "outreach",
-      "path": "extensions/01-outreach",
+      "path": "extensions/outreach",
       "version": "1.0.0",
       "layer": "L4/L5 transport",
-      "entry": "extensions/01-outreach",
+      "entry": "extensions/outreach",
       "frozen": true,
       "tested_hosts": [
         "codync-host 2.64.3"
       ],
       "verify": [
-        "bash extensions/01-outreach/ops/install-codync-outreach-mcp.sh --help",
-        "python3 extensions/01-outreach/tests/test-outreach.py extensions/01-outreach/codync-outreach-mcp.py extensions/01-outreach/codync-outreach-deliver.py",
-        "python3 extensions/01-outreach/codync-outreach-mcp.py --preflight"
+        "bash extensions/outreach/ops/install-codync-outreach-mcp.sh --help",
+        "python3 extensions/outreach/tests/test-outreach.py extensions/outreach/codync-outreach-mcp.py extensions/outreach/codync-outreach-deliver.py",
+        "python3 extensions/outreach/codync-outreach-mcp.py --preflight"
       ]
     },
     {
       "id": "blackboard",
-      "path": "extensions/02-blackboard",
+      "path": "extensions/blackboard",
       "version": "0.1.0",
       "layer": "L7 collaboration protocol",
-      "entry": "extensions/02-blackboard/core",
+      "entry": "extensions/blackboard/core",
       "frozen": false,
       "tested_hosts": [
         "codync-host 2.64.3"
       ],
       "verify": [
-        "python3 -m unittest discover -s extensions/02-blackboard/tests",
-        "python3 extensions/02-blackboard/tests/mutation-blackboard.py"
+        "python3 -m unittest discover -s extensions/blackboard/tests",
+        "python3 extensions/blackboard/tests/mutation-blackboard.py"
       ]
     }
   ],

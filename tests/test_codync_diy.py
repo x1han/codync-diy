@@ -21,8 +21,8 @@ HELPER = ROOT / "ops" / "register-claude-mcp.py"
 INSTALLER = ROOT / "install-codync-diy.sh"
 REGISTRY = ROOT / "registry.json"
 COMPAT = ROOT / "compatibility.json"
-OUTREACH_DIR = ROOT / "extensions" / "01-outreach"
-BLACKBOARD_DIR = ROOT / "extensions" / "02-blackboard"
+OUTREACH_DIR = ROOT / "extensions" / "outreach"
+BLACKBOARD_DIR = ROOT / "extensions" / "blackboard"
 BACKUP_RE = re.compile(r"\.bak\.\d{8}T\d{6}Z$")
 
 
@@ -72,20 +72,20 @@ class SchemaTests(unittest.TestCase):
             [item["id"] for item in data["modules"]], ["outreach", "blackboard"]
         )
         outreach = data["modules"][0]
-        self.assertEqual(outreach["path"], "extensions/01-outreach")
+        self.assertEqual(outreach["path"], "extensions/outreach")
         self.assertEqual(outreach["version"], "1.0.0")
         self.assertEqual(outreach["layer"], "L4/L5 transport")
-        self.assertEqual(outreach["entry"], "extensions/01-outreach")
+        self.assertEqual(outreach["entry"], "extensions/outreach")
         self.assertIs(outreach["frozen"], True)
         self.assertEqual(outreach["tested_hosts"], ["codync-host 2.64.3"])
         self.assertIsInstance(outreach["verify"], list)
         self.assertTrue(outreach["verify"])
 
         blackboard = data["modules"][1]
-        self.assertEqual(blackboard["path"], "extensions/02-blackboard")
+        self.assertEqual(blackboard["path"], "extensions/blackboard")
         self.assertEqual(blackboard["version"], "0.1.0")
         self.assertEqual(blackboard["layer"], "L7 collaboration protocol")
-        self.assertEqual(blackboard["entry"], "extensions/02-blackboard/core")
+        self.assertEqual(blackboard["entry"], "extensions/blackboard/core")
         self.assertIs(blackboard["frozen"], False)
         self.assertEqual(blackboard["tested_hosts"], ["codync-host 2.64.3"])
         self.assertIsInstance(blackboard["verify"], list)
@@ -124,14 +124,14 @@ class SchemaTests(unittest.TestCase):
         self.assertIsInstance(data["modules"], dict)
         outreach = data["modules"]["outreach"]
         self.assertEqual(outreach["version"], "1.0.0")
-        self.assertEqual(outreach["path"], "extensions/01-outreach")
+        self.assertEqual(outreach["path"], "extensions/outreach")
         self.assertNotIn("pinned_tag", outreach)
         self.assertNotIn("pinned_commit", outreach)
         self.assertIsInstance(outreach["requirements"], list)
         self.assertTrue(outreach["requirements"])
         blackboard = data["modules"]["blackboard"]
         self.assertEqual(blackboard["version"], "0.1.0")
-        self.assertEqual(blackboard["path"], "extensions/02-blackboard")
+        self.assertEqual(blackboard["path"], "extensions/blackboard")
         self.assertNotIn("pinned_tag", blackboard)
         self.assertNotIn("pinned_commit", blackboard)
         self.assertIsInstance(blackboard["requirements"], list)
@@ -510,7 +510,7 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((self.fake_home / ".claude.json").exists())
 
     def test_missing_outreach_installer_fails_without_skip(self):
-        # Simulate a checkout missing extensions/01-outreach in a temporary
+        # Simulate a checkout missing extensions/outreach in a temporary
         # copy; never invoke the real outreach installer.
         temp_root = self.base / "repo-copy"
         (temp_root / "ops").mkdir(parents=True)
@@ -534,7 +534,7 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("missing outreach extension installer", missing.stderr)
-        self.assertIn("git checkout -- extensions/01-outreach", missing.stderr)
+        self.assertIn("git checkout -- extensions/outreach", missing.stderr)
         self.assertNotIn("git submodule", missing.stderr)
 
     def test_allow_downgrade_forwarded_and_failure_propagates(self):
@@ -550,7 +550,7 @@ class InstallerTests(unittest.TestCase):
         fake_install = (
             temp_root
             / "extensions"
-            / "01-outreach"
+            / "outreach"
             / "ops"
             / "install-codync-outreach-mcp.sh"
         )
