@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bpc.manage:schema:team-profile:v1",
+  "title": "bpc.manage team profile",
+  "description": "Generalized organization profile (team_profile.json) shared by bpc.manage, outreach, and blackboard (Spec v1 / compiler pending). Declares the company identity and role entries: admin, optional lead, workers mapping, and lenses mapping. The document schema identifier is 'bpc.manage/v1'. Real names, handles, and identities live only in private deployment configuration, never in the public repository.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "company",
+    "admin",
+    "workers",
+    "lenses"
+  ],
+  "properties": {
+    "schema": {
+      "const": "bpc.manage/v1",
+      "description": "Schema identifier. Every bpc.manage/v1 document uses this exact string."
+    },
+    "company": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug",
+          "description": "Company profile key referenced by manifest.company."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Display name injected as {{company.name}}."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Optional private-deployment note; not injected into standing instructions."
+        }
+      }
+    },
+    "admin": {
+      "$ref": "#/$defs/roleEntry",
+      "description": "Required admin role entry. Selected by a manifest with role 'admin'."
+    },
+    "lead": {
+      "$ref": "#/$defs/roleEntry",
+      "description": "Optional lead role entry. When absent the profile is still valid, but no lead bot can be compiled and a manifest with role 'lead' fails validation with exit 1. No lead identity is synthesized and no lead.* variables exist in the variable whitelist."
+    },
+    "workers": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/slug"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/roleEntry"
+      },
+      "description": "Required mapping from worker bot key to role entry. A manifest with role 'worker' resolves team_profile.workers[manifest.id]."
+    },
+    "lenses": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/slug"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/roleEntry"
+      },
+      "description": "Mapping from lens key to role entry (may be an empty object). A manifest with role 'lens' resolves team_profile.lenses[manifest.id]."
+    }
+  },
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,47}$",
+      "description": "Lowercase ASCII identifier: letters, digits, and hyphens; starts with a letter or digit; 2-48 characters."
+    },
+    "roleEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "title",
+        "identity_anchor"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name injected as {{bot.name}}."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Role title injected as {{role.title}}."
+        },
+        "identity_anchor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Identity Anchor text injected as {{identity.anchor}} into the locked identity-anchor section of the compiled standing instructions."
+        },
+        "interaction_mode": {
+          "$ref": "#/$defs/interactionMode",
+          "description": "Optional interaction-mode defaults for this role entry. Manifest interaction_mode fields take precedence when present; schema defaults apply otherwise."
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Optional private-deployment note; not injected into standing instructions."
+        }
+      }
+    },
+    "interactionMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Explicit interaction-mode configuration. Mode names are 'x-as-a-service', 'collaboration' (time-boxed), and 'facilitating'. The mix percentages must sum to 100; the compiler checks this and fails with exit 1 when it does not.",
+      "properties": {
+        "default": {
+          "type": "string",
+          "enum": [
+            "x-as-a-service",
+            "collaboration",
+            "facilitating"
+          ],
+          "default": "x-as-a-service",
+          "description": "Default interaction mode for most turns."
+        },
+        "mix": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {
+            "x_as_a_service": 80,
+            "collaboration": 15,
+            "facilitating": 5
+          },
+          "properties": {
+            "x_as_a_service": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 80
+            },
+            "collaboration": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 15
+            },
+            "facilitating": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 5
+            }
+          },
+          "description": "Target mode mix in percent: x-as-a-service default about 80%, time-boxed collaboration about 15%, facilitating about 5%. Sum must be 100."
+        }
+      }
+    }
+  }
+}
