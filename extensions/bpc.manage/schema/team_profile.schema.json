@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:bpc.manage:schema:team-profile:v1",
   "title": "bpc.manage team profile",
-  "description": "Generalized organization profile (team_profile.json) shared by bpc.manage, outreach, and blackboard (Spec v1 / compiler pending). Declares the company identity and role entries: admin, optional lead, workers mapping, and lenses mapping. The document schema identifier is 'bpc.manage/v1'. Real names, handles, and identities live only in private deployment configuration, never in the public repository.",
+  "description": "Generalized organization profile (team_profile.json) consumed by bpc.manage. Planned to be shared with outreach and blackboard in a future step (not yet implemented). Declares the company identity and role entries: admin, optional lead, workers mapping, and lenses mapping. The document schema identifier is 'bpc.manage/v1'. Real names, handles, and identities live only in private deployment configuration, never in the public repository.",
   "type": "object",
   "additionalProperties": false,
   "required": [

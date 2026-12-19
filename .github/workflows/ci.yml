@@ -33,7 +33,7 @@ jobs:
           # itself never contains a literal token; the scan covers the whole
           # repo including .github and only skips .git and __pycache__.
           pattern = base64.b64decode(
-              "c0FJdHVybnxkZXZhbXzlhrDnrrHkuInljLp8XGJFdmVcYnxcYklyZW5cYnxcYk9yZW5cYnxcYktzaVxifFxiRmllblxifFxiU2llblxifFxiQm9cYg=="
+              "c0FJdHVybnxkZXZhbXzlhrDnrrHkuInljLp8XGJFdmVcYnxcYklyZW5cYnxcYk9yZW5cYnxcYktzaVxifFxiRmllblxifFxiU2llblxifFxiQm9cYnxcYkFHRU5UU1wubWFuYWdlXGI="
           ).decode("utf-8")
           rx = re.compile(pattern)
           bad = []

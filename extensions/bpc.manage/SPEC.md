@@ -4,24 +4,26 @@
 
 ## 1. 命名与范围
 
-- 扩展名、目录名、文档标题统一为 `bpc.manage`；目录是 `extensions/bpc.manage/`，与 `extensions/outreach/`、`extensions/blackboard/` 并列，不进入 `AGENTS.manage`。
-- 文档 schema 标识统一为 `bpc.manage/v1`，出现在 `team_profile.json` 与每个每 Bot 清单（manifest）的 `schema` 字段中。
+- 扩展名、目录名、文档标题统一为 `bpc.manage`；目录是 `extensions/bpc.manage/`，与 `extensions/outreach/`、`extensions/blackboard/` 并列。
+- 文档 schema 标识统一为 `bpc.manage/v1`，出现在 `team_profile.json` 与每个 bot 的清单（manifest）的 `schema` 字段中。
 - 工具与私人内容 100% 物理分离：公开仓库只放规格、Schema、通用脱敏模板与占位符示例；真实组织名、角色人名、私人路径、真实 bot id、部署数据只存在于公开仓库之外的私人部署配置目录，永不提交。
-- 公开仓库受 CI sanitization gate 扫描，禁止内部名称、公司名、角色人名、内部路径与真实 bot id 进入任何文件。
+- 公开仓库受 CI sanitization gate 扫描；门禁使用固定禁止词表拦截已知内部名称，不能覆盖通用公司名、内部路径或真实 bot id，其余内容依赖人工评审。
 
 ## 2. 输入模型
 
-`bpc.manage` 直接消费与 `outreach` / `blackboard` 共用的同一份 `team_profile.json`，再加每 Bot 清单和 md 片段：
+`bpc.manage` 的输入是 `team_profile.json`，再加每个 bot 的清单和 md 片段。`team_profile.json` 当前仅由 `bpc.manage` 自身使用；计划与 `outreach` / `blackboard` 共享该配置，但尚未实现（not yet implemented）：
 
 1. **`team_profile.json`**（`schema/team_profile.schema.json`）：泛化组织配置。
-   - `company`：`{ id, name }`，组织标识。
+   - `company`：`{ id, name }`，组织标识；可选 `description` 备注（不注入指令）。
    - `admin`：必需，单一 admin 角色条目。
    - `lead`：可选，单一 lead 角色条目；缺省时 `team_profile` 本身仍然合法。
    - `workers`：必需映射，键为 worker bot key，值为角色条目。
    - `lenses`：映射，键为 lens key，值为角色条目（可为空对象）。
    - 角色条目包含 `name`、`title`、`identity_anchor`，可选 `interaction_mode` 与 `notes`。
-2. **每 Bot 清单**（`schema/manifest.schema.json`）：`schema`、`id`、`company`、`role`、`interaction_mode`、`includes`、`on_demand`、`overrides`、`budget`、`deploy`。
+2. **每个 bot 的清单**（`schema/manifest.schema.json`）：`schema`、`id`、`company`、`role`、`interaction_mode`、`includes`、`on_demand`、`overrides`、`budget`、`deploy`。
 3. **md 片段与节**：角色模板或部署方片段，可带片段级 front matter 和节级锁定标记（见第 4、5 节）。
+
+两份 Schema 均重复定义了 `slug` 与 `interactionMode` 两个 `$defs`，修改时须保持同步。
 
 角色绑定规则：
 
@@ -44,8 +46,8 @@
 |---|---|---|
 | `company.id` | `team_profile.company.id` | 组织标识键 |
 | `company.name` | `team_profile.company.name` | 组织显示名 |
-| `bot.id` | `manifest.id` | 当前 Bot 清单键 |
-| `bot.name` | 解析出的角色条目 `name` | Bot 显示名 |
+| `bot.id` | `manifest.id` | 当前 bot 清单键 |
+| `bot.name` | 解析出的角色条目 `name` | bot 显示名 |
 | `role.kind` | `manifest.role` | `admin` / `lead` / `worker` / `lens` |
 | `role.key` | 单例角色为 `admin` / `lead`；worker/lens 为 `manifest.id` | 角色映射键 |
 | `role.title` | 角色条目 `title` | 角色头衔 |
@@ -55,7 +57,7 @@
 
 ### 3.2 自动注入规则
 
-- **Identity Anchor 自动注入**：角色模板的 `identity-anchor` 节标记为 `locked: true`，正文只写变量占位符；编译器从 `team_profile.json` 对应角色条目自动注入 `{{bot.name}}`、`{{role.title}}`、`{{company.name}}`、`{{identity.anchor}}` 等。清单与下层片段不得重写已锁定的 Identity Anchor 节。
+- **Identity Anchor 自动注入**：角色模板的 `identity-anchor` 节标记为 `locked: true`，正文含固定文字与白名单变量占位符，不得写死身份值；编译器从 `team_profile.json` 对应角色条目自动注入 `{{bot.name}}`、`{{role.title}}`、`{{company.name}}`、`{{identity.anchor}}` 等。清单与下层片段不得重写已锁定的 Identity Anchor 节。
 - **交互模式自动注入**：按字段逐级取值，优先级 `manifest.interaction_mode` > 角色条目 `interaction_mode` > Schema 默认值。默认 `default = "x-as-a-service"`；默认占比 `x_as_a_service=80`、`collaboration=15`、`facilitating=5`。解析后的三档占比之和必须为 100，否则 exit 1。`{{interaction.mode}}` 注入默认模式名，`{{interaction.mix}}` 注入渲染后的占比字符串。
 - 替换为**单遍扫描**：变量值写入后不再被当作模板二次展开；来源值中出现 `{{` 或 `}}` 时在校验阶段拒绝，exit 1。
 
@@ -88,7 +90,7 @@ locked: false
 ---
 ```
 
-- 允许键：`id`（必需，可寻址片段 id，小写 ASCII 与连字符）、`role`（可选，仅内置角色模板使用）、`locked`（可选布尔，默认 `false`）。
+- 允许键：`id`（必需，可寻址片段 id，2–48 位小写 ASCII 字母/数字/连字符，规则同 Schema `slug`）、`role`（可选，仅内置角色模板使用）、`locked`（可选布尔，默认 `false`）。
 - `locked: true` 表示整个片段（含全部节）锁定。
 - 未知键、缺少 `id`、不可解析或非法 `locked` 值按第 6 节退出码处理（元数据畸形属于不可判定 exit 2；缺必需键等确定性错误 exit 1）。
 
@@ -98,7 +100,7 @@ locked: false
 
 ```markdown
 <!-- bpc.manage:section id=identity-anchor locked=true -->
-## Identity Anchor
+## Identity anchor
 ...
 <!-- /bpc.manage:section -->
 ```
@@ -117,6 +119,7 @@ locked: false
 - 任何地址（片段或节）出现多个定义时：
   - 只要其中任一有效定义为 `locked: true`，直接冲突 **exit 1**；声明 override 也不能放行。
   - 全部为非锁定时，必须存在匹配的已声明 override；未声明 override 的冲突 **exit 1**。
+- 同一片段内重复节 id 属于畸形元数据，按第 6 节返回 **exit 2**；跨片段地址重复按上述冲突规则处理。
 - 锁定状态属于目标身份的一部分；下层不得改变锁定状态。
 
 ### 5.2 Override 声明方式
@@ -142,17 +145,17 @@ locked: false
 
 ## 6. 预算、编译输出与命令
 
-### 6.1 预算与首期策略
+### 6.1 预算与当前策略
 
-- 首期策略 = **精简编译内联 + 深层模式按需指针**：
+- 当前策略 = **精简编译内联 + 深层模式按需指针**：
   - 常驻编译内联建议 1500–2200 字符；`warn_chars = 2200`（超过只告警，exit 0）；`max_chars = 3800` 为硬上限（超过 exit 1）。
-  - 3800 字符硬上限为宿主 `updateBot` 的 4000 字符限制留出余量；`warn_chars` 不得大于 `max_chars`。
+  - 3800 字符硬上限为宿主 `updateBot` 的 4000 字符限制留出余量；`warn_chars` 不得大于 `max_chars`（违例 exit 1）。
   - 编译器同时输出 `chars` 与估算 token：`estimated_tokens = ceil(chars / 4)`（粗略估算，不声称精确分词）。
 - 深层内容只放 `on_demand` 指针（trigger 词 + `builtin:` / `local:` 引用），不内联进常驻指令。
 - 必须删除与宿主 MCP Tool Schema 重复的操作手册：工具参数以宿主 MCP Tool Schema 为唯一来源，模板只保留极简清单与指针。
 - 部署只允许走宿主 `updateBot`；严禁绕过 `updateBot` 直接调用私有 API。
 
-### 6.2 计划命令（Spec v1 / compiler pending）
+### 6.2 计划命令
 
 | 命令 | 作用 | 写入 |
 |---|---|---|
@@ -167,7 +170,7 @@ locked: false
 | 退出码 | 含义 | 示例 |
 |---|---|---|
 | `0` | 成功（允许告警） | 编译成功；仅触发 `warn_chars` 告警；`check-live` 一致 |
-| `1` | 确定性校验失败或冲突 | Schema 不合法；未知/缺值变量；缺失必需角色或所选可选角色 lead 未配置；占比之和不为 100；超过 `max_chars`；未声明 override 的冲突；override 指向锁定目标；锁定定义碰撞；悬空引用；`check-live` 发现漂移 |
+| `1` | 确定性校验失败或冲突 | Schema 不合法；未知/缺值变量；缺失必需角色或所选可选角色 lead 未配置；占比之和不为 100；`warn_chars` 大于 `max_chars`；超过 `max_chars`；未声明 override 的冲突；override 指向锁定目标；锁定定义碰撞；悬空引用；`check-live` 发现漂移 |
 | `2` | 不可判定（编译器不猜测，交人裁定） | front matter/节标记畸形或 `locked` 值非法；同一片段内重复节 id；同一 target 的冲突 override 声明；锁定元数据互相矛盾；`check-live` 无法读取或比较线上状态；命令行用法错误 |
 
 退出码 1 或 2 时不得写出产物或执行部署。
@@ -177,11 +180,11 @@ locked: false
 `templates/roles/` 下四套通用脱敏模板：`admin.md`、`lead.md`、`worker.md`、`lens.md`。它们只含通用职责、交互模式默认值、清单式触发词/指针、锁定的 Identity Anchor 与 Hard red lines，以及格式/审美标尺；不含私人姓名、公司名、路径或真实 bot id。各模板默认交互模式：
 
 - `admin.md`：X-as-a-Service（策略/部署/回滚规划用限时 Collaboration；帮助定义配置用 Facilitating）。
-- `lead.md`：限时 Collaboration（计划达成后回到 X-as-a-Service；帮助他人决策用 Facilitating）。
+- `lead.md`：默认模式来自 profile/manifest（Schema 默认 X-as-a-Service，80/15/5）；限时 Collaboration 用于有界计划、拆解与冲突处理，计划达成后回到 X-as-a-Service；帮助他人形成自己的决定用 Facilitating。
 - `worker.md`：X-as-a-Service（仅在被明确开启限时问题窗口时用 Collaboration）。
 - `lens.md`：X-as-a-Service（独立评审；被要求时用限时 Collaboration 讨论；Facilitating 仅用于帮助对方形成自己的问题）。
 
-## 8. 本步边界
+## 8. 当前范围
 
-- 本步只交付规格、Schema、角色模板与示例；不写编译器实现、不写测试、不引入第三方依赖、不改根 `registry.json` / 安装脚本 / CI / 其他 extensions。
+- 当前只交付规格、Schema、角色模板与示例；不写编译器实现、不写测试、不引入第三方依赖；除为避免内部名称泄露而更新 CI 脱敏禁止词表外，不改根 `registry.json` / 安装脚本 / 其他 extensions。
 - 示例文件中的组织名、机器名、角色名与目标均为占位符；真实部署数据永不进入公开仓库。

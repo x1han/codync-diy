@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:bpc.manage:schema:manifest:v1",
   "title": "bpc.manage per-bot manifest",
-  "description": "Minimal per-bot manifest for bpc.manage (Spec v1 / compiler pending). Binds one bot to the shared team profile and declares role, interaction-mode defaults, included fragments, on-demand pointers, declared overrides, budget, and deploy target. The document schema identifier is 'bpc.manage/v1'.",
+  "description": "Minimal per-bot manifest for bpc.manage. Binds one bot to the team profile and declares role, interaction-mode defaults, included fragments, on-demand pointers, declared overrides, budget, and deploy target. The document schema identifier is 'bpc.manage/v1'.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -24,7 +24,7 @@
     },
     "company": {
       "$ref": "#/$defs/slug",
-      "description": "Company profile key. Must equal team_profile.company.id; binds this manifest to one shared team_profile.json."
+      "description": "Company profile key. Must equal team_profile.company.id; binds this manifest to a team_profile.json."
     },
     "role": {
       "type": "string",
