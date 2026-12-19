@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Mutation check: every seeded compiler fault must make the tests fail.
+
+Each mutation edits a copy of the compiler in a temporary repository copy and
+runs the focused test pattern that covers the rule.  A surviving mutation
+means a rule can be removed without any test noticing.
+
+    python3 extensions/bpc.manage/tests/mutation-bpc-manage.py
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+SCRIPT_REL = Path("extensions") / "bpc.manage" / "scripts" / "bpc_manage.py"
+
+MUTANTS = [
+    (
+        "locked override target check disabled",
+        "test_override_locked_section_exit1",
+        """        if any(definition.locked for definition in target_defs):
+            raise BpcError(1, f"override target '{target}' is locked")""",
+        """        if False:
+            raise BpcError(1, f"override target '{target}' is locked")""",
+    ),
+    (
+        "whole-fragment override locked-section guard disabled",
+        "test_whole_fragment_override_cannot_drop_locked_sections",
+        """                if fragment_has_locked_section(definition.fragment):
+                    raise BpcError(""",
+        """                if False:
+                    raise BpcError(""",
+    ),
+    (
+        "undeclared duplicate address allowed",
+        "test_undeclared_duplicate_conflict_and_override_resolution",
+        """            if address not in overrides:
+                raise BpcError(""",
+        """            if False:
+                raise BpcError(""",
+    ),
+    (
+        "unknown variable silently ignored",
+        "test_unpaired_braces_and_lead_variable_fail_closed",
+        """            if name not in WHITELIST:
+                raise BpcError(
+                    1, f"{ref}:{lineno}: unknown variable '{name}'"
+                )
+            value = values.get(name)""",
+        """            if name not in WHITELIST:
+                i = end + 2
+                continue
+            value = values.get(name)""",
+    ),
+    (
+        "interaction mix sum validation disabled",
+        "test_interaction_mode_resolution_priority_and_mix",
+        """    total = sum(mix.values())
+    if total != 100:
+        raise BpcError(
+            1, f"interaction mix percentages must sum to 100 (got {total})"
+        )""",
+        """    total = sum(mix.values())
+    if False:
+        raise BpcError(
+            1, f"interaction mix percentages must sum to 100 (got {total})"
+        )""",
+    ),
+    (
+        "override replacement address collision check disabled",
+        "test_override_replacement_colliding_address_exit1",
+        """        if other_collisions:
+            raise BpcError(
+                1,
+                f"override replacement '{entry['with']}' redefines address(es) without an override: {', '.join(other_collisions)}",
+            )""",
+        """        if False:
+            raise BpcError(
+                1,
+                f"override replacement '{entry['with']}' redefines address(es) without an override: {', '.join(other_collisions)}",
+            )""",
+    ),
+    (
+        "missing readback row accepted as empty",
+        "test_apply_readback_db_failure_fails_closed_exit2",
+        """    if config is None:
+        raise BpcError(
+            2, f"apply: cannot read back instructions for bot {bot_id} from host database"
+        )""",
+        """    if config is None:
+        config = {"description": ""}""",
+    ),
+    (
+        "max_chars boundary off by one",
+        "test_build_warn_only_and_exact_boundaries",
+        """    if chars > max_chars:
+        raise BpcError(
+            1,
+            f"compiled output is {chars} characters, exceeding max_chars {max_chars}",
+        )""",
+        """    if chars > max_chars + 1:
+        raise BpcError(
+            1,
+            f"compiled output is {chars} characters, exceeding max_chars {max_chars}",
+        )""",
+    ),
+    (
+        "warn_chars threshold off by one",
+        "test_build_warn_only_and_exact_boundaries",
+        """    if chars > warn_chars:
+        warnings.append(""",
+        """    if chars >= warn_chars:
+        warnings.append(""",
+    ),
+    (
+        "missing lead synthesized from admin",
+        "test_missing_optional_lead_fails_only_for_lead_manifest",
+        """        if "lead" not in profile:
+            raise BpcError(
+                1, "optional role 'lead' is not configured in team_profile"
+            )
+        role_entry = profile["lead"]""",
+        """        if "lead" not in profile:
+            role_entry = profile["admin"]
+        else:
+            role_entry = profile["lead"]""",
+    ),
+    (
+        "duplicate section id allowed",
+        "test_duplicate_section_id_and_malformed_metadata",
+        """            if section_id in sections:
+                raise BpcError(
+                    2, f"{ref}:{lineno}: duplicate section id '{section_id}' in fragment '{fragment_id}'"
+                )""",
+        """            if False:
+                raise BpcError(
+                    2, f"{ref}:{lineno}: duplicate section id '{section_id}' in fragment '{fragment_id}'"
+                )""",
+    ),
+    (
+        "source value brace scan disabled",
+        "test_source_value_with_braces_rejected",
+        """        if isinstance(value, str) and ("{{" in value or "}}" in value):
+            raise BpcError(
+                1, f"{where}: source value must not contain '{{{{' or '}}}}'"
+            )""",
+        """        if False:
+            raise BpcError(
+                1, f"{where}: source value must not contain '{{{{' or '}}}}'"
+            )""",
+    ),
+    (
+        "readback hash verification disabled",
+        "test_apply_readback_mismatch_exit1",
+        """    if observed != result.text:
+        raise BpcError(""",
+        """    if False:
+        raise BpcError(""",
+    ),
+    (
+        "dry-run performs deployment",
+        "test_apply_dry_run_no_request_no_snapshot",
+        """    if args.dry_run:
+        print(""",
+        """    if False:
+        print(""",
+    ),
+    (
+        "token redaction disabled",
+        "test_apply_token_echo_is_redacted",
+        """        return value.replace(token, "[REDACTED]") if token else value""",
+        """        return value""",
+    ),
+]
+
+
+def _copy_repo(destination: Path) -> None:
+    shutil.copytree(
+        ROOT,
+        destination,
+        ignore=shutil.ignore_patterns(
+            ".git",
+            "__pycache__",
+            "*.pyc",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".venv",
+        ),
+    )
+
+
+def _run_tests(repo: Path, pattern: str | None) -> subprocess.CompletedProcess:
+    command = [
+        sys.executable,
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "extensions/bpc.manage/tests",
+    ]
+    if pattern:
+        command += ["-k", pattern]
+    command += ["-v"]
+    return subprocess.run(
+        command,
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="bpc-manage-control-") as td:
+        control_repo = Path(td) / "repo"
+        _copy_repo(control_repo)
+        control = _run_tests(control_repo, None)
+        if control.returncode != 0:
+            print("[CONTROL-ERROR] unmutated test suite is not green")
+            print((control.stdout + control.stderr)[-3000:])
+            return 1
+        print("== control: unmutated suite is green")
+
+    caught = 0
+    total = len(MUTANTS)
+    for name, pattern, old, new in MUTANTS:
+        with tempfile.TemporaryDirectory(prefix="bpc-manage-mutant-") as td:
+            repo = Path(td) / "repo"
+            _copy_repo(repo)
+            target = repo / SCRIPT_REL
+            text = target.read_text(encoding="utf-8")
+            if isinstance(old, tuple):
+                pairs = list(zip(old, new))
+            else:
+                pairs = [(old, new)]
+            setup_error = False
+            for old_piece, new_piece in pairs:
+                occurrences = text.count(old_piece)
+                if occurrences != 1:
+                    print(
+                        f"[SETUP-ERROR] {name}: expected 1 occurrence, found {occurrences}"
+                    )
+                    setup_error = True
+                    break
+                text = text.replace(old_piece, new_piece, 1)
+            if setup_error:
+                continue
+            target.write_text(text, encoding="utf-8")
+            try:
+                proc = _run_tests(repo, pattern)
+            except subprocess.TimeoutExpired:
+                print(f"[CAUGHT] {name} (timeout)")
+                caught += 1
+                continue
+            if proc.returncode != 0:
+                print(f"[CAUGHT] {name} (rc={proc.returncode}, pattern={pattern})")
+                caught += 1
+            else:
+                print(f"[SURVIVED] {name} (pattern={pattern})")
+                tail = (proc.stdout + proc.stderr)[-1500:]
+                print(tail)
+    print(f"mutants caught: {caught}/{total}")
+    return 0 if caught == total else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

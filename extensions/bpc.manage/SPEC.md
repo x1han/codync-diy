@@ -1,6 +1,6 @@
 # bpc.manage Spec v1
 
-**Status: Spec v1 / compiler pending.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；当前仓库只落规格、Schema、角色模板与示例，尚未实现编译器或自动化测试。
+**Status: Spec v1 / compiler implemented (step 2).** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。
 
 ## 1. 命名与范围
 
@@ -186,5 +186,5 @@ locked: false
 
 ## 8. 当前范围
 
-- 当前只交付规格、Schema、角色模板与示例；不写编译器实现、不写测试、不引入第三方依赖；除为避免内部名称泄露而更新 CI 脱敏禁止词表外，不改根 `registry.json` / 安装脚本 / 其他 extensions。
+- 当前交付规格、Schema、角色模板、示例与纯标准库编译器实现（`validate` / `build` / `diff` / `check-live` / `apply`）、离线单测与变异测试；不引入第三方运行时依赖；不改 `outreach` / `blackboard` 现有行为。
 - 示例文件中的组织名、机器名、角色名与目标均为占位符；真实部署数据永不进入公开仓库。

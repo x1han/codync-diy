@@ -130,6 +130,12 @@ jobs:
           set -euo pipefail
           python3 -m unittest discover -s extensions/blackboard/tests -v
 
+      - name: Run bpc.manage tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s extensions/bpc.manage/tests -v
+
       - name: Run outreach tests
         shell: bash
         run: |
@@ -171,3 +177,17 @@ jobs:
         run: |
           set -euo pipefail
           python3 extensions/outreach/mutation-outreach.py
+
+  mutation-bpc-manage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run bpc.manage mutation harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 extensions/bpc.manage/tests/mutation-bpc-manage.py

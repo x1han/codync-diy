@@ -47,6 +47,21 @@
         "python3 -m unittest discover -s extensions/blackboard/tests",
         "python3 extensions/blackboard/tests/mutation-blackboard.py"
       ]
+    },
+    {
+      "id": "bpc.manage",
+      "path": "extensions/bpc.manage",
+      "version": "0.1.0",
+      "layer": "L2 instruction compiler",
+      "entry": "extensions/bpc.manage/scripts",
+      "frozen": false,
+      "tested_hosts": [
+        "codync-host 2.64.3"
+      ],
+      "verify": [
+        "python3 -m unittest discover -s extensions/bpc.manage/tests",
+        "python3 extensions/bpc.manage/tests/mutation-bpc-manage.py"
+      ]
     }
   ],
   "future_modules": []

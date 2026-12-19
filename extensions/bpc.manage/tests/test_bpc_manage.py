@@ -1,0 +1,1824 @@
+#!/usr/bin/env python3
+"""Offline tests for bpc.manage compiler (stdlib only, no live host).
+
+Run with:
+    python3 -m unittest discover -s extensions/bpc.manage/tests -v
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+EXT_DIR = ROOT / "extensions" / "bpc.manage"
+SCRIPT = EXT_DIR / "scripts" / "bpc_manage.py"
+SCHEMA_DIR = EXT_DIR / "schema"
+TEMPLATES_DIR = EXT_DIR / "templates" / "roles"
+EXAMPLES_DIR = EXT_DIR / "examples"
+MANIFEST_SCHEMA = SCHEMA_DIR / "manifest.schema.json"
+PROFILE_SCHEMA = SCHEMA_DIR / "team_profile.schema.json"
+
+
+def run_cli(args, env=None, cwd=None):
+    full_env = os.environ.copy()
+    for key in ("CODYNC_HOME", "CODYNC_PORT", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        full_env.pop(key, None)
+    if env:
+        full_env.update(env)
+    return subprocess.run(
+        [sys.executable, str(SCRIPT)] + list(args),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=full_env,
+        cwd=str(cwd) if cwd else None,
+    )
+
+
+def base_profile():
+    return {
+        "schema": "bpc.manage/v1",
+        "company": {"id": "example-org", "name": "Example Organization"},
+        "admin": {
+            "name": "Admin One",
+            "title": "Team Administrator",
+            "identity_anchor": "Maintain team configuration and deployment hygiene.",
+        },
+        "lead": {
+            "name": "Lead One",
+            "title": "Team Lead",
+            "identity_anchor": "Coordinate bounded work and surface conflicts.",
+        },
+        "workers": {
+            "worker-one": {
+                "name": "Worker One",
+                "title": "Implementation Worker",
+                "identity_anchor": "Execute assigned work and report observed evidence.",
+                "interaction_mode": {
+                    "default": "x-as-a-service",
+                    "mix": {
+                        "x_as_a_service": 80,
+                        "collaboration": 15,
+                        "facilitating": 5,
+                    },
+                },
+            }
+        },
+        "lenses": {
+            "lens-one": {
+                "name": "Lens One",
+                "title": "Independent Reviewer",
+                "identity_anchor": "Review claims independently against external criteria.",
+                "interaction_mode": {"default": "x-as-a-service"},
+            }
+        },
+    }
+
+
+def base_manifest(role="worker", bot_id="worker-one", includes=None, **extra):
+    data = {
+        "schema": "bpc.manage/v1",
+        "id": bot_id,
+        "company": "example-org",
+        "role": role,
+        "includes": includes
+        if includes is not None
+        else ["builtin:templates/roles/worker.md"],
+        "on_demand": [],
+        "overrides": [],
+        "budget": {"warn_chars": 2200, "max_chars": 3800},
+        "deploy": {"target": bot_id, "via": "updateBot"},
+    }
+    data.update(extra)
+    return data
+
+
+class Workspace:
+    def __init__(self, testcase):
+        self.td = tempfile.TemporaryDirectory(prefix="bpc-manage-test-")
+        testcase.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.profile_path = self.root / "team_profile.json"
+        self.manifest_path = self.root / "manifest.json"
+        self.deploy_dir = self.root / "deploy"
+        self.deploy_dir.mkdir()
+        self.state_dir = self.root / "state"
+        self.profile = base_profile()
+        self.manifest = base_manifest()
+
+    def write_profile(self, profile=None):
+        data = profile if profile is not None else self.profile
+        self.profile_path.write_text(
+            json.dumps(data, indent=2) + "\n", encoding="utf-8"
+        )
+        return self.profile_path
+
+    def write_manifest(self, manifest=None):
+        data = manifest if manifest is not None else self.manifest
+        self.manifest_path.write_text(
+            json.dumps(data, indent=2) + "\n", encoding="utf-8"
+        )
+        return self.manifest_path
+
+    def write_local(self, relative, text):
+        path = self.deploy_dir / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def compile_args(self, command="validate"):
+        return [
+            command,
+            "--profile",
+            str(self.profile_path),
+            "--manifest",
+            str(self.manifest_path),
+            "--local-root",
+            str(self.deploy_dir),
+            "--builtin-root",
+            str(EXT_DIR),
+        ]
+
+    def setup_files(self):
+        self.write_profile()
+        self.write_manifest()
+
+
+def write_fake_host(home: Path, bots: list[dict], token: str = "fake-local-token"):
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "token").write_text(token + "\n", encoding="utf-8")
+    db_path = home / "codync.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "create table if not exists bots (id text primary key, deleted integer, config text)"
+        )
+        for bot in bots:
+            conn.execute(
+                "insert or replace into bots (id, deleted, config) values (?, ?, ?)",
+                (bot["id"], int(bot.get("deleted", 0)), json.dumps(bot["config"])),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def read_bot_description(db_path: Path, bot_id: str) -> str:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute(
+            "select config from bots where id = ?", (bot_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    config = json.loads(row[0])
+    return config.get("description", "")
+
+
+def parse_summary(stdout: str) -> dict:
+    for line in stdout.splitlines():
+        if line.startswith(("validate:", "build:")):
+            result = {}
+            for token in line.split():
+                if "=" in token:
+                    key, value = token.split("=", 1)
+                    result[key] = value
+            return result
+    return {}
+
+
+class ExampleAndTemplateTests(unittest.TestCase):
+    def test_examples_validate_and_build(self):
+        profile = EXAMPLES_DIR / "team_profile.example.json"
+        manifest = EXAMPLES_DIR / "manifest.example.json"
+        validate = run_cli(
+            [
+                "validate",
+                "--profile",
+                str(profile),
+                "--manifest",
+                str(manifest),
+                "--local-root",
+                str(EXAMPLES_DIR),
+            ]
+        )
+        self.assertEqual(validate.returncode, 0, validate.stderr)
+        self.assertIn("validate: ok", validate.stdout)
+        self.assertIn("chars=", validate.stdout)
+
+        out = Path(tempfile.mkdtemp(prefix="bpc-manage-build-")) / "out.md"
+        self.addCleanup(shutil.rmtree, out.parent, True)
+        build = run_cli(
+            [
+                "build",
+                "--profile",
+                str(profile),
+                "--manifest",
+                str(manifest),
+                "--local-root",
+                str(EXAMPLES_DIR),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertEqual(build.returncode, 0, build.stderr)
+        self.assertTrue(out.is_file())
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("You are Example Worker One", text)
+        self.assertIn("Example Organization", text)
+        self.assertNotIn("{{", text)
+        self.assertNotIn("bpc.manage:section", text)
+        summary = parse_summary(build.stdout)
+        self.assertEqual(int(summary["chars"]), len(text))
+        self.assertEqual(
+            int(summary["estimated_tokens"]), math.ceil(len(text) / 4)
+        )
+        self.assertEqual(
+            summary["bundle_sha256"],
+            hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        )
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+
+    def test_all_four_role_templates_under_warn_chars(self):
+        cases = [
+            ("admin", "admin-one", "admin.md", "Admin One"),
+            ("lead", "lead-one", "lead.md", "Lead One"),
+            ("worker", "worker-one", "worker.md", "Worker One"),
+            ("lens", "lens-one", "lens.md", "Lens One"),
+        ]
+        for role, bot_id, template, expected_name in cases:
+            with self.subTest(role=role):
+                ws = Workspace(self)
+                ws.profile = base_profile()
+                ws.manifest = base_manifest(
+                    role=role,
+                    bot_id=bot_id,
+                    includes=[f"builtin:templates/roles/{template}"],
+                )
+                ws.setup_files()
+                out = ws.root / f"{role}.md"
+                proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("WARNING", proc.stderr)
+                text = out.read_text(encoding="utf-8")
+                self.assertIn(expected_name, text)
+                self.assertLessEqual(len(text), 2200)
+                summary = parse_summary(proc.stdout)
+                self.assertEqual(summary["budget"], "ok")
+
+    def test_duplicated_schema_defs_stay_synchronized(self):
+        def strip_description(value):
+            if isinstance(value, dict):
+                return {
+                    key: strip_description(item)
+                    for key, item in value.items()
+                    if key != "description"
+                }
+            if isinstance(value, list):
+                return [strip_description(item) for item in value]
+            return value
+
+        manifest_schema = json.loads(MANIFEST_SCHEMA.read_text(encoding="utf-8"))
+        profile_schema = json.loads(PROFILE_SCHEMA.read_text(encoding="utf-8"))
+        for key in ("slug", "interactionMode"):
+            self.assertEqual(
+                strip_description(manifest_schema["$defs"][key]),
+                strip_description(profile_schema["$defs"][key]),
+                f"$defs.{key} differs between the two schemas",
+            )
+
+
+class ValidateTests(unittest.TestCase):
+    def test_validate_success_does_not_write(self):
+        ws = Workspace(self)
+        ws.setup_files()
+        before = sorted(p.relative_to(ws.root).as_posix() for p in ws.root.rglob("*"))
+        proc = run_cli(ws.compile_args("validate"))
+        after = sorted(p.relative_to(ws.root).as_posix() for p in ws.root.rglob("*"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(before, after)
+        self.assertIn("validate: ok", proc.stdout)
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_unknown_variable_exit1_with_ref_line_and_name(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "frag.md",
+            "---\nid: local-frag\n---\nline one\nHello {{ secret.value }}\n",
+        )
+        ws.manifest = base_manifest(includes=["local:frag.md"])
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("local:frag.md", proc.stderr)
+        self.assertIn(":5:", proc.stderr)
+        self.assertIn("secret.value", proc.stderr)
+        out = ws.root / "out.md"
+        build = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(build.returncode, 1)
+        self.assertFalse(out.exists())
+
+    def test_unpaired_braces_and_lead_variable_fail_closed(self):
+        cases = [
+            ("Hello {{company.name", "company.name"),
+            ("Hello company.name}}", "}}"),
+            ("Hello {{lead.name}}", "lead.name"),
+        ]
+        for body, needle in cases:
+            with self.subTest(body=body):
+                ws = Workspace(self)
+                ws.write_local("frag.md", f"---\nid: local-frag\n---\n{body}\n")
+                ws.manifest = base_manifest(includes=["local:frag.md"])
+                ws.setup_files()
+                proc = run_cli(ws.compile_args("validate"))
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("local:frag.md", proc.stderr)
+                self.assertIn(":4:", proc.stderr)
+                self.assertIn(needle, proc.stderr)
+
+    def test_source_value_with_braces_rejected(self):
+        ws = Workspace(self)
+        ws.profile["company"]["name"] = "Bad {{company.id}} Org"
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("company.name", proc.stderr)
+
+        # An unselected role entry is still a source value in team_profile.
+        ws = Workspace(self)
+        ws.profile["workers"]["worker-one"]["name"] = "Bad {{x}} Worker"
+        ws.manifest = base_manifest(
+            role="admin",
+            bot_id="admin-one",
+            includes=["builtin:templates/roles/admin.md"],
+        )
+        ws.setup_files()
+        proc_unused = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc_unused.returncode, 1)
+        self.assertIn("workers", proc_unused.stderr)
+
+    def test_missing_optional_lead_fails_only_for_lead_manifest(self):
+        ws = Workspace(self)
+        profile = base_profile()
+        del profile["lead"]
+        ws.profile = profile
+        ws.manifest = base_manifest(
+            role="lead",
+            bot_id="lead-one",
+            includes=["builtin:templates/roles/lead.md"],
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("lead", proc.stderr)
+
+        ws.manifest = base_manifest()
+        ws.write_manifest()
+        worker = run_cli(ws.compile_args("validate"))
+        self.assertEqual(worker.returncode, 0, worker.stderr)
+
+    def test_role_bindings_and_company_mismatch(self):
+        ws = Workspace(self)
+        ws.manifest = base_manifest(role="worker", bot_id="missing-worker")
+        ws.setup_files()
+        worker = run_cli(ws.compile_args("validate"))
+        self.assertEqual(worker.returncode, 1)
+        self.assertIn("team_profile.workers", worker.stderr)
+
+        ws.manifest = base_manifest(
+            role="lens",
+            bot_id="missing-lens",
+            includes=["builtin:templates/roles/lens.md"],
+        )
+        ws.write_manifest()
+        lens = run_cli(ws.compile_args("validate"))
+        self.assertEqual(lens.returncode, 1)
+        self.assertIn("team_profile.lenses", lens.stderr)
+
+        ws.manifest = base_manifest(company="other-org")
+        ws.write_manifest()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("company", proc.stderr)
+
+    def test_role_template_mismatch_exit1(self):
+        ws = Workspace(self)
+        ws.manifest = base_manifest(
+            role="worker",
+            includes=["builtin:templates/roles/lead.md"],
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("does not match manifest role", proc.stderr)
+
+    def test_interaction_mode_resolution_priority_and_mix(self):
+        ws = Workspace(self)
+        ws.profile["workers"]["worker-one"]["interaction_mode"] = {
+            "default": "collaboration",
+            "mix": {
+                "x_as_a_service": 70,
+                "collaboration": 20,
+                "facilitating": 10,
+            },
+        }
+        ws.manifest = base_manifest(
+            interaction_mode={
+                "default": "facilitating",
+                "mix": {
+                    "x_as_a_service": 60,
+                    "collaboration": 30,
+                    "facilitating": 10,
+                },
+            }
+        )
+        ws.setup_files()
+        out = ws.root / "out.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("Default mode: facilitating", text)
+        self.assertIn(
+            "x-as-a-service 60% / collaboration 30% / facilitating 10%", text
+        )
+
+        ws.manifest = base_manifest(
+            interaction_mode={"default": "facilitating"}
+        )
+        ws.write_manifest()
+        out2 = ws.root / "out2.md"
+        proc2 = run_cli(ws.compile_args("build") + ["--out", str(out2)])
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        text2 = out2.read_text(encoding="utf-8")
+        self.assertIn("Default mode: facilitating", text2)
+        self.assertIn(
+            "x-as-a-service 70% / collaboration 20% / facilitating 10%", text2
+        )
+
+        # Partial manifest mix overrides only those percentage keys, keeping
+        # the remaining values from the role entry.
+        ws.manifest = base_manifest(
+            interaction_mode={
+                "mix": {"x_as_a_service": 65, "collaboration": 25}
+            }
+        )
+        ws.write_manifest()
+        out_partial = ws.root / "out-partial.md"
+        proc_partial = run_cli(
+            ws.compile_args("build") + ["--out", str(out_partial)]
+        )
+        self.assertEqual(proc_partial.returncode, 0, proc_partial.stderr)
+        self.assertIn(
+            "x-as-a-service 65% / collaboration 25% / facilitating 10%",
+            out_partial.read_text(encoding="utf-8"),
+        )
+
+        ws.manifest = base_manifest(
+            interaction_mode={
+                "mix": {
+                    "x_as_a_service": 50,
+                    "collaboration": 30,
+                    "facilitating": 10,
+                }
+            }
+        )
+        ws.write_manifest()
+        self.assertEqual(run_cli(ws.compile_args("validate")).returncode, 1)
+
+        ws.manifest = base_manifest(
+            interaction_mode={"mix": {"x_as_a_service": 50}}
+        )
+        ws.write_manifest()
+        self.assertEqual(run_cli(ws.compile_args("validate")).returncode, 1)
+
+    def test_variable_injection_and_role_key_singletons(self):
+        fragment = (
+            "---\nid: vars-frag\n---\n"
+            "{{ company.id }}|{{ company.name }}|{{bot.id}}|{{bot.name}}|"
+            "{{role.kind}}|{{role.key}}|{{role.title}}|{{identity.anchor}}|"
+            "{{interaction.mode}}|{{interaction.mix}}\n"
+        )
+        cases = [
+            (
+                "admin",
+                "admin-one",
+                "admin",
+                "Admin One",
+                "Team Administrator",
+                "Maintain team configuration and deployment hygiene.",
+            ),
+            (
+                "lead",
+                "lead-one",
+                "lead",
+                "Lead One",
+                "Team Lead",
+                "Coordinate bounded work and surface conflicts.",
+            ),
+            (
+                "worker",
+                "worker-one",
+                "worker-one",
+                "Worker One",
+                "Implementation Worker",
+                "Execute assigned work and report observed evidence.",
+            ),
+            (
+                "lens",
+                "lens-one",
+                "lens-one",
+                "Lens One",
+                "Independent Reviewer",
+                "Review claims independently against external criteria.",
+            ),
+        ]
+        for role, bot_id, expected_key, name, title, anchor in cases:
+            with self.subTest(role=role):
+                ws = Workspace(self)
+                ws.write_local("frag.md", fragment)
+                ws.manifest = base_manifest(
+                    role=role,
+                    bot_id=bot_id,
+                    includes=["local:frag.md"],
+                )
+                ws.setup_files()
+                out = ws.root / "out.md"
+                proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                text = out.read_text(encoding="utf-8").strip()
+                parts = text.split("|")
+                self.assertEqual(parts[0], "example-org")
+                self.assertEqual(parts[1], "Example Organization")
+                self.assertEqual(parts[2], bot_id)
+                self.assertEqual(parts[3], name)
+                self.assertEqual(parts[4], role)
+                self.assertEqual(parts[5], expected_key)
+                self.assertEqual(parts[6], title)
+                self.assertEqual(parts[7], anchor)
+                self.assertEqual(parts[8], "x-as-a-service")
+                self.assertEqual(
+                    parts[9],
+                    "x-as-a-service 80% / collaboration 15% / facilitating 5%",
+                )
+
+    def test_budget_threshold_validation_and_rendered_budget(self):
+        ws = Workspace(self)
+        ws.manifest = base_manifest(
+            budget={"warn_chars": 3000, "max_chars": 2000}
+        )
+        ws.setup_files()
+        self.assertEqual(run_cli(ws.compile_args("validate")).returncode, 1)
+
+        ws.manifest = base_manifest(
+            budget={"warn_chars": 2200, "max_chars": 4000}
+        )
+        ws.write_manifest()
+        self.assertEqual(run_cli(ws.compile_args("validate")).returncode, 1)
+
+        ws.manifest = base_manifest(
+            budget={"warn_chars": 100, "max_chars": 500}
+        )
+        ws.write_manifest()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("max_chars", proc.stderr)
+
+
+class LockAndOverrideTests(unittest.TestCase):
+    def test_override_locked_section_exit1(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "patch.md",
+            "---\nid: worker-format-patch\n---\n## Patched\n\nNew text.\n",
+        )
+        ws.manifest = base_manifest(
+            includes=["builtin:templates/roles/worker.md"],
+            overrides=[
+                {
+                    "target": "role-worker#hard-red-lines",
+                    "with": "local:patch.md",
+                    "reason": "try to replace locked red lines",
+                }
+            ],
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("locked", proc.stderr)
+
+    def test_override_reason_required_non_blank(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "patch.md",
+            "---\nid: worker-format-patch\n---\n## Format\n\nNew.\n",
+        )
+        ws.manifest = base_manifest(
+            overrides=[
+                {
+                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "with": "local:patch.md",
+                    "reason": "   ",
+                }
+            ]
+        )
+        ws.setup_files()
+        self.assertEqual(run_cli(ws.compile_args("validate")).returncode, 1)
+
+    def test_undeclared_duplicate_conflict_and_override_resolution(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "a.md",
+            "---\nid: local-frag\n---\nAlpha content.\n",
+        )
+        ws.write_local(
+            "b.md",
+            "---\nid: local-frag\n---\nBeta content.\n",
+        )
+        ws.manifest = base_manifest(includes=["local:a.md", "local:b.md"])
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("duplicate address", proc.stderr)
+        self.assertIn("local-frag", proc.stderr)
+
+        ws.write_local(
+            "replacement.md",
+            "---\nid: local-replacement\n---\nReplacement content.\n",
+        )
+        ws.manifest = base_manifest(
+            includes=["local:a.md", "local:b.md"],
+            overrides=[
+                {
+                    "target": "local-frag",
+                    "with": "local:replacement.md",
+                    "reason": "resolve duplicate with explicit replacement",
+                }
+            ],
+        )
+        ws.write_manifest()
+        out = ws.root / "out.md"
+        build = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(build.returncode, 0, build.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("Replacement content.", text)
+        self.assertNotIn("Alpha content.", text)
+        self.assertNotIn("Beta content.", text)
+        self.assertEqual(text.count("Replacement content."), 1)
+
+    def test_locked_duplicate_conflict_ignores_override(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "a.md",
+            "---\nid: dup-frag\n---\n"
+            "<!-- bpc.manage:section id=sec locked=true -->\n"
+            "## Sec\n\nLocked body.\n",
+        )
+        ws.write_local(
+            "b.md",
+            "---\nid: dup-frag\n---\n"
+            "<!-- bpc.manage:section id=sec locked=false -->\n"
+            "## Sec\n\nUnlocked body.\n",
+        )
+        ws.write_local("patch.md", "---\nid: patch-frag\n---\nPatch.\n")
+        ws.manifest = base_manifest(
+            includes=["local:a.md", "local:b.md"],
+            overrides=[
+                {
+                    "target": "dup-frag#sec",
+                    "with": "local:patch.md",
+                    "reason": "attempt to resolve locked collision",
+                }
+            ],
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("locked", proc.stderr)
+
+    def test_whole_fragment_override_cannot_drop_locked_sections(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "replacement.md",
+            "---\nid: replacement-frag\n---\nReplacement without locks.\n",
+        )
+        ws.manifest = base_manifest(
+            includes=["builtin:templates/roles/worker.md"],
+            overrides=[
+                {
+                    "target": "role-worker",
+                    "with": "local:replacement.md",
+                    "reason": "try to replace whole template",
+                }
+            ],
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("locked", proc.stderr)
+
+    def test_locked_fragment_override_exit1(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "locked.md",
+            "---\nid: locked-frag\nlocked: true\n---\nLocked fragment body.\n",
+        )
+        ws.write_local("patch.md", "---\nid: patch-frag\n---\nPatch.\n")
+        ws.manifest = base_manifest(
+            includes=["local:locked.md"],
+            overrides=[
+                {
+                    "target": "locked-frag",
+                    "with": "local:patch.md",
+                    "reason": "attempt locked fragment override",
+                }
+            ],
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("locked", proc.stderr)
+
+    def test_dangling_override_target_exit1(self):
+        ws = Workspace(self)
+        ws.write_local("patch.md", "---\nid: patch-frag\n---\nPatch.\n")
+        ws.manifest = base_manifest(
+            overrides=[
+                {
+                    "target": "missing-frag#sec",
+                    "with": "local:patch.md",
+                    "reason": "dangling target",
+                }
+            ]
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("dangling", proc.stderr)
+
+    def test_override_replacement_locked_content_exit1(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "locked-patch.md",
+            "---\nid: locked-patch\nlocked: true\n---\nLocked patch.\n",
+        )
+        ws.manifest = base_manifest(
+            overrides=[
+                {
+                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "with": "local:locked-patch.md",
+                    "reason": "locked replacement",
+                }
+            ]
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("locked", proc.stderr)
+
+    def test_override_replacement_redefining_locked_id_exit1(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "repl.md",
+            "---\nid: role-worker\n---\n"
+            "<!-- bpc.manage:section id=hard-red-lines locked=false -->\n"
+            "## Hard red lines\n\nFake red lines.\n",
+        )
+        ws.manifest = base_manifest(
+            overrides=[
+                {
+                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "with": "local:repl.md",
+                    "reason": "replacement redefines locked id",
+                }
+            ]
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("locked", proc.stderr)
+
+    def test_override_replaces_non_locked_section(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "patch.md",
+            "---\nid: worker-format-patch\n---\n"
+            "## Format and aesthetic ruler\n\nPatched ruler.\n",
+        )
+        ws.manifest = base_manifest(
+            overrides=[
+                {
+                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "with": "local:patch.md",
+                    "reason": "shorter format ruler",
+                }
+            ]
+        )
+        ws.setup_files()
+        out = ws.root / "out.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("Patched ruler.", text)
+        self.assertNotIn("Lead with the outcome: done", text)
+        self.assertNotIn("bpc.manage:section", text)
+        self.assertNotIn("worker-format-patch", text)
+
+    def test_section_selection_and_duplicate_section_override(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "a.md",
+            "---\nid: shared-frag\n---\n"
+            "Before section.\n\n"
+            "<!-- bpc.manage:section id=part locked=false -->\n"
+            "## Part\n\nOriginal part.\n"
+            "<!-- /bpc.manage:section -->\n\n"
+            "After section.\n",
+        )
+        ws.manifest = base_manifest(
+            includes=["local:a.md", "local:a.md#part"]
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("duplicate address", proc.stderr)
+
+        ws.write_local(
+            "patch.md",
+            "---\nid: part-patch\n---\n## Part\n\nReplaced part.\n",
+        )
+        ws.manifest = base_manifest(
+            includes=["local:a.md", "local:a.md#part"],
+            overrides=[
+                {
+                    "target": "shared-frag#part",
+                    "with": "local:patch.md",
+                    "reason": "unify duplicated section",
+                }
+            ],
+        )
+        ws.write_manifest()
+        out = ws.root / "out.md"
+        build = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(build.returncode, 0, build.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertEqual(text.count("Replaced part."), 1)
+        self.assertNotIn("Original part.", text)
+        self.assertIn("Before section.", text)
+        self.assertIn("After section.", text)
+
+    def test_override_replacement_colliding_address_exit1(self):
+        ws = Workspace(self)
+        ws.write_local("a.md", "---\nid: frag-a\n---\nAlpha.\n")
+        ws.write_local("b.md", "---\nid: frag-b\n---\nBeta.\n")
+        ws.write_local("repl.md", "---\nid: frag-b\n---\nReplacement.\n")
+        ws.manifest = base_manifest(
+            includes=["local:a.md", "local:b.md"],
+            overrides=[
+                {
+                    "target": "frag-a",
+                    "with": "local:repl.md",
+                    "reason": "replacement reuses another included id",
+                }
+            ],
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("redefines address", proc.stderr)
+
+        # Two replacements reusing the same fresh address also collide.
+        ws.write_local("repl-one.md", "---\nid: patch-shared\n---\nOne.\n")
+        ws.write_local("repl-two.md", "---\nid: patch-shared\n---\nTwo.\n")
+        ws.manifest = base_manifest(
+            includes=["local:a.md", "local:b.md"],
+            overrides=[
+                {
+                    "target": "frag-a",
+                    "with": "local:repl-one.md",
+                    "reason": "first replacement",
+                },
+                {
+                    "target": "frag-b",
+                    "with": "local:repl-two.md",
+                    "reason": "second replacement",
+                },
+            ],
+        )
+        ws.write_manifest()
+        proc2 = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc2.returncode, 1)
+        self.assertIn("duplicate replacement address", proc2.stderr)
+
+    def test_conflicting_override_declarations_exit2(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "patch-a.md", "---\nid: patch-a\n---\n## Format\n\nA.\n"
+        )
+        ws.write_local(
+            "patch-b.md", "---\nid: patch-b\n---\n## Format\n\nB.\n"
+        )
+        ws.manifest = base_manifest(
+            overrides=[
+                {
+                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "with": "local:patch-a.md",
+                    "reason": "first",
+                },
+                {
+                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "with": "local:patch-b.md",
+                    "reason": "second",
+                },
+            ]
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("conflicting override", proc.stderr)
+
+    def test_duplicate_section_id_and_malformed_metadata(self):
+        cases = [
+            (
+                "---\nid: dup-sec\n---\n"
+                "<!-- bpc.manage:section id=same locked=false -->\n## A\n\nA\n"
+                "<!-- bpc.manage:section id=same locked=false -->\n## B\n\nB\n",
+                2,
+                "duplicate section id",
+            ),
+            (
+                "---\nid: bad-meta\nunknown: yes\n---\nBody.\n",
+                2,
+                "unknown front matter key",
+            ),
+            (
+                "---\nlocked: false\n---\nBody.\n",
+                1,
+                "missing required 'id'",
+            ),
+            (
+                "---\nid: bad-lock\nlocked: maybe\n---\nBody.\n",
+                2,
+                "locked",
+            ),
+            (
+                "---\nid: bad-marker\n---\n"
+                "<!-- bpc.manage:section id=sec locked=maybe -->\n## Sec\n\nX\n",
+                2,
+                "locked",
+            ),
+            (
+                "---\nid: no-heading\n---\n"
+                "<!-- bpc.manage:section id=sec locked=false -->\n\n## Sec\n\nX\n",
+                2,
+                "heading",
+            ),
+            (
+                "---\nid: stray-close\n---\n"
+                "<!-- /bpc.manage:section -->\nBody.\n",
+                2,
+                "close marker",
+            ),
+            (
+                "---\nid: lock-clash\nlocked: true\n---\n"
+                "<!-- bpc.manage:section id=sec locked=false -->\n## Sec\n\nX\n",
+                2,
+                "contradictory lock metadata",
+            ),
+            (
+                "---\nid: bad-close\n---\n"
+                "<!-- bpc.manage:section id=sec locked=false -->\n## Sec\n\nX\n"
+                "<!-- /bpc.manage:section extra -->\n",
+                2,
+                "malformed section marker",
+            ),
+        ]
+        for text, expected_code, needle in cases:
+            with self.subTest(needle=needle):
+                ws = Workspace(self)
+                ws.write_local("frag.md", text)
+                ws.manifest = base_manifest(includes=["local:frag.md"])
+                ws.setup_files()
+                proc = run_cli(ws.compile_args("validate"))
+                self.assertEqual(proc.returncode, expected_code, proc.stderr)
+                self.assertIn(needle, proc.stderr)
+
+    def test_fenced_code_is_not_parsed_as_metadata(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "fenced.md",
+            "---\nid: fenced-frag\n---\n"
+            "<!-- bpc.manage:section id=body locked=false -->\n"
+            "## Body\n\n"
+            "```md\n"
+            "## Not a heading\n"
+            "<!-- bpc.manage:section id=inside locked=true -->\n"
+            "```\n"
+            "still in body\n\n"
+            "## Next\n\n"
+            "Outside section.\n",
+        )
+        ws.write_local(
+            "patch.md", "---\nid: body-patch\n---\n## Body\n\nPatched body.\n"
+        )
+        ws.manifest = base_manifest(
+            includes=["local:fenced.md"],
+            overrides=[
+                {
+                    "target": "fenced-frag#body",
+                    "with": "local:patch.md",
+                    "reason": "replace body section",
+                }
+            ],
+        )
+        ws.setup_files()
+        out = ws.root / "out.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("Patched body.", text)
+        self.assertNotIn("still in body", text)
+        self.assertIn("Outside section.", text)
+
+
+class BuildAndDiffTests(unittest.TestCase):
+    def test_build_deterministic_bytes_and_summary(self):
+        ws = Workspace(self)
+        ws.setup_files()
+        out1 = ws.root / "out1.md"
+        out2 = ws.root / "out2.md"
+        first = run_cli(ws.compile_args("build") + ["--out", str(out1)])
+        second = run_cli(ws.compile_args("build") + ["--out", str(out2)])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(out1.read_bytes(), out2.read_bytes())
+        summary1 = parse_summary(first.stdout)
+        summary2 = parse_summary(second.stdout)
+        self.assertEqual(summary1["bundle_sha256"], summary2["bundle_sha256"])
+        self.assertEqual(
+            summary1["bundle_sha256"],
+            hashlib.sha256(out1.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(int(summary1["chars"]), len(out1.read_text(encoding="utf-8")))
+        self.assertEqual(
+            int(summary1["estimated_tokens"]),
+            math.ceil(int(summary1["chars"]) / 4),
+        )
+        self.assertEqual(list(ws.root.glob(".*.tmp")), [])
+        data = out1.read_bytes()
+        self.assertFalse(data.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\r", data)
+
+    def test_build_warn_only_and_exact_boundaries(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "body.md",
+            "---\nid: body-frag\n---\n",
+        )
+        body = ws.deploy_dir / "body.md"
+        # Compiled text is body + trailing newline, so N chars in body -> N+1 chars.
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 499 + "\n", encoding="utf-8")
+        ws.manifest = base_manifest(
+            includes=["local:body.md"],
+            budget={"warn_chars": 500, "max_chars": 1000},
+        )
+        ws.setup_files()
+        out = ws.root / "out.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        summary = parse_summary(proc.stdout)
+        self.assertEqual(int(summary["chars"]), 500)
+        self.assertEqual(summary["budget"], "ok")
+        self.assertNotIn("WARNING", proc.stderr)
+
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 500 + "\n", encoding="utf-8")
+        proc_warn = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc_warn.returncode, 0, proc_warn.stderr)
+        summary_warn = parse_summary(proc_warn.stdout)
+        self.assertEqual(int(summary_warn["chars"]), 501)
+        self.assertEqual(summary_warn["budget"], "warn")
+        self.assertIn("WARNING", proc_warn.stderr)
+
+        # Default max_chars=3800 boundary: 3799 body chars -> 3800 compiled.
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 3799 + "\n", encoding="utf-8")
+        ws.manifest = base_manifest(includes=["local:body.md"])
+        ws.write_manifest()
+        out_max = ws.root / "out-max.md"
+        ok = run_cli(ws.compile_args("build") + ["--out", str(out_max)])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(len(out_max.read_text(encoding="utf-8")), 3800)
+
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 3800 + "\n", encoding="utf-8")
+        sentinel = ws.root / "out-max.md"
+        sentinel.write_text("sentinel\n", encoding="utf-8")
+        fail = run_cli(ws.compile_args("build") + ["--out", str(sentinel)])
+        self.assertEqual(fail.returncode, 1)
+        self.assertIn("max_chars", fail.stderr)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "sentinel\n")
+        self.assertEqual(list(ws.root.glob(".*.tmp")), [])
+
+    def test_build_refuses_output_inside_public_repo(self):
+        ws = Workspace(self)
+        ws.setup_files()
+        target = ROOT / "extensions" / "bpc.manage" / "should-not-exist.md"
+        try:
+            proc = run_cli(ws.compile_args("build") + ["--out", str(target)])
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("public repository", proc.stderr)
+            self.assertFalse(target.exists())
+        finally:
+            if target.exists():
+                target.unlink()
+
+    def test_build_lead_missing_fails_without_output(self):
+        ws = Workspace(self)
+        profile = base_profile()
+        del profile["lead"]
+        ws.profile = profile
+        ws.manifest = base_manifest(
+            role="lead",
+            bot_id="lead-one",
+            includes=["builtin:templates/roles/lead.md"],
+        )
+        ws.setup_files()
+        out = ws.root / "lead.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(out.exists())
+
+    def test_diff_file_pair_and_compiled_snapshot(self):
+        ws = Workspace(self)
+        ws.setup_files()
+        out = ws.root / "compiled.md"
+        build = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(build.returncode, 0, build.stderr)
+
+        same = run_cli(ws.compile_args("diff") + ["--against", str(out)])
+        self.assertEqual(same.returncode, 0, same.stderr)
+        self.assertIn("diff: identical", same.stdout)
+
+        changed = ws.root / "changed.md"
+        changed.write_text(
+            out.read_text(encoding="utf-8") + "extra line\n", encoding="utf-8"
+        )
+        drift = run_cli(ws.compile_args("diff") + ["--against", str(changed)])
+        self.assertEqual(drift.returncode, 1)
+        self.assertIn("-extra line", drift.stdout)
+        self.assertIn("diff: changed", drift.stdout)
+
+        missing = run_cli(
+            ws.compile_args("diff") + ["--against", str(ws.root / "nope.md")]
+        )
+        self.assertEqual(missing.returncode, 2)
+
+        a = ws.root / "a.md"
+        b = ws.root / "b.md"
+        a.write_text("one\ntwo\n", encoding="utf-8")
+        b.write_text("one\nthree\n", encoding="utf-8")
+        pair_same = run_cli(
+            ["diff", "--left", str(a), "--right", str(a)]
+        )
+        self.assertEqual(pair_same.returncode, 0)
+        pair_changed = run_cli(
+            ["diff", "--left", str(a), "--right", str(b)]
+        )
+        self.assertEqual(pair_changed.returncode, 1)
+        self.assertIn("-two", pair_changed.stdout)
+        self.assertIn("+three", pair_changed.stdout)
+        pair_missing = run_cli(
+            ["diff", "--left", str(a), "--right", str(ws.root / "missing")]
+        )
+        self.assertEqual(pair_missing.returncode, 2)
+
+        # Content lines that look like diff headers must still be counted.
+        c = ws.root / "c.md"
+        d = ws.root / "d.md"
+        c.write_text("--removed\n", encoding="utf-8")
+        d.write_text("++added\n", encoding="utf-8")
+        weird = run_cli(["diff", "--left", str(c), "--right", str(d)])
+        self.assertEqual(weird.returncode, 1)
+        self.assertIn("added=1 removed=1", weird.stdout)
+
+
+class FakeHostServer:
+    """Local fake Codync host implementing only the public updateBot API."""
+
+    def __init__(self, db_path: Path, bot_id: str, token: str, mode: str = "ok"):
+        self.db_path = db_path
+        self.bot_id = bot_id
+        self.token = token
+        self.mode = mode
+        self.requests = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length)
+                try:
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                except Exception:
+                    body = None
+                outer.requests.append(
+                    {
+                        "path": self.path,
+                        "authorization": self.headers.get("Authorization"),
+                        "body": body,
+                    }
+                )
+                if self.path != "/api/updateBot":
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b"not found")
+                    return
+                if outer.mode == "error":
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"boom")
+                    return
+                if outer.mode == "token_echo":
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(("failed for " + outer.token).encode("utf-8"))
+                    return
+                if outer.mode == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/api/other")
+                    self.end_headers()
+                    return
+                if outer.mode == "truncated":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b"short")
+                    return
+                description = (body or {}).get("description", "")
+                if not isinstance(description, str) or len(description) > 4000:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b"too long")
+                    return
+                if outer.mode in ("delete_row", "corrupt_config"):
+                    outer._mutate_db_after_write()
+                elif outer.mode == "mismatch":
+                    outer._update_db(description + " [different]")
+                elif outer.mode != "no_store":
+                    outer._update_db(description)
+                answer = {"ok": True, "bot": {"description": description}}
+                payload = json.dumps(answer).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+
+    def _mutate_db_after_write(self):
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            if self.mode == "delete_row":
+                conn.execute("delete from bots where id = ?", (self.bot_id,))
+            else:
+                conn.execute(
+                    "update bots set config = '{bad json' where id = ?",
+                    (self.bot_id,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _update_db(self, description: str):
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            row = conn.execute(
+                "select config from bots where id = ?", (self.bot_id,)
+            ).fetchone()
+            config = json.loads(row[0]) if row and row[0] else {}
+            config["description"] = description
+            conn.execute(
+                "update bots set config = ? where id = ?",
+                (json.dumps(config), self.bot_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @property
+    def port(self) -> int:
+        return self.server.server_address[1]
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+def build_compiled(ws: Workspace) -> str:
+    out = ws.root / "expected.md"
+    proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+    if proc.returncode != 0:
+        raise AssertionError(proc.stderr)
+    return out.read_text(encoding="utf-8")
+
+
+def make_live_ws(testcase, target="bot-1"):
+    ws = Workspace(testcase)
+    ws.manifest = base_manifest(deploy={"target": target, "via": "updateBot"})
+    ws.setup_files()
+    return ws
+
+
+class LiveTests(unittest.TestCase):
+    def test_check_live_match_drift_and_no_token_output(self):
+        ws = make_live_ws(self)
+        expected = build_compiled(ws)
+        token = "secret-live-token-123"
+        home = ws.root / "codync-home"
+        db_path = write_fake_host(
+            home,
+            [
+                {
+                    "id": "bot-1",
+                    "config": {
+                        "name": "Example Worker One",
+                        "description": expected,
+                    },
+                }
+            ],
+            token=token,
+        )
+        env = {"CODYNC_HOME": str(home)}
+        match = run_cli(ws.compile_args("check-live"), env=env)
+        self.assertEqual(match.returncode, 0, match.stderr)
+        self.assertIn("check-live: match", match.stdout)
+        self.assertIn("bot_id=bot-1", match.stdout)
+        self.assertNotIn(token, match.stdout + match.stderr)
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute(
+                "select config from bots where id = 'bot-1'"
+            ).fetchone()
+            config = json.loads(row[0])
+            config["description"] = "drifted live text"
+            conn.execute(
+                "update bots set config = ? where id = 'bot-1'",
+                (json.dumps(config),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        drift = run_cli(ws.compile_args("check-live"), env=env)
+        self.assertEqual(drift.returncode, 1)
+        self.assertIn("check-live: drift", drift.stdout)
+        self.assertIn("expected_sha256=", drift.stdout)
+        self.assertIn("live_sha256=", drift.stdout)
+        self.assertNotIn(token, drift.stdout + drift.stderr)
+
+    def test_check_live_undecidable_cases_exit2(self):
+        token = "secret-live-token-456"
+
+        def run_case(ws, bots, include_token=True, include_db=True):
+            home = ws.root / "codync-home"
+            home.mkdir(exist_ok=True)
+            if include_token:
+                (home / "token").write_text(token + "\n", encoding="utf-8")
+            if include_db:
+                write_fake_host(home, bots, token=token)
+            return run_cli(ws.compile_args("check-live"), env={"CODYNC_HOME": str(home)})
+
+        ws = make_live_ws(self)
+        proc = run_case(ws, [], include_token=False)
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+
+        ws = make_live_ws(self)
+        proc = run_case(ws, [], include_token=True, include_db=False)
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+
+        ws = make_live_ws(self)
+        proc = run_case(ws, [{"id": "other", "config": {"name": "Other"}}])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("no live bot", proc.stderr)
+
+        ws = make_live_ws(self, target="Dup Name")
+        proc = run_case(
+            ws,
+            [
+                {"id": "bot-a", "config": {"name": "Dup Name", "description": "a"}},
+                {"id": "bot-b", "config": {"name": "Dup Name", "description": "b"}},
+            ],
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("ambiguous", proc.stderr)
+
+        ws = make_live_ws(self)
+        proc = run_case(
+            ws,
+            [
+                {
+                    "id": "bot-1",
+                    "deleted": 1,
+                    "config": {"name": "Example Worker One", "description": ""},
+                }
+            ],
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("deleted", proc.stderr)
+
+        ws = make_live_ws(self)
+        proc = run_case(
+            ws,
+            [{"id": "bot-1", "config": {"kind": "group", "name": "Group"}}],
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("group", proc.stderr)
+
+        ws = make_live_ws(self)
+        home = ws.root / "codync-home"
+        db_path = write_fake_host(
+            home,
+            [{"id": "bot-1", "config": {"name": "Example Worker One"}}],
+            token=token,
+        )
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "update bots set config = '{bad json' where id = 'bot-1'"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        proc = run_cli(
+            ws.compile_args("check-live"), env={"CODYNC_HOME": str(home)}
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("malformed", proc.stderr)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+
+    def test_check_live_invalid_utf8_token_exit2(self):
+        ws = make_live_ws(self)
+        home = ws.root / "codync-home"
+        write_fake_host(
+            home,
+            [{"id": "bot-1", "config": {"name": "Example Worker One"}}],
+            token="ignored",
+        )
+        (home / "token").write_bytes(b"\xff\xfe")
+        proc = run_cli(ws.compile_args("check-live"), env={"CODYNC_HOME": str(home)})
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("token", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_check_live_target_by_name(self):
+        ws = make_live_ws(self, target="Example Worker One")
+        expected = build_compiled(ws)
+        home = ws.root / "codync-home"
+        write_fake_host(
+            home,
+            [
+                {
+                    "id": "bot-1",
+                    "config": {"name": "Example Worker One", "description": expected},
+                }
+            ],
+            token="fake-name-token",
+        )
+        proc = run_cli(ws.compile_args("check-live"), env={"CODYNC_HOME": str(home)})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("bot_id=bot-1", proc.stdout)
+
+    def test_diff_live_mode(self):
+        ws = make_live_ws(self)
+        expected = build_compiled(ws)
+        home = ws.root / "codync-home"
+        db_path = write_fake_host(
+            home,
+            [
+                {
+                    "id": "bot-1",
+                    "config": {"name": "Example Worker One", "description": expected},
+                }
+            ],
+            token="fake-diff-token",
+        )
+        env = {"CODYNC_HOME": str(home)}
+        same = run_cli(ws.compile_args("diff") + ["--live"], env=env)
+        self.assertEqual(same.returncode, 0, same.stderr)
+        self.assertIn("diff: identical", same.stdout)
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "update bots set config = ? where id = 'bot-1'",
+                (
+                    json.dumps(
+                        {"name": "Example Worker One", "description": "live drift"}
+                    ),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        drift = run_cli(ws.compile_args("diff") + ["--live"], env=env)
+        self.assertEqual(drift.returncode, 1)
+        self.assertIn("diff: changed", drift.stdout)
+        self.assertIn("+## Identity anchor", drift.stdout)
+
+
+class ApplyTests(unittest.TestCase):
+    def _pair(self, mode="ok"):
+        ws = make_live_ws(self)
+        token = "secret-apply-token-789"
+        home = ws.root / "codync-home"
+        db_path = write_fake_host(
+            home,
+            [
+                {
+                    "id": "bot-1",
+                    "config": {
+                        "name": "Example Worker One",
+                        "description": "old standing instructions",
+                    },
+                }
+            ],
+            token=token,
+        )
+        server = FakeHostServer(db_path, "bot-1", token, mode=mode).start()
+        self.addCleanup(server.stop)
+        env = {
+            "CODYNC_HOME": str(home),
+            "CODYNC_PORT": str(server.port),
+        }
+        return ws, home, db_path, server, token, env
+
+    def test_apply_success_snapshot_readback_and_only_updatebot(self):
+        ws, _home, db_path, server, token, env = self._pair()
+        expected = build_compiled(ws)
+        env["HTTP_PROXY"] = "http://127.0.0.1:1"
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(server.requests), 1)
+        request = server.requests[0]
+        self.assertEqual(request["path"], "/api/updateBot")
+        self.assertEqual(request["authorization"], "Bearer " + token)
+        self.assertEqual(request["body"]["id"], "bot-1")
+        self.assertEqual(request["body"]["description"], expected)
+        self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
+        self.assertIn("apply: updated", proc.stdout)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+
+        snapshots = sorted(ws.state_dir.glob("snapshot-*.json"))
+        self.assertEqual(len(snapshots), 1)
+        snapshot = json.loads(snapshots[0].read_text(encoding="utf-8"))
+        self.assertEqual(snapshot["schema"], "bpc.manage/rollback/v1")
+        self.assertEqual(snapshot["bot_id"], "bot-1")
+        self.assertEqual(snapshot["previous_description"], "old standing instructions")
+        self.assertEqual(
+            snapshot["previous_sha256"],
+            hashlib.sha256(b"old standing instructions").hexdigest(),
+        )
+        self.assertEqual(
+            snapshot["compiled_sha256"],
+            hashlib.sha256(expected.encode("utf-8")).hexdigest(),
+        )
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(snapshots[0].stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(ws.state_dir.stat().st_mode), 0o700)
+        self.assertEqual(list(ws.state_dir.glob(".snapshot-*.tmp")), [])
+
+    def test_apply_dry_run_no_request_no_snapshot(self):
+        ws, _home, db_path, server, _token, env = self._pair()
+        proc = run_cli(
+            ws.compile_args("apply")
+            + ["--dry-run", "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("apply: dry-run", proc.stdout)
+        self.assertEqual(server.requests, [])
+        self.assertFalse(ws.state_dir.exists())
+        self.assertEqual(
+            read_bot_description(db_path, "bot-1"), "old standing instructions"
+        )
+
+    def test_apply_already_matches_no_request(self):
+        ws = make_live_ws(self)
+        expected = build_compiled(ws)
+        token = "secret-already-token"
+        home = ws.root / "codync-home"
+        db_path = write_fake_host(
+            home,
+            [
+                {
+                    "id": "bot-1",
+                    "config": {
+                        "name": "Example Worker One",
+                        "description": expected,
+                    },
+                }
+            ],
+            token=token,
+        )
+        server = FakeHostServer(db_path, "bot-1", token, mode="ok").start()
+        self.addCleanup(server.stop)
+        env = {"CODYNC_HOME": str(home), "CODYNC_PORT": str(server.port)}
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("already matches", proc.stdout)
+        self.assertEqual(server.requests, [])
+        self.assertFalse(ws.state_dir.exists())
+
+    def test_apply_http_error_exit2_snapshot_written_no_change(self):
+        ws, _home, db_path, server, token, env = self._pair(mode="error")
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(len(server.requests), 1)
+        self.assertEqual(server.requests[0]["path"], "/api/updateBot")
+        self.assertEqual(
+            read_bot_description(db_path, "bot-1"), "old standing instructions"
+        )
+        snapshots = list(ws.state_dir.glob("snapshot-*.json"))
+        self.assertEqual(len(snapshots), 1)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+
+    def test_apply_token_echo_is_redacted(self):
+        ws, _home, _db_path, server, token, env = self._pair(mode="token_echo")
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("[REDACTED]", proc.stderr)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+        self.assertEqual(len(server.requests), 1)
+
+    def test_apply_redirect_not_followed(self):
+        ws, _home, _db_path, server, _token, env = self._pair(mode="redirect")
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(len(server.requests), 1)
+        self.assertEqual(server.requests[0]["path"], "/api/updateBot")
+
+    def test_apply_readback_mismatch_exit1(self):
+        ws, _home, db_path, server, _token, env = self._pair(mode="mismatch")
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("readback mismatch", proc.stderr)
+        self.assertIn("rollback snapshot", proc.stderr)
+        self.assertNotEqual(
+            read_bot_description(db_path, "bot-1"), "old standing instructions"
+        )
+        self.assertEqual(len(server.requests), 1)
+
+    def test_apply_readback_db_failure_fails_closed_exit2(self):
+        for mode, needle in (
+            ("delete_row", "cannot read back"),
+            ("corrupt_config", "malformed"),
+        ):
+            with self.subTest(mode=mode):
+                ws, _home, _db_path, server, _token, env = self._pair(mode=mode)
+                proc = run_cli(
+                    ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+                    env=env,
+                )
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn(needle, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertEqual(len(server.requests), 1)
+
+    def test_apply_no_store_readback_mismatch_exit1(self):
+        ws, _home, db_path, server, _token, env = self._pair(mode="no_store")
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("readback mismatch", proc.stderr)
+        self.assertEqual(
+            read_bot_description(db_path, "bot-1"), "old standing instructions"
+        )
+        self.assertEqual(len(server.requests), 1)
+
+    def test_apply_truncated_http_response_exit2(self):
+        ws, _home, _db_path, server, _token, env = self._pair(mode="truncated")
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(len(server.requests), 1)
+
+    def test_apply_validation_and_over_budget_no_request(self):
+        ws = make_live_ws(self)
+        ws.write_local(
+            "body.md",
+            "---\nid: body-frag\n---\n" + "A" * 3800 + "\n",
+        )
+        ws.manifest["includes"] = ["local:body.md"]
+        ws.write_manifest()
+        token = "secret-over-token"
+        home = ws.root / "codync-home"
+        db_path = write_fake_host(
+            home,
+            [{"id": "bot-1", "config": {"name": "Example Worker One"}}],
+            token=token,
+        )
+        server = FakeHostServer(db_path, "bot-1", token, mode="ok").start()
+        self.addCleanup(server.stop)
+        env = {"CODYNC_HOME": str(home), "CODYNC_PORT": str(server.port)}
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(server.requests, [])
+        self.assertFalse(ws.state_dir.exists())
+
+        ws.write_local("bad.md", "---\nid: bad-frag\n---\n{{unknown.var}}\n")
+        ws.manifest["includes"] = ["local:bad.md"]
+        ws.write_manifest()
+        proc2 = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc2.returncode, 1)
+        self.assertEqual(server.requests, [])
+        self.assertFalse(ws.state_dir.exists())
+
+    def test_apply_missing_token_exit2_no_request(self):
+        ws, home, _db_path, server, _token, env = self._pair()
+        (home / "token").unlink()
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(server.requests, [])
+        self.assertFalse(ws.state_dir.exists())
+
+    def test_apply_refuses_state_dir_inside_public_repo(self):
+        ws, _home, _db_path, server, _token, env = self._pair()
+        bad_dir = ROOT / "extensions" / "bpc.manage" / "state-should-not-exist"
+        try:
+            proc = run_cli(
+                ws.compile_args("apply") + ["--state-dir", str(bad_dir)],
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("public repository", proc.stderr)
+            self.assertEqual(server.requests, [])
+            self.assertFalse(bad_dir.exists())
+        finally:
+            if bad_dir.exists():
+                shutil.rmtree(bad_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+

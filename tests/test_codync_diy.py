@@ -23,6 +23,7 @@ REGISTRY = ROOT / "registry.json"
 COMPAT = ROOT / "compatibility.json"
 OUTREACH_DIR = ROOT / "extensions" / "outreach"
 BLACKBOARD_DIR = ROOT / "extensions" / "blackboard"
+BPC_MANAGE_DIR = ROOT / "extensions" / "bpc.manage"
 BACKUP_RE = re.compile(r"\.bak\.\d{8}T\d{6}Z$")
 
 
@@ -69,7 +70,8 @@ class SchemaTests(unittest.TestCase):
         self.assertIsInstance(data.get("future_modules", []), list)
 
         self.assertEqual(
-            [item["id"] for item in data["modules"]], ["outreach", "blackboard"]
+            [item["id"] for item in data["modules"]],
+            ["outreach", "blackboard", "bpc.manage"],
         )
         outreach = data["modules"][0]
         self.assertEqual(outreach["path"], "extensions/outreach")
@@ -90,6 +92,16 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(blackboard["tested_hosts"], ["codync-host 2.64.3"])
         self.assertIsInstance(blackboard["verify"], list)
         self.assertTrue(blackboard["verify"])
+
+        bpc_manage = data["modules"][2]
+        self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
+        self.assertEqual(bpc_manage["version"], "0.1.0")
+        self.assertEqual(bpc_manage["layer"], "L2 instruction compiler")
+        self.assertEqual(bpc_manage["entry"], "extensions/bpc.manage/scripts")
+        self.assertIs(bpc_manage["frozen"], False)
+        self.assertEqual(bpc_manage["tested_hosts"], ["codync-host 2.64.3"])
+        self.assertIsInstance(bpc_manage["verify"], list)
+        self.assertTrue(bpc_manage["verify"])
         for module in data["modules"]:
             self.assertNotIn("repo", module)
             self.assertNotIn("submodule", module)
@@ -136,6 +148,13 @@ class SchemaTests(unittest.TestCase):
         self.assertNotIn("pinned_commit", blackboard)
         self.assertIsInstance(blackboard["requirements"], list)
         self.assertTrue(blackboard["requirements"])
+        bpc_manage = data["modules"]["bpc.manage"]
+        self.assertEqual(bpc_manage["version"], "0.1.0")
+        self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
+        self.assertNotIn("pinned_tag", bpc_manage)
+        self.assertNotIn("pinned_commit", bpc_manage)
+        self.assertIsInstance(bpc_manage["requirements"], list)
+        self.assertTrue(bpc_manage["requirements"])
 
     def test_registry_and_compatibility_agree(self):
         registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
@@ -156,12 +175,18 @@ class SchemaTests(unittest.TestCase):
     def test_extension_paths_exist(self):
         self.assertTrue(OUTREACH_DIR.is_dir())
         self.assertTrue(BLACKBOARD_DIR.is_dir())
+        self.assertTrue(BPC_MANAGE_DIR.is_dir())
         self.assertTrue(
             (OUTREACH_DIR / "ops" / "install-codync-outreach-mcp.sh").is_file()
         )
         self.assertTrue((OUTREACH_DIR / "USAGE.md").is_file())
         self.assertTrue((BLACKBOARD_DIR / "core" / "board.py").is_file())
-        for extension in (OUTREACH_DIR, BLACKBOARD_DIR):
+        self.assertTrue(
+            (BPC_MANAGE_DIR / "scripts" / "bpc_manage.py").is_file()
+        )
+        self.assertTrue((BPC_MANAGE_DIR / "SPEC.md").is_file())
+        self.assertTrue((BPC_MANAGE_DIR / "README.md").is_file())
+        for extension in (OUTREACH_DIR, BLACKBOARD_DIR, BPC_MANAGE_DIR):
             self.assertEqual(list(extension.rglob(".git")), [])
 
     def test_no_gitmodules_or_gitlinks(self):
