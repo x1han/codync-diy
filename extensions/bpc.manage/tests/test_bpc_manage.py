@@ -100,7 +100,7 @@ def base_manifest(role="worker", bot_id="worker-one", includes=None, **extra):
         else ["builtin:templates/roles/worker.md"],
         "on_demand": [],
         "overrides": [],
-        "budget": {"warn_chars": 2200, "max_chars": 3800},
+        "budget": {"warn_chars": 2600, "max_chars": 3800},
         "deploy": {"target": bot_id, "via": "updateBot"},
     }
     data.update(extra)
@@ -117,6 +117,7 @@ class Workspace:
         self.deploy_dir = self.root / "deploy"
         self.deploy_dir.mkdir()
         self.state_dir = self.root / "state"
+        self.install_root = self.root / "install"
         self.profile = base_profile()
         self.manifest = base_manifest()
 
@@ -151,6 +152,8 @@ class Workspace:
             str(self.deploy_dir),
             "--builtin-root",
             str(EXT_DIR),
+            "--install-root",
+            str(self.install_root),
         ]
 
     def setup_files(self):
@@ -206,6 +209,28 @@ class ExampleAndTemplateTests(unittest.TestCase):
     def test_examples_validate_and_build(self):
         profile = EXAMPLES_DIR / "team_profile.example.json"
         manifest = EXAMPLES_DIR / "manifest.example.json"
+        install_root = Path(tempfile.mkdtemp(prefix="bpc-manage-example-install-"))
+        self.addCleanup(shutil.rmtree, install_root, True)
+        install = run_cli(
+            [
+                "install-on-demand",
+                "--profile",
+                str(profile),
+                "--manifest",
+                str(manifest),
+                "--local-root",
+                str(EXAMPLES_DIR),
+                "--install-root",
+                str(install_root),
+            ]
+        )
+        self.assertEqual(install.returncode, 0, install.stderr)
+        self.assertIn("install-on-demand: installed", install.stdout)
+        installed = install_root / "bpc.manage" / "on_demand" / "deep-review.md"
+        self.assertTrue(installed.is_file())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o444)
+
         validate = run_cli(
             [
                 "validate",
@@ -215,11 +240,14 @@ class ExampleAndTemplateTests(unittest.TestCase):
                 str(manifest),
                 "--local-root",
                 str(EXAMPLES_DIR),
+                "--install-root",
+                str(install_root),
             ]
         )
         self.assertEqual(validate.returncode, 0, validate.stderr)
         self.assertIn("validate: ok", validate.stdout)
         self.assertIn("chars=", validate.stdout)
+        self.assertIn("on_demand=1", validate.stdout)
 
         out = Path(tempfile.mkdtemp(prefix="bpc-manage-build-")) / "out.md"
         self.addCleanup(shutil.rmtree, out.parent, True)
@@ -232,6 +260,8 @@ class ExampleAndTemplateTests(unittest.TestCase):
                 str(manifest),
                 "--local-root",
                 str(EXAMPLES_DIR),
+                "--install-root",
+                str(install_root),
                 "--out",
                 str(out),
             ]
@@ -239,8 +269,15 @@ class ExampleAndTemplateTests(unittest.TestCase):
         self.assertEqual(build.returncode, 0, build.stderr)
         self.assertTrue(out.is_file())
         text = out.read_text(encoding="utf-8")
-        self.assertIn("You are Example Worker One", text)
+        self.assertIn("You are Example Worker Code", text)
         self.assertIn("Example Organization", text)
+        self.assertIn("Governance role: member", text)
+        self.assertIn("Capabilities: worker:code", text)
+        self.assertIn("## 硬红线", text)
+        self.assertNotIn("## Hard red lines", text)
+        self.assertIn(str(installed), text)
+        self.assertNotIn("local:", text)
+        self.assertNotIn("builtin:", text)
         self.assertNotIn("{{", text)
         self.assertNotIn("bpc.manage:section", text)
         summary = parse_summary(build.stdout)
@@ -252,8 +289,49 @@ class ExampleAndTemplateTests(unittest.TestCase):
             summary["bundle_sha256"],
             hashlib.sha256(text.encode("utf-8")).hexdigest(),
         )
+        self.assertEqual(summary["budget"], "ok")
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+
+    def test_legacy_team_profile_example_still_validates(self):
+        profile = EXAMPLES_DIR / "team_profile.legacy.example.json"
+        manifest = Path(tempfile.mkdtemp(prefix="bpc-manage-legacy-")) / "manifest.json"
+        self.addCleanup(shutil.rmtree, manifest.parent, True)
+        manifest.write_text(
+            json.dumps(
+                {
+                    "schema": "bpc.manage/v1",
+                    "id": "example-worker-one",
+                    "company": "example-org",
+                    "role": "worker",
+                    "includes": ["builtin:templates/roles/worker.md"],
+                    "on_demand": [],
+                    "overrides": [],
+                    "budget": {"warn_chars": 2600, "max_chars": 3800},
+                    "deploy": {"target": "example-worker-one", "via": "updateBot"},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        out = manifest.parent / "legacy.md"
+        proc = run_cli(
+            [
+                "build",
+                "--profile",
+                str(profile),
+                "--manifest",
+                str(manifest),
+                "--out",
+                str(out),
+            ]
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("You are Example Worker One", text)
+        self.assertIn("Governance role: member", text)
+        self.assertIn("Capabilities: (none)", text)
 
     def test_all_four_role_templates_under_warn_chars(self):
         cases = [
@@ -278,7 +356,7 @@ class ExampleAndTemplateTests(unittest.TestCase):
                 self.assertNotIn("WARNING", proc.stderr)
                 text = out.read_text(encoding="utf-8")
                 self.assertIn(expected_name, text)
-                self.assertLessEqual(len(text), 2200)
+                self.assertLessEqual(len(text), 2600)
                 summary = parse_summary(proc.stdout)
                 self.assertEqual(summary["budget"], "ok")
 
@@ -1978,6 +2056,811 @@ class ApplyTests(unittest.TestCase):
         )
         self.assertTrue(os.path.islink(loop_dir))
         self.assertEqual(list(ws.root.glob(".*.tmp")), [])
+
+
+
+def on_demand_ws(testcase, install_root=None):
+    ws = Workspace(testcase)
+    if install_root is not None:
+        ws.install_root = install_root
+    ws.write_local("on_demand/deep-review.md", "# Deep review\n\nCheck evidence first.\n")
+    ws.manifest = base_manifest(
+        on_demand=[
+            {
+                "id": "deep-review",
+                "ref": "local:on_demand/deep-review.md",
+                "triggers": ["deep review", "verification plan"],
+                "summary": "Deeper review checklist.",
+            }
+        ]
+    )
+    ws.setup_files()
+    return ws
+
+
+class OnDemandTests(unittest.TestCase):
+    def test_compiled_output_has_no_dangling_pointers(self):
+        ws = on_demand_ws(self)
+        install = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(install.returncode, 0, install.stderr)
+        self.assertIn("installed id=deep-review", install.stdout)
+        installed = ws.install_root / "bpc.manage" / "on_demand" / "deep-review.md"
+        self.assertTrue(installed.is_file())
+        self.assertEqual(
+            installed.read_text(encoding="utf-8"),
+            "# Deep review\n\nCheck evidence first.\n",
+        )
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o444)
+
+        out = ws.root / "out.md"
+        build = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(build.returncode, 0, build.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn(str(installed), text)
+        self.assertIn("deep-review: triggers [deep review, verification plan]", text)
+        self.assertNotIn("local:", text)
+        self.assertNotIn("builtin:", text)
+        self.assertIn("on_demand=1", run_cli(ws.compile_args("validate")).stdout)
+
+    def test_install_on_demand_read_only_hash_drift(self):
+        ws = on_demand_ws(self)
+        dry = run_cli(ws.compile_args("install-on-demand") + ["--dry-run"])
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("install-on-demand: dry-run", dry.stdout)
+        self.assertFalse(ws.install_root.exists())
+        self.assertEqual(run_cli(ws.compile_args("validate")).returncode, 1)
+
+        install = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(install.returncode, 0, install.stderr)
+        self.assertIn("installed=", install.stdout)
+        again = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("unchanged id=deep-review", again.stdout)
+        self.assertEqual(run_cli(ws.compile_args("validate")).returncode, 0)
+
+        installed = ws.install_root / "bpc.manage" / "on_demand" / "deep-review.md"
+        # Source drift is detected by validate and check-live.
+        source = ws.deploy_dir / "on_demand" / "deep-review.md"
+        original = source.read_text(encoding="utf-8")
+        source.write_text(original + "changed source\n", encoding="utf-8")
+        drift = run_cli(ws.compile_args("validate"))
+        self.assertEqual(drift.returncode, 1)
+        self.assertIn("hash mismatch", drift.stderr)
+        home = ws.root / "codync-home"
+        write_fake_host(
+            home,
+            [{"id": "worker-one", "config": {"name": "Example Worker One", "description": "x"}}],
+            token="fake-od-token",
+        )
+        self.assertEqual(
+            run_cli(ws.compile_args("check-live"), env={"CODYNC_HOME": str(home)}).returncode,
+            1,
+        )
+        source.write_text(original, encoding="utf-8")
+        self.assertEqual(run_cli(ws.compile_args("validate")).returncode, 0)
+
+        # Tampering with installed target is detected (writable or hash drift).
+        if os.name == "posix":
+            os.chmod(installed, 0o644)
+        installed.write_text("tampered\n", encoding="utf-8")
+        tampered = run_cli(ws.compile_args("validate"))
+        self.assertEqual(tampered.returncode, 1)
+        if os.name == "posix":
+            os.chmod(installed, 0o444)
+        tampered_mode = run_cli(ws.compile_args("validate"))
+        self.assertEqual(tampered_mode.returncode, 1)
+        self.assertIn("hash mismatch", tampered_mode.stderr)
+        self.assertIn("installed_sha256=", tampered_mode.stderr)
+
+        installed.unlink()
+        missing = run_cli(ws.compile_args("validate"))
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("not installed", missing.stderr)
+
+    def test_install_on_demand_security_refusals(self):
+        ws = on_demand_ws(self)
+        bad_root = ROOT / "extensions" / "bpc.manage" / "bad-install-root"
+        try:
+            proc = run_cli(ws.compile_args("install-on-demand") + [])
+            # compile_args uses ws.install_root; override with repo path
+            proc = run_cli(
+                [
+                    "install-on-demand",
+                    "--profile",
+                    str(ws.profile_path),
+                    "--manifest",
+                    str(ws.manifest_path),
+                    "--local-root",
+                    str(ws.deploy_dir),
+                    "--builtin-root",
+                    str(EXT_DIR),
+                    "--install-root",
+                    str(bad_root),
+                ]
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("public repository", proc.stderr)
+            self.assertFalse(bad_root.exists())
+        finally:
+            if bad_root.exists():
+                shutil.rmtree(bad_root, ignore_errors=True)
+
+        empty_root = ws.root / "empty-install"
+        outside = ws.root / "outside-write"
+        empty_root.mkdir()
+        os.symlink(outside, empty_root / "bpc.manage")
+        link = run_cli(
+            [
+                "install-on-demand",
+                "--profile",
+                str(ws.profile_path),
+                "--manifest",
+                str(ws.manifest_path),
+                "--local-root",
+                str(ws.deploy_dir),
+                "--builtin-root",
+                str(EXT_DIR),
+                "--install-root",
+                str(empty_root),
+            ]
+        )
+        self.assertEqual(link.returncode, 2)
+        self.assertIn("symlink", link.stderr)
+        self.assertNotIn("Traceback", link.stderr)
+        self.assertFalse(outside.exists())
+
+        target_root = ws.root / "target-install"
+        target_dir = target_root / "bpc.manage" / "on_demand"
+        target_dir.mkdir(parents=True)
+        victim = ws.root / "victim.md"
+        victim.write_text("keep\n", encoding="utf-8")
+        os.symlink(victim, target_dir / "deep-review.md")
+        link_target = run_cli(
+            [
+                "install-on-demand",
+                "--profile",
+                str(ws.profile_path),
+                "--manifest",
+                str(ws.manifest_path),
+                "--local-root",
+                str(ws.deploy_dir),
+                "--builtin-root",
+                str(EXT_DIR),
+                "--install-root",
+                str(target_root),
+            ]
+        )
+        self.assertEqual(link_target.returncode, 2)
+        self.assertIn("symlink", link_target.stderr)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep\n")
+
+        loop = ws.root / "install-loop"
+        os.symlink("install-loop", loop)
+        loop_proc = run_cli(
+            [
+                "install-on-demand",
+                "--profile",
+                str(ws.profile_path),
+                "--manifest",
+                str(ws.manifest_path),
+                "--local-root",
+                str(ws.deploy_dir),
+                "--builtin-root",
+                str(EXT_DIR),
+                "--install-root",
+                str(loop),
+            ]
+        )
+        self.assertEqual(loop_proc.returncode, 2)
+        self.assertIn("bpc.manage: error:", loop_proc.stderr)
+        self.assertNotIn("Traceback", loop_proc.stderr)
+        self.assertTrue(os.path.islink(loop))
+
+    def test_on_demand_install_root_resolution(self):
+        # Manifest-relative install root.
+        ws = on_demand_ws(self)
+        ws.manifest["on_demand_install_root"] = "manifest-install"
+        ws.write_manifest()
+        base_args = [
+            "install-on-demand",
+            "--profile",
+            str(ws.profile_path),
+            "--manifest",
+            str(ws.manifest_path),
+            "--local-root",
+            str(ws.deploy_dir),
+            "--builtin-root",
+            str(EXT_DIR),
+        ]
+        no_root = run_cli(base_args)
+        self.assertEqual(no_root.returncode, 0, no_root.stderr)
+        manifest_target = (
+            ws.deploy_dir / "manifest-install" / "bpc.manage" / "on_demand" / "deep-review.md"
+        )
+        self.assertTrue(manifest_target.is_file())
+
+        # Host bot cwd fallback from the read-only DB.
+        ws2 = on_demand_ws(self)
+        ws2.manifest["deploy"] = {"target": "bot-1", "via": "updateBot"}
+        ws2.write_manifest()
+        home = ws2.root / "codync-home"
+        bot_ws = ws2.root / "bot-workspace"
+        bot_ws.mkdir()
+        write_fake_host(
+            home,
+            [{"id": "bot-1", "config": {"name": "Example Worker One", "cwd": str(bot_ws)}}],
+            token="fake-od-home",
+        )
+        from_host = run_cli(
+            [
+                "install-on-demand",
+                "--profile",
+                str(ws2.profile_path),
+                "--manifest",
+                str(ws2.manifest_path),
+                "--local-root",
+                str(ws2.deploy_dir),
+                "--builtin-root",
+                str(EXT_DIR),
+                "--codync-home",
+                str(home),
+            ]
+        )
+        self.assertEqual(from_host.returncode, 0, from_host.stderr)
+        self.assertTrue(
+            (bot_ws / "bpc.manage" / "on_demand" / "deep-review.md").is_file()
+        )
+
+        # No explicit root, no manifest root, no codync home -> exit 2.
+        ws3 = on_demand_ws(self)
+        missing_root = run_cli(
+            [
+                "install-on-demand",
+                "--profile",
+                str(ws3.profile_path),
+                "--manifest",
+                str(ws3.manifest_path),
+                "--local-root",
+                str(ws3.deploy_dir),
+                "--builtin-root",
+                str(EXT_DIR),
+            ]
+        )
+        self.assertEqual(missing_root.returncode, 2)
+        self.assertIn("install root", missing_root.stderr)
+
+
+class RollbackTests(unittest.TestCase):
+    def _pair(self, mode="ok"):
+        ws = make_live_ws(self)
+        token = "secret-rollback-token-123"
+        home = ws.root / "codync-home"
+        db_path = write_fake_host(
+            home,
+            [
+                {
+                    "id": "bot-1",
+                    "config": {
+                        "name": "Example Worker One",
+                        "description": "original description",
+                    },
+                }
+            ],
+            token=token,
+        )
+        server = FakeHostServer(db_path, "bot-1", token, mode=mode).start()
+        self.addCleanup(server.stop)
+        env = {"CODYNC_HOME": str(home), "CODYNC_PORT": str(server.port)}
+        expected = build_compiled(ws)
+        apply = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(apply.returncode, 0, apply.stderr)
+        snapshots = sorted(ws.state_dir.glob("snapshot-*.json"))
+        self.assertEqual(len(snapshots), 1)
+        return ws, home, db_path, server, token, env, snapshots[0], expected
+
+    def test_rollback_success_and_new_snapshot(self):
+        ws, _home, db_path, server, token, env, snap1, expected = self._pair()
+        self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
+        before_requests = len(server.requests)
+        proc = run_cli(
+            ["rollback", "--snapshot", str(snap1), "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("rollback: restored", proc.stdout)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+        self.assertEqual(
+            read_bot_description(db_path, "bot-1"), "original description"
+        )
+        self.assertEqual(len(server.requests), before_requests + 1)
+        request = server.requests[-1]
+        self.assertEqual(request["path"], "/api/updateBot")
+        self.assertEqual(request["authorization"], "Bearer " + token)
+        self.assertEqual(request["body"]["id"], "bot-1")
+        self.assertEqual(request["body"]["description"], "original description")
+
+        snapshots = sorted(ws.state_dir.glob("snapshot-*.json"))
+        self.assertEqual(len(snapshots), 2)
+        new_snapshot_path = [path for path in snapshots if path != snap1][0]
+        new_snapshot = json.loads(new_snapshot_path.read_text(encoding="utf-8"))
+        self.assertEqual(new_snapshot["schema"], "bpc.manage/rollback/v1")
+        self.assertEqual(new_snapshot["bot_id"], "bot-1")
+        self.assertEqual(new_snapshot["previous_description"], expected)
+        self.assertEqual(
+            new_snapshot["previous_sha256"],
+            hashlib.sha256(expected.encode("utf-8")).hexdigest(),
+        )
+        self.assertEqual(new_snapshot["compiled_chars"], len("original description"))
+        self.assertEqual(
+            new_snapshot["compiled_sha256"],
+            hashlib.sha256(b"original description").hexdigest(),
+        )
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(new_snapshot_path.stat().st_mode), 0o600)
+
+    def test_rollback_dry_run_no_request_no_snapshot(self):
+        ws, _home, db_path, server, _token, env, snap1, expected = self._pair()
+        before_requests = len(server.requests)
+        before_snapshots = sorted(ws.state_dir.glob("snapshot-*.json"))
+        dry = run_cli(
+            [
+                "rollback",
+                "--snapshot",
+                str(snap1),
+                "--state-dir",
+                str(ws.state_dir),
+                "--dry-run",
+            ],
+            env=env,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("rollback: dry-run", dry.stdout)
+        self.assertEqual(len(server.requests), before_requests)
+        self.assertEqual(sorted(ws.state_dir.glob("snapshot-*.json")), before_snapshots)
+        self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
+
+        restored = run_cli(
+            ["rollback", "--snapshot", str(snap1), "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        requests_after = len(server.requests)
+        snapshots_after = sorted(ws.state_dir.glob("snapshot-*.json"))
+        already = run_cli(
+            ["rollback", "--snapshot", str(snap1), "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(already.returncode, 0, already.stderr)
+        self.assertIn("rollback: already matches", already.stdout)
+        self.assertEqual(len(server.requests), requests_after)
+        self.assertEqual(sorted(ws.state_dir.glob("snapshot-*.json")), snapshots_after)
+
+    def test_rollback_rejects_invalid_snapshot(self):
+        ws, _home, db_path, server, _token, env, snap1, expected = self._pair()
+        before_requests = len(server.requests)
+        before_snapshots = sorted(ws.state_dir.glob("snapshot-*.json"))
+        good = json.loads(snap1.read_text(encoding="utf-8"))
+        cases = []
+        bad_json = ws.root / "bad.json"
+        bad_json.write_text("{not json", encoding="utf-8")
+        cases.append((bad_json, 1, "not valid JSON"))
+        wrong_schema = ws.root / "wrong-schema.json"
+        data = dict(good)
+        data["schema"] = "bpc.manage/rollback/v0"
+        wrong_schema.write_text(json.dumps(data), encoding="utf-8")
+        cases.append((wrong_schema, 1, "schema"))
+        missing = ws.root / "missing-field.json"
+        data = dict(good)
+        del data["previous_description"]
+        missing.write_text(json.dumps(data), encoding="utf-8")
+        cases.append((missing, 1, "previous_description"))
+        tampered = ws.root / "tampered.json"
+        data = dict(good)
+        data["previous_sha256"] = "0" * 64
+        tampered.write_text(json.dumps(data), encoding="utf-8")
+        cases.append((tampered, 1, "previous_sha256 mismatch"))
+        chars = ws.root / "bad-chars.json"
+        data = dict(good)
+        data["previous_chars"] = 1
+        chars.write_text(json.dumps(data), encoding="utf-8")
+        cases.append((chars, 1, "previous_chars mismatch"))
+        cases.append((ws.root / "does-not-exist.json", 2, "not found"))
+        for path, code, needle in cases:
+            with self.subTest(file=path.name):
+                proc = run_cli(
+                    [
+                        "rollback",
+                        "--snapshot",
+                        str(path),
+                        "--state-dir",
+                        str(ws.state_dir),
+                    ],
+                    env=env,
+                )
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                self.assertIn(needle, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(len(server.requests), before_requests)
+        self.assertEqual(sorted(ws.state_dir.glob("snapshot-*.json")), before_snapshots)
+        self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
+
+    def test_rollback_http_error_exit2_new_snapshot(self):
+        ws, _home, db_path, _server, token, _env, snap1, expected = self._pair()
+        error_server = FakeHostServer(db_path, "bot-1", token, mode="error").start()
+        self.addCleanup(error_server.stop)
+        env = {"CODYNC_HOME": str(ws.root / "codync-home"), "CODYNC_PORT": str(error_server.port)}
+        proc = run_cli(
+            ["rollback", "--snapshot", str(snap1), "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("new rollback snapshot", proc.stderr)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+        self.assertEqual(len(error_server.requests), 1)
+        self.assertEqual(error_server.requests[0]["path"], "/api/updateBot")
+        self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
+        self.assertEqual(len(list(ws.state_dir.glob("snapshot-*.json"))), 2)
+
+    def test_rollback_readback_mismatch_exit1(self):
+        ws, _home, _db_path, _server, token, _env, snap1, _expected = self._pair()
+        mismatch_server = FakeHostServer(
+            _db_path, "bot-1", token, mode="mismatch"
+        ).start()
+        self.addCleanup(mismatch_server.stop)
+        env = {
+            "CODYNC_HOME": str(ws.root / "codync-home"),
+            "CODYNC_PORT": str(mismatch_server.port),
+        }
+        proc = run_cli(
+            ["rollback", "--snapshot", str(snap1), "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("readback mismatch", proc.stderr)
+        self.assertIn("new rollback snapshot", proc.stderr)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+        self.assertEqual(len(mismatch_server.requests), 1)
+
+    def test_rollback_token_echo_is_redacted(self):
+        ws, _home, db_path, _server, token, _env, snap1, _expected = self._pair()
+        echo_server = FakeHostServer(db_path, "bot-1", token, mode="token_echo").start()
+        self.addCleanup(echo_server.stop)
+        env = {
+            "CODYNC_HOME": str(ws.root / "codync-home"),
+            "CODYNC_PORT": str(echo_server.port),
+        }
+        proc = run_cli(
+            ["rollback", "--snapshot", str(snap1), "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("[REDACTED]", proc.stderr)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+
+    def test_rollback_state_dir_safety(self):
+        ws, _home, db_path, server, _token, env, snap1, expected = self._pair()
+        before_requests = len(server.requests)
+        bad_dir = ROOT / "extensions" / "bpc.manage" / "rollback-should-not-exist"
+        try:
+            proc = run_cli(
+                ["rollback", "--snapshot", str(snap1), "--state-dir", str(bad_dir)],
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("public repository", proc.stderr)
+            self.assertFalse(bad_dir.exists())
+        finally:
+            if bad_dir.exists():
+                shutil.rmtree(bad_dir, ignore_errors=True)
+        loop_dir = ws.root / "rollback-loop"
+        os.symlink("rollback-loop", loop_dir)
+        loop = run_cli(
+            ["rollback", "--snapshot", str(snap1), "--state-dir", str(loop_dir)],
+            env=env,
+        )
+        self.assertEqual(loop.returncode, 2)
+        self.assertIn("bpc.manage: error:", loop.stderr)
+        self.assertNotIn("Traceback", loop.stderr)
+        self.assertEqual(len(server.requests), before_requests)
+        self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
+
+
+def new_shape_profile():
+    return {
+        "schema": "bpc.manage/v1",
+        "organization": {"id": "example-org", "name": "Example Organization"},
+        "company": {"id": "example-org", "name": "Example Organization"},
+        "companies": [
+            {"id": "example-org", "name": "Example Organization"},
+            {"id": "example-org-labs", "name": "Example Organization Labs"},
+        ],
+        "members": {
+            "admin-one": {
+                "name": "Admin One",
+                "title": "Team Administrator",
+                "governance_role": "admin",
+                "capabilities": [],
+                "identity_anchor": "Maintain team configuration.",
+            },
+            "lead-one": {
+                "name": "Lead One",
+                "title": "Team Lead",
+                "governance_role": "lead",
+                "capabilities": [],
+                "identity_anchor": "Coordinate bounded work.",
+            },
+            "worker-code": {
+                "name": "Worker Code",
+                "title": "Implementation Worker",
+                "governance_role": "member",
+                "capabilities": ["worker:code"],
+                "identity_anchor": "Execute assigned work and report evidence.",
+            },
+            "lens-verdict": {
+                "name": "Lens Verdict",
+                "title": "Independent Reviewer",
+                "governance_role": "member",
+                "capabilities": ["lens:verdict_only"],
+                "identity_anchor": "Review independent of the proposer.",
+            },
+            "worker-design": {
+                "name": "Worker Design",
+                "title": "Design Worker",
+                "governance_role": "member",
+                "capabilities": ["worker:design", "lens:direct_patch"],
+                "identity_anchor": "Design small verifiable changes.",
+            },
+        },
+        "outreach": {
+            "briefing_mode": "dri",
+            "allow_cross_group_reach": False,
+            "brief_quota_without_boss": 3,
+            "strict_workorder": False,
+        },
+    }
+
+
+class SchemaUpgradeTests(unittest.TestCase):
+    def test_member_profile_compiles_and_selects_templates(self):
+        cases = [
+            ("admin-one", [], "Own team profile", "admin", "(none)"),
+            ("lead-one", [], "Turn goals into bounded tasks", "lead", "(none)"),
+            ("worker-code", [], "Execute assigned work directly", "member", "worker:code"),
+            ("lens-verdict", [], "Review independently against external criteria", "member", "lens:verdict_only"),
+            ("worker-design", [], "Execute assigned work directly", "member", "worker:design, lens:direct_patch"),
+            ("worker-design", ["builtin:templates/roles/lens.md"], "Review independently against external criteria", "member", "worker:design, lens:direct_patch"),
+        ]
+        for bot_id, includes, expected_text, governance, caps in cases:
+            with self.subTest(bot_id=bot_id, includes=includes):
+                ws = Workspace(self)
+                ws.profile = new_shape_profile()
+                ws.manifest = base_manifest(
+                    role="member",
+                    bot_id=bot_id,
+                    includes=includes,
+                    deploy={"target": bot_id, "via": "updateBot"},
+                )
+                ws.setup_files()
+                out = ws.root / "out.md"
+                proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                text = out.read_text(encoding="utf-8")
+                self.assertIn(expected_text, text)
+                self.assertIn(f"Governance role: {governance}", text)
+                self.assertIn(f"Capabilities: {caps}", text)
+
+        # Legacy role kind binding can resolve a member with the matching capability.
+        ws = Workspace(self)
+        ws.profile = new_shape_profile()
+        ws.manifest = base_manifest(
+            role="worker",
+            bot_id="worker-code",
+            includes=["builtin:templates/roles/worker.md"],
+            deploy={"target": "worker-code", "via": "updateBot"},
+        )
+        ws.setup_files()
+        out = ws.root / "legacy-worker.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("Governance role: member", text)
+        self.assertIn("Capabilities: worker:code", text)
+
+    def test_organization_and_new_variable_injection(self):
+        ws = Workspace(self)
+        ws.profile = new_shape_profile()
+        ws.write_local(
+            "vars.md",
+            "---\nid: vars-frag\n---\n"
+            "{{organization.id}}|{{organization.name}}|{{company.id}}|"
+            "{{bot.governance_role}}|{{bot.capabilities}}\n",
+        )
+        ws.manifest = base_manifest(
+            role="member",
+            bot_id="worker-design",
+            includes=["builtin:templates/roles/worker.md", "local:vars.md"],
+            deploy={"target": "worker-design", "via": "updateBot"},
+        )
+        ws.setup_files()
+        out = ws.root / "out.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn(
+            "example-org|Example Organization|example-org|member|worker:design, lens:direct_patch",
+            text,
+        )
+        # Without organization, organization.* falls back to the active company.
+        ws2 = Workspace(self)
+        ws2.write_local(
+            "vars.md",
+            "---\nid: vars-frag\n---\n{{organization.id}}|{{organization.name}}\n",
+        )
+        ws2.manifest = base_manifest(includes=["local:vars.md"])
+        ws2.setup_files()
+        out2 = ws2.root / "out2.md"
+        proc2 = run_cli(ws2.compile_args("build") + ["--out", str(out2)])
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertIn("example-org|Example Organization", out2.read_text(encoding="utf-8"))
+
+    def test_profile_and_capability_validation(self):
+        cases = []
+        p = new_shape_profile()
+        del p["members"]["admin-one"]["governance_role"]
+        cases.append(("missing governance_role", p, "governance_role"))
+        p = new_shape_profile()
+        p["members"]["admin-one"]["governance_role"] = "owner"
+        cases.append(("bad governance_role", p, "governance_role"))
+        p = new_shape_profile()
+        p["members"]["worker-code"]["capabilities"] = ["Worker:code"]
+        cases.append(("bad capability", p, "capabilities"))
+        p = new_shape_profile()
+        p["members"]["worker-code"]["capabilities"] = ["worker:code", "worker:code"]
+        cases.append(("duplicate capability", p, "duplicate tag"))
+        p = new_shape_profile()
+        p["companies"] = [{"id": "other-org", "name": "Other Org"}]
+        cases.append(("companies missing active", p, "active company"))
+        p = new_shape_profile()
+        p["companies"].append({"id": "example-org", "name": "Duplicate"})
+        cases.append(("duplicate company", p, "duplicate company id"))
+        p = new_shape_profile()
+        p["members"]["worker-code"]["company"] = "missing-company"
+        cases.append(("unknown company", p, "unknown company id"))
+        p = base_profile()
+        p["workers"]["worker-one"]["governance_role"] = "admin"
+        cases.append(("legacy slot governance mismatch", p, "must be 'member'"))
+        for label, profile, needle in cases:
+            with self.subTest(label=label):
+                ws = Workspace(self)
+                ws.profile = profile
+                ws.setup_files()
+                proc = run_cli(["validate-profile", "--profile", str(ws.profile_path)])
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(needle, proc.stderr)
+
+        # Valid new profile passes validate-profile.
+        ws = Workspace(self)
+        ws.profile = new_shape_profile()
+        ws.setup_files()
+        ok = run_cli(["validate-profile", "--profile", str(ws.profile_path)])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("validate-profile: ok", ok.stdout)
+
+        # Member without worker:/lens: capability cannot select a template.
+        p = new_shape_profile()
+        p["members"]["empty-member"] = {
+            "name": "Empty Member",
+            "title": "Member",
+            "governance_role": "member",
+            "capabilities": [],
+            "identity_anchor": "Nothing to select.",
+        }
+        ws = Workspace(self)
+        ws.profile = p
+        ws.manifest = base_manifest(
+            role="member",
+            bot_id="empty-member",
+            includes=[],
+            deploy={"target": "empty-member", "via": "updateBot"},
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("capability", proc.stderr)
+
+        # Role entry company must match manifest.company.
+        p = new_shape_profile()
+        p["members"]["worker-code"]["company"] = "example-org-labs"
+        ws = Workspace(self)
+        ws.profile = p
+        ws.manifest = base_manifest(
+            role="member",
+            bot_id="worker-code",
+            includes=[],
+            deploy={"target": "worker-code", "via": "updateBot"},
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("does not match manifest.company", proc.stderr)
+
+    def test_policy_replacement_requires_locked_fragment(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "shared/policy.md",
+            "---\nid: shared-policy\nlocked: true\n---\n"
+            "<!-- bpc.manage:section id=hard-red-lines locked=true -->\n"
+            "## 硬红线\n\n- 只经宿主公开 updateBot 下发。\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.manifest = base_manifest(policy="local:shared/policy.md")
+        ws.setup_files()
+        out = ws.root / "out.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("## 硬红线", text)
+        self.assertNotIn("## Hard red lines", text)
+        self.assertNotIn("Never put private names", text)
+
+        ws.write_local(
+            "shared/policy.md",
+            "---\nid: shared-policy\nlocked: false\n---\n## Policy\n\nX\n",
+        )
+        unlocked = run_cli(ws.compile_args("validate"))
+        self.assertEqual(unlocked.returncode, 1)
+        self.assertIn("must be locked", unlocked.stderr)
+
+        ws.write_local(
+            "shared/policy.md",
+            "---\nid: shared-policy\nlocked: true\n---\n"
+            "<!-- bpc.manage:section id=hard-red-lines locked=true -->\n"
+            "## 硬红线\n\nX\n<!-- /bpc.manage:section -->\n",
+        )
+        ws.manifest = base_manifest(policy="local:shared/policy.md#hard-red-lines")
+        ws.write_manifest()
+        section_ref = run_cli(ws.compile_args("validate"))
+        self.assertEqual(section_ref.returncode, 1)
+        self.assertIn("whole fragment", section_ref.stderr)
+
+        ws.manifest = base_manifest()
+        ws.write_manifest()
+        default_out = ws.root / "default.md"
+        default = run_cli(ws.compile_args("build") + ["--out", str(default_out)])
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertIn("## Hard red lines", default_out.read_text(encoding="utf-8"))
+
+    def test_warn_chars_default_2600_and_max_3800(self):
+        ws = Workspace(self)
+        ws.write_local("body.md", "---\nid: body-frag\n---\n")
+        body = ws.deploy_dir / "body.md"
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 2599 + "\n", encoding="utf-8")
+        ws.manifest = base_manifest(includes=["local:body.md"])
+        del ws.manifest["budget"]
+        ws.setup_files()
+        out = ws.root / "out.md"
+        ok = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        summary = parse_summary(ok.stdout)
+        self.assertEqual(int(summary["chars"]), 2600)
+        self.assertEqual(summary["budget"], "ok")
+        self.assertNotIn("WARNING", ok.stderr)
+
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 2600 + "\n", encoding="utf-8")
+        warn = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(warn.returncode, 0, warn.stderr)
+        self.assertEqual(parse_summary(warn.stdout)["budget"], "warn")
+        self.assertIn("WARNING", warn.stderr)
+        self.assertIn("warn_chars 2600", warn.stderr)
+
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 3800 + "\n", encoding="utf-8")
+        fail = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(fail.returncode, 1)
+        self.assertIn("max_chars 3800", fail.stderr)
 
 
 if __name__ == "__main__":

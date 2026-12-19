@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:bpc.manage:schema:manifest:v1",
   "title": "bpc.manage per-bot manifest",
-  "description": "Minimal per-bot manifest for bpc.manage. Binds one bot to the team profile and declares role, interaction-mode defaults, included fragments, on-demand pointers, declared overrides, budget, and deploy target. The document schema identifier is 'bpc.manage/v1'.",
+  "description": "Minimal per-bot manifest for bpc.manage. Binds one bot to the team profile and declares role, interaction-mode defaults, included fragments, on-demand pointers, optional locked policy replacement, optional install root, declared overrides, budget, and deploy target. The document schema identifier is 'bpc.manage/v1'.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -20,7 +20,7 @@
     },
     "id": {
       "$ref": "#/$defs/slug",
-      "description": "Stable bot key. For role 'worker' it must match a key in team_profile.workers; for role 'lens' it must match a key in team_profile.lenses. For role 'admin' or 'lead' it is the manifest/bot key and must be unique within the deployment."
+      "description": "Stable bot key. For role 'worker' it must match a key in team_profile.workers (or a member with a worker:* capability); for role 'lens' a key in team_profile.lenses (or a member with a lens:* capability); for role 'member' a key in team_profile.members; for role 'admin' or 'lead' a legacy singleton slot or a matching member entry."
     },
     "company": {
       "$ref": "#/$defs/slug",
@@ -32,9 +32,10 @@
         "admin",
         "lead",
         "worker",
-        "lens"
+        "lens",
+        "member"
       ],
-      "description": "Role kind. Selects team_profile.admin, team_profile.lead (optional), team_profile.workers[id], or team_profile.lenses[id]. A manifest with role 'lead' fails validation (exit 1) when team_profile.lead is absent."
+      "description": "Role kind. Legacy kinds select team_profile.admin, team_profile.lead (optional), team_profile.workers[id], or team_profile.lenses[id]. The new 'member' kind selects team_profile.members[id] and auto-selects the role template from governance_role and capabilities unless an explicit builtin role template is included."
     },
     "interaction_mode": {
       "$ref": "#/$defs/interactionMode",
@@ -42,12 +43,12 @@
     },
     "includes": {
       "type": "array",
-      "minItems": 1,
+      "minItems": 0,
       "uniqueItems": true,
       "items": {
         "$ref": "#/$defs/fragmentRef"
       },
-      "description": "Ordered md fragment references. Earlier entries are higher layers; later entries are lower layers and must not silently replace an earlier addressable id. A typical manifest lists one built-in role template, for example builtin:templates/roles/worker.md."
+      "description": "Ordered md fragment references. Earlier entries are higher layers; later entries are lower layers and must not silently replace an earlier addressable id. For legacy roles at least one include is required and a typical manifest lists one built-in role template. For role 'member', includes may be empty: the compiler selects builtin:templates/roles/<role>.md from governance_role and capabilities when no built-in role template is listed."
     },
     "on_demand": {
       "type": "array",
@@ -56,7 +57,7 @@
       "items": {
         "$ref": "#/$defs/onDemandEntry"
       },
-      "description": "Progressive-disclosure pointers to deeper md/skill files. Entries are referenced by trigger words and are not inlined into standing instructions. They must not duplicate MCP Tool Schema parameters."
+      "description": "Progressive-disclosure pointers to deeper md/skill files. Entries are referenced by trigger words and are not inlined into standing instructions. Sources are copied read-only by install-on-demand to <install-root>/bpc.manage/on_demand/<id>.md and compiled pointers print that real readable path, never a local:/builtin: symbol. They must not duplicate MCP Tool Schema parameters."
     },
     "overrides": {
       "type": "array",
@@ -70,7 +71,7 @@
       "type": "object",
       "additionalProperties": false,
       "default": {
-        "warn_chars": 2200,
+        "warn_chars": 2600,
         "max_chars": 3800
       },
       "properties": {
@@ -78,8 +79,8 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 3800,
-          "default": 2200,
-          "description": "Warn threshold for compiled standing-instruction length in characters. Recommended compiled range is 1500-2200 characters; crossing warn_chars emits a warning but does not fail."
+          "default": 2600,
+          "description": "Warn threshold for compiled standing-instruction length in characters. Recommended compiled range is 1500-2600 characters; crossing warn_chars emits a warning but does not fail."
         },
         "max_chars": {
           "type": "integer",
@@ -110,6 +111,16 @@
         }
       },
       "description": "Deployment binding. apply may only write through host updateBot."
+    },
+    "on_demand_install_root": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "description": "Optional deterministic install root for read-only on_demand documents when --install-root is not passed. Relative paths resolve against --local-root. Must be outside the public repository."
+    },
+    "policy": {
+      "$ref": "#/$defs/fragmentRef",
+      "description": "Optional fragment reference (whole fragment) to a locked policy document that replaces the built-in hard-red-lines section of the selected role template. The referenced fragment must be locked: true."
     }
   },
   "$defs": {
@@ -126,7 +137,7 @@
     "fragmentRef": {
       "type": "string",
       "pattern": "^(builtin|local):(?!.*\\.\\.)(?!.*//)[A-Za-z0-9][A-Za-z0-9._/-]*(#[a-z0-9][a-z0-9-]{0,47})?$",
-      "description": "Fragment reference. 'builtin:<path>' resolves under extensions/bpc.manage/ (shipped public templates); 'local:<path>' resolves under the private deployment config directory. Paths are relative, contain no '..' or empty segments, and may end with #<section-id> to select one marked section."
+      "description": "Fragment reference. 'builtin:<path>' resolves under extensions/bpc.manage/ (shipped public templates); 'local:<path>' resolves under the private deployment config directory. Paths are relative, contain no '..' or empty segments, and may end with #<section-id> to select one marked section. Compiled on_demand output never contains these symbolic prefixes; it prints the installed readable path instead."
     },
     "onDemandEntry": {
       "type": "object",

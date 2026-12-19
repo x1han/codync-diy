@@ -2,6 +2,17 @@
 
 All notable changes to agent-blackboard are documented here.
 
+## [v0.2.0] - 2026-12-19
+
+### Added
+
+- `core/team_bindings.py`: read-only loader for `$CODYNC_HOME/blackboard/team_bindings.json`
+  (schema `codync-diy/blackboard-bindings/v1`) projected by root `codync-diy sync`;
+  exposes `load_team_bindings`, `member_entry`, `members_for_blackboard_role`, and
+  `lens_bindings`. Missing file returns `None`; malformed content raises
+  `TeamBindingsError`. Standard library only, no cross-extension imports.
+- `tests/test_team_bindings.py` covering missing/valid/malformed bindings and queries.
+
 ## [v0.1.0] - 2026-12-18
 
 ### Added

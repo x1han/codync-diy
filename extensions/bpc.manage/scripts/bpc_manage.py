@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -34,10 +35,12 @@ from pathlib import Path
 
 SCHEMA_ID = "bpc.manage/v1"
 ROLE_KINDS = ("admin", "lead", "worker", "lens")
+MANIFEST_ROLES = ("admin", "lead", "worker", "lens", "member")
+GOVERNANCE_ROLES = ("admin", "lead", "member")
 MODE_NAMES = ("x-as-a-service", "collaboration", "facilitating")
 MIX_KEYS = ("x_as_a_service", "collaboration", "facilitating")
 DEFAULT_MIX = {"x_as_a_service": 80, "collaboration": 15, "facilitating": 5}
-DEFAULT_WARN_CHARS = 2200
+DEFAULT_WARN_CHARS = 2600
 DEFAULT_MAX_CHARS = 3800
 APPLY_HARD_MAX_CHARS = 3800
 HOST_UPDATEBOT_LIMIT = 4000
@@ -46,10 +49,14 @@ UPDATE_METHOD = "updateBot"
 UPDATE_TIMEOUT = 30
 
 WHITELIST = (
+    "organization.id",
+    "organization.name",
     "company.id",
     "company.name",
     "bot.id",
     "bot.name",
+    "bot.governance_role",
+    "bot.capabilities",
     "role.kind",
     "role.key",
     "role.title",
@@ -68,6 +75,19 @@ ADDRESS_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}(#[a-z0-9][a-z0-9-]{0,47})?")
 FRAGMENT_REF_RE = re.compile(
     r"(builtin|local):(?!.*\.\.)(?!.*//)[A-Za-z0-9][A-Za-z0-9._/-]*(#[a-z0-9][a-z0-9-]{0,47})?"
 )
+CAPABILITY_RE = re.compile(r"^(worker|lens):[a-z0-9][a-z0-9_-]{0,47}$")
+ON_DEMAND_SUBDIR = Path("bpc.manage") / "on_demand"
+OUTREACH_POLICY_FIELDS = (
+    "briefing_mode",
+    "chief",
+    "allow_cross_group_reach",
+    "brief_quota_without_boss",
+    "strict_workorder",
+    "brief_template",
+    "closing_hint_template",
+    "closing_nudge_template",
+)
+HARD_RED_LINES_SECTION = "hard-red-lines"
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 OPEN_SECTION_RE = re.compile(r"^<!--\s*bpc\.manage:section\s+(.*?)\s*-->$")
 CLOSE_SECTION_RE = re.compile(r"^<!--\s*/bpc\.manage:section\s*-->$")
@@ -191,11 +211,49 @@ def validate_interaction_mode(mode, where: str, check_sum: bool = True) -> None:
                 )
 
 
-def validate_role_entry(entry, where: str) -> None:
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_capability(value, where: str) -> str:
+    if not isinstance(value, str) or not CAPABILITY_RE.fullmatch(value):
+        raise BpcError(
+            1,
+            f"{where}: must be a capability tag like worker:code or lens:verdict_only",
+        )
+    return value
+
+
+def validate_company_entry(obj, where: str) -> None:
+    company = check_dict(obj, where)
+    check_keys(company, {"id", "name", "description"}, ("id", "name"), where)
+    check_slug(company["id"], f"{where}.id")
+    check_string(company["name"], f"{where}.name", 1, 200)
+    if "description" in company:
+        check_string(company["description"], f"{where}.description", 1, 1000)
+
+
+def validate_role_entry(
+    entry,
+    where: str,
+    *,
+    require_governance: bool = False,
+    expected_governance: str | None = None,
+    known_companies: set[str] | None = None,
+) -> None:
     check_dict(entry, where)
     check_keys(
         entry,
-        {"name", "title", "identity_anchor", "interaction_mode", "notes"},
+        {
+            "name",
+            "title",
+            "identity_anchor",
+            "interaction_mode",
+            "notes",
+            "governance_role",
+            "capabilities",
+            "company",
+        },
         ("name", "title", "identity_anchor"),
         where,
     )
@@ -206,37 +264,181 @@ def validate_role_entry(entry, where: str) -> None:
         validate_interaction_mode(entry["interaction_mode"], f"{where}.interaction_mode")
     if "notes" in entry:
         check_string(entry["notes"], f"{where}.notes", 1, 1000)
+    if "governance_role" in entry:
+        role = entry["governance_role"]
+        if role not in GOVERNANCE_ROLES:
+            raise BpcError(
+                1,
+                f"{where}.governance_role: must be one of {', '.join(GOVERNANCE_ROLES)}",
+            )
+        if expected_governance is not None and role != expected_governance:
+            raise BpcError(
+                1,
+                f"{where}.governance_role: must be '{expected_governance}' for this role slot",
+            )
+    elif require_governance:
+        raise BpcError(1, f"{where}: missing required field 'governance_role'")
+    if "capabilities" in entry:
+        capabilities = entry["capabilities"]
+        if not isinstance(capabilities, list) or len(capabilities) > 32:
+            raise BpcError(1, f"{where}.capabilities: must be an array of at most 32 tags")
+        seen = set()
+        for index, tag in enumerate(capabilities):
+            check_capability(tag, f"{where}.capabilities[{index}]")
+            if tag in seen:
+                raise BpcError(1, f"{where}.capabilities: duplicate tag {tag!r}")
+            seen.add(tag)
+    if "company" in entry:
+        check_slug(entry["company"], f"{where}.company")
+        if known_companies is not None and entry["company"] not in known_companies:
+            raise BpcError(
+                1,
+                f"{where}.company: unknown company id {entry['company']!r}",
+            )
+
+
+def validate_outreach_block(block, where: str) -> None:
+    check_dict(block, where)
+    check_keys(block, set(OUTREACH_POLICY_FIELDS), (), where)
+    for key in ("briefing_mode", "chief"):
+        if key in block:
+            value = block[key]
+            if not isinstance(value, str):
+                raise BpcError(1, f"{where}.{key}: expected string")
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise BpcError(
+                    1,
+                    f"{where}.{key}: string contains an unpaired surrogate and is not valid UTF-8",
+                )
+            if key == "briefing_mode":
+                check_string(value, f"{where}.{key}", 1, 64)
+            else:
+                check_string(value, f"{where}.{key}", 0, 200)
+    for key in ("allow_cross_group_reach", "strict_workorder"):
+        if key in block and not isinstance(block[key], bool):
+            raise BpcError(1, f"{where}.{key}: expected boolean")
+    if "brief_quota_without_boss" in block:
+        value = block["brief_quota_without_boss"]
+        if not is_int(value) or not 0 <= value <= 1000:
+            raise BpcError(
+                1,
+                f"{where}.brief_quota_without_boss: must be an integer between 0 and 1000",
+            )
+    for key in ("brief_template", "closing_hint_template", "closing_nudge_template"):
+        if key in block:
+            check_string(block[key], f"{where}.{key}", 1, 4000)
 
 
 def validate_profile(profile) -> None:
     check_dict(profile, "team_profile")
     check_keys(
         profile,
-        {"schema", "company", "admin", "lead", "workers", "lenses"},
-        ("schema", "company", "admin", "workers", "lenses"),
+        {
+            "schema",
+            "organization",
+            "company",
+            "companies",
+            "admin",
+            "lead",
+            "workers",
+            "lenses",
+            "members",
+            "outreach",
+        },
+        ("schema",),
         "team_profile",
     )
     if profile["schema"] != SCHEMA_ID:
         raise BpcError(1, f"team_profile.schema: must be '{SCHEMA_ID}'")
-    company = check_dict(profile["company"], "team_profile.company")
-    check_keys(company, {"id", "name", "description"}, ("id", "name"), "team_profile.company")
-    check_slug(company["id"], "team_profile.company.id")
-    check_string(company["name"], "team_profile.company.name", 1, 200)
-    if "description" in company:
-        check_string(company["description"], "team_profile.company.description", 1, 1000)
-    validate_role_entry(profile["admin"], "team_profile.admin")
+    if "company" not in profile:
+        raise BpcError(1, "team_profile: missing required field 'company'")
+    validate_company_entry(profile["company"], "team_profile.company")
+    if "organization" in profile:
+        validate_company_entry(profile["organization"], "team_profile.organization")
+    known_companies = {profile["company"]["id"]}
+    if "companies" in profile:
+        companies = profile["companies"]
+        if not isinstance(companies, list) or len(companies) < 1:
+            raise BpcError(1, "team_profile.companies: must be a non-empty array")
+        seen_ids = set()
+        active_match = False
+        for index, item in enumerate(companies):
+            where = f"team_profile.companies[{index}]"
+            validate_company_entry(item, where)
+            if item["id"] in seen_ids:
+                raise BpcError(1, f"{where}.id: duplicate company id {item['id']!r}")
+            seen_ids.add(item["id"])
+            if (
+                item["id"] == profile["company"]["id"]
+                and item["name"] == profile["company"]["name"]
+            ):
+                active_match = True
+        known_companies |= seen_ids
+        if not active_match:
+            raise BpcError(
+                1,
+                "team_profile.companies: must include the active company (matching id and name)",
+            )
+
+    uses_members = "members" in profile
+    if uses_members:
+        members = check_dict(profile["members"], "team_profile.members")
+        if len(members) < 1:
+            raise BpcError(1, "team_profile.members: must contain at least one member")
+        for key, entry in members.items():
+            check_slug(key, "team_profile.members key")
+            validate_role_entry(
+                entry,
+                f"team_profile.members['{key}']",
+                require_governance=True,
+                known_companies=known_companies,
+            )
+    if "admin" in profile:
+        validate_role_entry(
+            profile["admin"],
+            "team_profile.admin",
+            expected_governance="admin",
+            known_companies=known_companies,
+        )
+    elif not uses_members:
+        raise BpcError(1, "team_profile: missing required field 'admin'")
     if "lead" in profile:
-        validate_role_entry(profile["lead"], "team_profile.lead")
-    workers = check_dict(profile["workers"], "team_profile.workers")
-    if len(workers) < 1:
-        raise BpcError(1, "team_profile.workers: must contain at least one worker")
-    for key, entry in workers.items():
-        check_slug(key, "team_profile.workers key")
-        validate_role_entry(entry, f"team_profile.workers['{key}']")
-    lenses = check_dict(profile["lenses"], "team_profile.lenses")
-    for key, entry in lenses.items():
-        check_slug(key, "team_profile.lenses key")
-        validate_role_entry(entry, f"team_profile.lenses['{key}']")
+        validate_role_entry(
+            profile["lead"],
+            "team_profile.lead",
+            expected_governance="lead",
+            known_companies=known_companies,
+        )
+    if "workers" in profile:
+        workers = check_dict(profile["workers"], "team_profile.workers")
+        if len(workers) < 1:
+            raise BpcError(1, "team_profile.workers: must contain at least one worker")
+        for key, entry in workers.items():
+            check_slug(key, "team_profile.workers key")
+            validate_role_entry(
+                entry,
+                f"team_profile.workers['{key}']",
+                expected_governance="member",
+                known_companies=known_companies,
+            )
+    elif not uses_members:
+        raise BpcError(1, "team_profile: missing required field 'workers'")
+    if "lenses" in profile:
+        lenses = check_dict(profile["lenses"], "team_profile.lenses")
+        for key, entry in lenses.items():
+            check_slug(key, "team_profile.lenses key")
+            validate_role_entry(
+                entry,
+                f"team_profile.lenses['{key}']",
+                expected_governance="member",
+                known_companies=known_companies,
+            )
+    elif not uses_members:
+        raise BpcError(1, "team_profile: missing required field 'lenses'")
+    if "outreach" in profile:
+        validate_outreach_block(profile["outreach"], "team_profile.outreach")
 
 
 def validate_manifest(manifest) -> None:
@@ -251,6 +453,8 @@ def validate_manifest(manifest) -> None:
             "interaction_mode",
             "includes",
             "on_demand",
+            "on_demand_install_root",
+            "policy",
             "overrides",
             "budget",
             "deploy",
@@ -262,15 +466,28 @@ def validate_manifest(manifest) -> None:
         raise BpcError(1, f"manifest.schema: must be '{SCHEMA_ID}'")
     check_slug(manifest["id"], "manifest.id")
     check_slug(manifest["company"], "manifest.company")
-    if manifest["role"] not in ROLE_KINDS:
-        raise BpcError(1, f"manifest.role: must be one of {', '.join(ROLE_KINDS)}")
+    if manifest["role"] not in MANIFEST_ROLES:
+        raise BpcError(1, f"manifest.role: must be one of {', '.join(MANIFEST_ROLES)}")
     if "interaction_mode" in manifest:
         validate_interaction_mode(
             manifest["interaction_mode"], "manifest.interaction_mode", check_sum=False
         )
+    if "policy" in manifest:
+        check_fragment_ref(manifest["policy"], "manifest.policy")
+    if "on_demand_install_root" in manifest:
+        check_string(
+            manifest["on_demand_install_root"], "manifest.on_demand_install_root", 1, 1000
+        )
+        if "{{" in manifest["on_demand_install_root"] or "}}" in manifest["on_demand_install_root"]:
+            raise BpcError(
+                1,
+                "manifest.on_demand_install_root: variable syntax is not allowed",
+            )
 
     includes = manifest["includes"]
-    if not isinstance(includes, list) or len(includes) < 1:
+    if not isinstance(includes, list):
+        raise BpcError(1, "manifest.includes: must be an array")
+    if manifest["role"] != "member" and len(includes) < 1:
         raise BpcError(1, "manifest.includes: must be a non-empty array")
     seen_includes = set()
     for index, ref in enumerate(includes):
@@ -283,11 +500,15 @@ def validate_manifest(manifest) -> None:
     if not isinstance(on_demand, list):
         raise BpcError(1, "manifest.on_demand: expected array")
     seen_on_demand = set()
+    seen_on_demand_ids = set()
     for index, entry in enumerate(on_demand):
         where = f"manifest.on_demand[{index}]"
         check_dict(entry, where)
         check_keys(entry, {"id", "ref", "triggers", "summary"}, ("id", "ref", "triggers"), where)
         check_slug(entry["id"], f"{where}.id")
+        if entry["id"] in seen_on_demand_ids:
+            raise BpcError(1, f"{where}.id: duplicate on_demand id {entry['id']!r}")
+        seen_on_demand_ids.add(entry["id"])
         check_fragment_ref(entry["ref"], f"{where}.ref")
         for field in ("id", "ref", "summary"):
             if field in entry and isinstance(entry[field], str):
@@ -392,18 +613,163 @@ def scan_profile_source_values(profile: dict) -> None:
 
     check_value(profile["company"]["id"], "team_profile.company.id")
     check_value(profile["company"]["name"], "team_profile.company.name")
-    entries = [("team_profile.admin", profile["admin"])]
+    if "organization" in profile:
+        check_value(profile["organization"]["id"], "team_profile.organization.id")
+        check_value(profile["organization"]["name"], "team_profile.organization.name")
+    for index, item in enumerate(profile.get("companies", [])):
+        check_value(item["id"], f"team_profile.companies[{index}].id")
+        check_value(item["name"], f"team_profile.companies[{index}].name")
+    entries = []
+    if "admin" in profile:
+        entries.append(("team_profile.admin", profile["admin"]))
     if "lead" in profile:
         entries.append(("team_profile.lead", profile["lead"]))
-    entries += [(f"team_profile.workers['{k}']", v) for k, v in profile["workers"].items()]
-    entries += [(f"team_profile.lenses['{k}']", v) for k, v in profile["lenses"].items()]
+    entries += [(f"team_profile.workers['{k}']", v) for k, v in profile.get("workers", {}).items()]
+    entries += [(f"team_profile.lenses['{k}']", v) for k, v in profile.get("lenses", {}).items()]
+    entries += [(f"team_profile.members['{k}']", v) for k, v in profile.get("members", {}).items()]
     for where, entry in entries:
         for field in ("name", "title", "identity_anchor"):
             check_value(entry[field], f"{where}.{field}")
 
 
+def select_role_binding(profile: dict, manifest: dict) -> dict:
+    """Resolve the role entry, governance role, capabilities, and templates."""
+    role_kind = manifest["role"]
+    manifest_id = manifest["id"]
+    members = profile.get("members", {}) or {}
+
+    def member_for(expected_governance, capability_prefix=None):
+        entry = members.get(manifest_id)
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("governance_role") != expected_governance:
+            return None
+        if capability_prefix is not None and not any(
+            tag.startswith(capability_prefix) for tag in entry.get("capabilities", [])
+        ):
+            return None
+        return entry
+
+    inferred = "member"
+    allowed_templates = {role_kind} if role_kind != "member" else set()
+    if role_kind == "admin":
+        if "admin" in profile:
+            role_key, role_entry, inferred = "admin", profile["admin"], "admin"
+        else:
+            entry = member_for("admin")
+            if entry is None:
+                raise BpcError(
+                    1,
+                    f"team_profile.admin is missing and no member '{manifest_id}' has governance_role 'admin'",
+                )
+            role_key, role_entry, inferred = manifest_id, entry, "admin"
+        allowed_templates = {"admin"}
+    elif role_kind == "lead":
+        if "lead" in profile:
+            role_key, role_entry, inferred = "lead", profile["lead"], "lead"
+        else:
+            entry = member_for("lead")
+            if entry is None:
+                raise BpcError(
+                    1, "optional role 'lead' is not configured in team_profile"
+                )
+            role_key, role_entry, inferred = manifest_id, entry, "lead"
+        allowed_templates = {"lead"}
+    elif role_kind == "worker":
+        workers = profile.get("workers", {}) or {}
+        if manifest_id in workers:
+            role_key, role_entry, inferred = manifest_id, workers[manifest_id], "member"
+        elif manifest_id in profile.get("lenses", {}) or manifest_id not in members:
+            raise BpcError(
+                1,
+                f"role binding 'worker' is missing team_profile.workers['{manifest_id}']",
+            )
+        else:
+            entry = member_for("member", "worker:")
+            if entry is None:
+                raise BpcError(
+                    1,
+                    f"role binding 'worker' is missing team_profile.workers['{manifest_id}']",
+                )
+            role_key, role_entry, inferred = manifest_id, entry, "member"
+        allowed_templates = {"worker"}
+    elif role_kind == "lens":
+        lenses = profile.get("lenses", {}) or {}
+        if manifest_id in lenses:
+            role_key, role_entry, inferred = manifest_id, lenses[manifest_id], "member"
+        elif manifest_id in profile.get("workers", {}) or manifest_id not in members:
+            raise BpcError(
+                1,
+                f"role binding 'lens' is missing team_profile.lenses['{manifest_id}']",
+            )
+        else:
+            entry = member_for("member", "lens:")
+            if entry is None:
+                raise BpcError(
+                    1,
+                    f"role binding 'lens' is missing team_profile.lenses['{manifest_id}']",
+                )
+            role_key, role_entry, inferred = manifest_id, entry, "member"
+        allowed_templates = {"lens"}
+    else:
+        if manifest_id not in members:
+            raise BpcError(
+                1,
+                f"role binding 'member' is missing team_profile.members['{manifest_id}']",
+            )
+        role_key, role_entry = manifest_id, members[manifest_id]
+        inferred = role_entry["governance_role"]
+        capabilities = role_entry.get("capabilities", [])
+        if inferred == "admin":
+            allowed_templates = {"admin"}
+        elif inferred == "lead":
+            allowed_templates = {"lead"}
+        else:
+            has_worker = any(tag.startswith("worker:") for tag in capabilities)
+            has_lens = any(tag.startswith("lens:") for tag in capabilities)
+            if has_worker:
+                allowed_templates.add("worker")
+            if has_lens:
+                allowed_templates.add("lens")
+            if not allowed_templates:
+                raise BpcError(
+                    1,
+                    f"member '{manifest_id}' has no worker:* or lens:* capability to select a role template",
+                )
+    if role_entry.get("company") and role_entry["company"] != manifest["company"]:
+        raise BpcError(
+            1,
+            f"role entry company '{role_entry['company']}' does not match manifest.company '{manifest['company']}'",
+        )
+    governance_role = role_entry.get("governance_role", inferred)
+    capabilities = list(role_entry.get("capabilities", []))
+    default_template = "admin" if "admin" in allowed_templates and role_kind == "member" else None
+    if role_kind == "member":
+        if governance_role == "admin":
+            default_template = "admin"
+        elif governance_role == "lead":
+            default_template = "lead"
+        else:
+            default_template = "worker" if "worker" in allowed_templates else "lens"
+    else:
+        default_template = role_kind
+    return {
+        "role_key": role_key,
+        "role_entry": role_entry,
+        "governance_role": governance_role,
+        "capabilities": capabilities,
+        "allowed_templates": allowed_templates,
+        "default_template": default_template,
+    }
+
+
 def build_variables(
-    profile: dict, manifest: dict, role_entry: dict, role_key: str, interaction: dict
+    profile: dict,
+    manifest: dict,
+    role_entry: dict,
+    role_key: str,
+    interaction: dict,
+    binding: dict,
 ) -> dict:
     mix = interaction["mix"]
     mix_text = (
@@ -411,11 +777,17 @@ def build_variables(
         f"collaboration {mix['collaboration']}% / "
         f"facilitating {mix['facilitating']}%"
     )
+    organization = profile.get("organization") or profile["company"]
+    capabilities = binding["capabilities"]
     values = {
+        "organization.id": organization["id"],
+        "organization.name": organization["name"],
         "company.id": profile["company"]["id"],
         "company.name": profile["company"]["name"],
         "bot.id": manifest["id"],
         "bot.name": role_entry["name"],
+        "bot.governance_role": binding["governance_role"],
+        "bot.capabilities": ", ".join(capabilities) if capabilities else "(none)",
         "role.kind": manifest["role"],
         "role.key": role_key,
         "role.title": role_entry["title"],
@@ -754,15 +1126,26 @@ def resolve_fragment_path(ref: str, local_root: Path, builtin_root: Path) -> tup
 
 
 def load_fragment_ref(
-    ref: str, local_root: Path, builtin_root: Path, manifest_role: str
+    ref: str,
+    local_root: Path,
+    builtin_root: Path,
+    manifest_role: str,
+    allowed_templates: set[str] | None = None,
 ) -> tuple[Fragment, Section | None]:
     path, section_id = resolve_fragment_path(ref, local_root, builtin_root)
     fragment = parse_fragment(path, ref)
-    if fragment.role is not None and fragment.role != manifest_role:
-        raise BpcError(
-            1,
-            f"{ref}: fragment role '{fragment.role}' does not match manifest role '{manifest_role}'",
-        )
+    if fragment.role is not None:
+        allowed = set(allowed_templates) if allowed_templates is not None else {manifest_role}
+        if fragment.role not in allowed:
+            if manifest_role == "member":
+                raise BpcError(
+                    1,
+                    f"{ref}: fragment role '{fragment.role}' does not match selected template for role 'member' (allowed: {', '.join(sorted(allowed))})",
+                )
+            raise BpcError(
+                1,
+                f"{ref}: fragment role '{fragment.role}' does not match manifest role '{manifest_role}'",
+            )
     if section_id is not None:
         section = fragment.sections.get(section_id)
         if section is None:
@@ -828,14 +1211,34 @@ class CompileResult:
     manifest_path: Path
     local_root: Path
     builtin_root: Path
+    governance_role: str
+    capabilities: list[str]
+    install_root: Path | None
+    on_demand_plan: list[dict]
 
 
-def build_compile_plan(manifest: dict, values: dict, local_root: Path, builtin_root: Path):
+def build_compile_plan(
+    manifest: dict,
+    values: dict,
+    local_root: Path,
+    builtin_root: Path,
+    allowed_templates: set[str],
+    effective_includes: list[str],
+    policy_fragment: Fragment | None,
+):
     units: list[Unit] = []
     definitions: dict[str, list[Definition]] = {}
-    for ref in manifest["includes"]:
+
+    def skip_template_section(fragment: Fragment, section: Section) -> bool:
+        return (
+            policy_fragment is not None
+            and fragment.role is not None
+            and section.id == HARD_RED_LINES_SECTION
+        )
+
+    for ref in effective_includes:
         fragment, section = load_fragment_ref(
-            ref, local_root, builtin_root, manifest["role"]
+            ref, local_root, builtin_root, manifest["role"], allowed_templates
         )
         if section is None:
             unit = Unit(ref=ref, fragment=fragment, section=None, kind="whole")
@@ -849,6 +1252,8 @@ def build_compile_plan(manifest: dict, values: dict, local_root: Path, builtin_r
                 )
             ]
             for sec in fragment.sections.values():
+                if skip_template_section(fragment, sec):
+                    continue
                 defs.append(
                     Definition(
                         address=f"{fragment.id}#{sec.id}",
@@ -860,19 +1265,46 @@ def build_compile_plan(manifest: dict, values: dict, local_root: Path, builtin_r
                 )
         else:
             unit = Unit(ref=ref, fragment=fragment, section=section, kind="section")
-            defs = [
-                Definition(
-                    address=f"{fragment.id}#{section.id}",
-                    ref=ref,
-                    fragment=fragment,
-                    section=section,
-                    locked=section_locked(fragment, section),
-                )
-            ]
+            if skip_template_section(fragment, section):
+                defs = []
+            else:
+                defs = [
+                    Definition(
+                        address=f"{fragment.id}#{section.id}",
+                        ref=ref,
+                        fragment=fragment,
+                        section=section,
+                        locked=section_locked(fragment, section),
+                    )
+                ]
         units.append(unit)
         for definition in defs:
             definitions.setdefault(definition.address, []).append(definition)
         check_fragment_variables(fragment, values)
+
+    policy_ref = manifest.get("policy")
+    if policy_fragment is not None:
+        policy_defs = [
+            Definition(
+                address=policy_fragment.id,
+                ref=policy_ref or policy_fragment.ref,
+                fragment=policy_fragment,
+                section=None,
+                locked=True,
+            )
+        ]
+        for sec in policy_fragment.sections.values():
+            policy_defs.append(
+                Definition(
+                    address=f"{policy_fragment.id}#{sec.id}",
+                    ref=policy_ref or policy_fragment.ref,
+                    fragment=policy_fragment,
+                    section=sec,
+                    locked=True,
+                )
+            )
+        for definition in policy_defs:
+            definitions.setdefault(definition.address, []).append(definition)
 
     by_target: dict[str, list[dict]] = {}
     for entry in manifest.get("overrides", []):
@@ -907,7 +1339,11 @@ def build_compile_plan(manifest: dict, values: dict, local_root: Path, builtin_r
                         f"override target '{target}' would replace locked content in fragment",
                     )
         replacement_fragment, replacement_section = load_fragment_ref(
-            entry["with"], local_root, builtin_root, manifest["role"]
+            entry["with"],
+            local_root,
+            builtin_root,
+            manifest["role"],
+            allowed_templates,
         )
         check_fragment_variables(replacement_fragment, values)
         if replacement_section is not None:
@@ -1001,9 +1437,12 @@ def render_compiled(
     overrides: dict[str, OverridePlan],
     values: dict,
     manifest: dict,
+    policy_fragment: Fragment | None = None,
+    installed_paths: dict[str, str] | None = None,
 ) -> str:
     blocks: list[str] = []
     emitted: set[str] = set()
+    policy_emitted = False
 
     def emit_lines(fragment: Fragment, raw_lines: list[tuple[int, str]]) -> None:
         rendered = [
@@ -1016,6 +1455,17 @@ def render_compiled(
 
     def emit_section(fragment: Fragment, section: Section) -> None:
         emit_lines(fragment, section.lines)
+
+    def emit_policy() -> None:
+        nonlocal policy_emitted
+        if policy_emitted or policy_fragment is None:
+            return
+        for item in policy_fragment.items:
+            if isinstance(item, TextItem):
+                emit_lines(policy_fragment, item.lines)
+            else:
+                emit_section(policy_fragment, item)
+        policy_emitted = True
 
     def emit_replacement(plan: OverridePlan) -> None:
         if plan.section is not None:
@@ -1040,6 +1490,13 @@ def render_compiled(
                 if isinstance(item, TextItem):
                     emit_lines(fragment, item.lines)
                 else:
+                    if (
+                        policy_fragment is not None
+                        and fragment.role is not None
+                        and item.id == HARD_RED_LINES_SECTION
+                    ):
+                        emit_policy()
+                        continue
                     address = f"{fragment.id}#{item.id}"
                     if address in overrides:
                         plan = overrides[address]
@@ -1050,6 +1507,13 @@ def render_compiled(
                         emit_section(fragment, item)
         else:
             section = unit.section
+            if (
+                policy_fragment is not None
+                and fragment.role is not None
+                and section.id == HARD_RED_LINES_SECTION
+            ):
+                emit_policy()
+                continue
             address = f"{fragment.id}#{section.id}"
             if address in overrides:
                 plan = overrides[address]
@@ -1059,12 +1523,21 @@ def render_compiled(
             else:
                 emit_section(fragment, section)
 
+    if policy_fragment is not None and not policy_emitted:
+        emit_policy()
+
     on_demand = manifest.get("on_demand", [])
     if on_demand:
+        paths = installed_paths or {}
         lines = ["## On-demand pointers", ""]
         for entry in on_demand:
             triggers = ", ".join(entry["triggers"])
-            line = f"- {entry['id']}: triggers [{triggers}] -> {entry['ref']}"
+            installed = paths.get(entry["id"])
+            if not installed:
+                raise BpcError(
+                    2, f"on_demand pointer '{entry['id']}' has no resolved install path"
+                )
+            line = f"- {entry['id']}: triggers [{triggers}] -> {installed}"
             if entry.get("summary"):
                 line += f" - {entry['summary']}"
             lines.append(line)
@@ -1074,6 +1547,114 @@ def render_compiled(
     if compiled:
         compiled += "\n"
     return compiled
+
+
+def resolve_on_demand_install_root(
+    explicit: str | None,
+    manifest: dict,
+    local_root: Path,
+    codync_home_arg: str | None = None,
+) -> Path:
+    if explicit:
+        candidate = Path(explicit)
+    elif manifest.get("on_demand_install_root"):
+        raw = Path(manifest["on_demand_install_root"])
+        candidate = raw if raw.is_absolute() else local_root / raw
+    else:
+        if codync_home_arg is None and not os.environ.get("CODYNC_HOME"):
+            raise BpcError(
+                2,
+                "cannot determine on_demand install root: pass --install-root, set manifest.on_demand_install_root, or provide --codync-home/CODYNC_HOME",
+            )
+        home = resolve_codync_home(codync_home_arg)
+        db_path = home / "codync.db"
+        if not db_path.is_file():
+            raise BpcError(
+                2,
+                f"cannot determine on_demand install root: host database not found at {db_path}",
+            )
+        bot_id, _name, _description = resolve_live_target(
+            db_path, manifest["deploy"]["target"], "on_demand install root"
+        )
+        config = fetch_bot_config(db_path, bot_id) or {}
+        cwd = config.get("cwd")
+        if isinstance(cwd, str) and cwd.strip():
+            candidate = Path(cwd)
+        else:
+            candidate = home / "bots" / bot_id / "workspace"
+    resolved = resolve_path_checked(candidate, "on_demand install root")
+    ensure_outside_repo(resolved, "on_demand install root")
+    return resolved
+
+
+def safe_installed_path(install_root: Path, entry_id: str) -> Path:
+    rel = ON_DEMAND_SUBDIR / f"{entry_id}.md"
+    current = install_root
+    for part in rel.parts:
+        current = current / part
+        if os.path.islink(current):
+            raise BpcError(
+                2, f"on_demand target path contains a symlink (refused): {current}"
+            )
+    target = install_root / rel
+    resolved = resolve_path_checked(target, f"on_demand target for '{entry_id}'")
+    try:
+        resolved.relative_to(install_root)
+    except ValueError:
+        raise BpcError(
+            2, f"on_demand target for '{entry_id}' escapes the install root"
+        )
+    if os.path.islink(target):
+        raise BpcError(
+            2, f"on_demand target is a symlink (refused): {target}"
+        )
+    return target
+
+
+def read_on_demand_source(
+    ref: str, local_root: Path, builtin_root: Path
+) -> tuple[Path, str | None, bytes, str]:
+    path, section_id = resolve_fragment_path(ref, local_root, builtin_root)
+    try:
+        data = path.read_bytes()
+    except OSError as error:
+        raise BpcError(2, f"{ref}: cannot read on_demand source: {error}")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise BpcError(2, f"{ref}: on_demand source is not valid UTF-8: {error}")
+    return path, section_id, data, sha256_bytes(data)
+
+
+def verify_on_demand_installed(entry_id: str, source_sha: str, target: Path) -> None:
+    if target.is_symlink():
+        raise BpcError(2, f"on_demand target is a symlink (refused): {target}")
+    if not target.exists():
+        raise BpcError(
+            1,
+            f"on_demand pointer '{entry_id}' is not installed at {target} (run install-on-demand)",
+        )
+    if not target.is_file():
+        raise BpcError(1, f"on_demand target is not a regular file: {target}")
+    try:
+        data = target.read_bytes()
+    except OSError as error:
+        raise BpcError(2, f"cannot read installed on_demand target {target}: {error}")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise BpcError(2, f"installed on_demand target is not valid UTF-8: {error}")
+    if os.name == "posix" and (stat.S_IMODE(target.stat().st_mode) & 0o222):
+        raise BpcError(
+            1,
+            f"installed on_demand target for '{entry_id}' is writable; expected read-only (0444): {target}",
+        )
+    observed = sha256_bytes(data)
+    if observed != source_sha:
+        raise BpcError(
+            1,
+            f"on_demand target for '{entry_id}' hash mismatch: source_sha256={source_sha} installed_sha256={observed} path={target}",
+        )
 
 
 def load_json(path: Path, label: str) -> dict:
@@ -1099,6 +1680,9 @@ def compile_project(
     manifest_path: str,
     local_root: str | None = None,
     builtin_root: str | None = None,
+    install_root: str | None = None,
+    codync_home: str | None = None,
+    verify_installed: bool = True,
 ) -> CompileResult:
     profile = load_json(Path(profile_path), "team_profile")
     manifest = load_json(Path(manifest_path), "manifest")
@@ -1111,38 +1695,15 @@ def compile_project(
             f"manifest.company '{manifest['company']}' does not match team_profile.company.id '{profile['company']['id']}'",
         )
 
-    role_kind = manifest["role"]
-    manifest_id = manifest["id"]
-    if role_kind == "admin":
-        role_key = "admin"
-        role_entry = profile["admin"]
-    elif role_kind == "lead":
-        role_key = "lead"
-        if "lead" not in profile:
-            raise BpcError(
-                1, "optional role 'lead' is not configured in team_profile"
-            )
-        role_entry = profile["lead"]
-    elif role_kind == "worker":
-        role_key = manifest_id
-        if manifest_id not in profile["workers"]:
-            raise BpcError(
-                1,
-                f"role binding 'worker' is missing team_profile.workers['{manifest_id}']",
-            )
-        role_entry = profile["workers"][manifest_id]
-    else:
-        role_key = manifest_id
-        if manifest_id not in profile["lenses"]:
-            raise BpcError(
-                1,
-                f"role binding 'lens' is missing team_profile.lenses['{manifest_id}']",
-            )
-        role_entry = profile["lenses"][manifest_id]
+    binding = select_role_binding(profile, manifest)
+    role_entry = binding["role_entry"]
+    role_key = binding["role_key"]
 
     scan_profile_source_values(profile)
     interaction = resolve_interaction(manifest, role_entry)
-    values = build_variables(profile, manifest, role_entry, role_key, interaction)
+    values = build_variables(
+        profile, manifest, role_entry, role_key, interaction, binding
+    )
 
     budget = manifest.get("budget", {})
     warn_chars = budget.get("warn_chars", DEFAULT_WARN_CHARS)
@@ -1172,10 +1733,89 @@ def compile_project(
         else manifest_path_obj.parent
     )
 
+    allowed_templates = set(binding["allowed_templates"])
+    effective_includes = list(manifest["includes"])
+    if manifest["role"] == "member":
+        has_template = any(
+            re.fullmatch(
+                r"builtin:templates/roles/(admin|lead|worker|lens)\.md(#.*)?",
+                ref,
+            )
+            for ref in effective_includes
+        )
+        if not has_template:
+            effective_includes.insert(
+                0, f"builtin:templates/roles/{binding['default_template']}.md"
+            )
+
+    policy_fragment = None
+    if manifest.get("policy"):
+        policy_ref = manifest["policy"]
+        policy_path, policy_section = resolve_fragment_path(
+            policy_ref, local_path, builtin_path
+        )
+        policy_fragment = parse_fragment(policy_path, policy_ref)
+        if policy_fragment.role is not None and policy_fragment.role not in allowed_templates:
+            raise BpcError(
+                1,
+                f"{policy_ref}: fragment role '{policy_fragment.role}' does not match selected template for role '{manifest['role']}'",
+            )
+        if policy_section is not None:
+            raise BpcError(
+                1,
+                f"{policy_ref}: policy must reference a whole fragment (no #section)",
+            )
+        if not policy_fragment.locked:
+            raise BpcError(
+                1, f"{policy_ref}: policy fragment must be locked: true"
+            )
+        check_fragment_variables(policy_fragment, values)
+
     units, _definitions, overrides = build_compile_plan(
-        manifest, values, local_path, builtin_path
+        manifest,
+        values,
+        local_path,
+        builtin_path,
+        allowed_templates,
+        effective_includes,
+        policy_fragment,
     )
-    text = render_compiled(units, overrides, values, manifest)
+
+    on_demand_plan: list[dict] = []
+    installed_paths: dict[str, str] = {}
+    resolved_install_root = None
+    if manifest.get("on_demand"):
+        resolved_install_root = resolve_on_demand_install_root(
+            install_root, manifest, local_path, codync_home
+        )
+        for entry in manifest["on_demand"]:
+            source_path, section_id, data, source_sha = read_on_demand_source(
+                entry["ref"], local_path, builtin_path
+            )
+            target = safe_installed_path(resolved_install_root, entry["id"])
+            installed_paths[entry["id"]] = str(target)
+            on_demand_plan.append(
+                {
+                    "id": entry["id"],
+                    "ref": entry["ref"],
+                    "source_path": source_path,
+                    "section_id": section_id,
+                    "source_bytes": data,
+                    "source_sha256": source_sha,
+                    "target_path": target,
+                }
+            )
+            if verify_installed:
+                verify_on_demand_installed(entry["id"], source_sha, target)
+
+    text = render_compiled(
+        units,
+        overrides,
+        values,
+        manifest,
+        policy_fragment=policy_fragment,
+        installed_paths=installed_paths,
+    )
     chars = len(text)
     if chars > max_chars:
         raise BpcError(
@@ -1204,6 +1844,10 @@ def compile_project(
         manifest_path=manifest_path_obj,
         local_root=local_path,
         builtin_root=builtin_path,
+        governance_role=binding["governance_role"],
+        capabilities=binding["capabilities"],
+        install_root=resolved_install_root,
+        on_demand_plan=on_demand_plan,
     )
 
 
@@ -1362,18 +2006,26 @@ def fetch_bot_config(config_db: Path, bot_id: str) -> dict | None:
     return parsed
 
 
-def readback_description(db_path: Path, bot_id: str) -> str:
+def resolve_live_bot_by_id(db_path: Path, bot_id: str, label: str) -> tuple[str, str, str]:
+    rows = load_bot_rows(db_path)
+    matches = [row for row in rows if row["id"] == bot_id]
+    if not matches:
+        raise BpcError(2, f"{label}: no live bot with id '{bot_id}'")
+    return _row_to_live(matches[0], bot_id, label)
+
+
+def readback_description(db_path: Path, bot_id: str, label: str = "apply") -> str:
     config = fetch_bot_config(db_path, bot_id)
     if config is None:
         raise BpcError(
-            2, f"apply: cannot read back instructions for bot {bot_id} from host database"
+            2, f"{label}: cannot read back instructions for bot {bot_id} from host database"
         )
     description = config.get("description", "")
     if description is None:
         return ""
     if not isinstance(description, str):
         raise BpcError(
-            2, f"apply: readback description for bot {bot_id} is not a string"
+            2, f"{label}: readback description for bot {bot_id} is not a string"
         )
     return description
 
@@ -1485,6 +2137,20 @@ def write_snapshot(
     previous: str,
     result: CompileResult,
 ) -> Path:
+    return write_snapshot_values(
+        state_dir, target, bot_id, previous, result.text, result.chars, result.bundle_sha256
+    )
+
+
+def write_snapshot_values(
+    state_dir: Path,
+    target: str,
+    bot_id: str,
+    previous: str,
+    next_text: str,
+    next_chars: int | None = None,
+    next_sha256: str | None = None,
+) -> Path:
     ensure_outside_repo(state_dir, "rollback state")
     try:
         state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1499,8 +2165,8 @@ def write_snapshot(
         "previous_chars": len(previous),
         "previous_sha256": sha256_text(previous),
         "previous_description": previous,
-        "compiled_chars": result.chars,
-        "compiled_sha256": result.bundle_sha256,
+        "compiled_chars": next_chars if next_chars is not None else len(next_text),
+        "compiled_sha256": next_sha256 if next_sha256 is not None else sha256_text(next_text),
     }
     data = (
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
@@ -1546,24 +2212,48 @@ def emit_warnings(warnings: list[str]) -> None:
         print(f"WARNING: {warning}", file=sys.stderr)
 
 
-def cmd_validate(args) -> int:
-    result = compile_project(
-        args.profile, args.manifest, args.local_root, args.builtin_root
+def _compile_from_args(args, **kwargs) -> CompileResult:
+    return compile_project(
+        args.profile,
+        args.manifest,
+        args.local_root,
+        args.builtin_root,
+        install_root=getattr(args, "install_root", None),
+        codync_home=getattr(args, "codync_home", None),
+        **kwargs,
     )
+
+
+def cmd_validate_profile(args) -> int:
+    path = Path(args.profile)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raise BpcError(1, f"team_profile file not found: {path}")
+    except OSError as error:
+        raise BpcError(1, f"cannot read team_profile file {path}: {error}")
+    profile = load_json(path, "team_profile")
+    validate_profile(profile)
+    scan_profile_source_values(profile)
+    print(f"validate-profile: ok profile_sha256={sha256_bytes(raw)}")
+    return 0
+
+
+def cmd_validate(args) -> int:
+    result = _compile_from_args(args)
     emit_warnings(result.warnings)
     status = "warn" if result.warnings else "ok"
     print(
         f"validate: ok manifest={result.manifest['id']} role={result.manifest['role']} "
         f"chars={result.chars} estimated_tokens={result.estimated_tokens} "
-        f"bundle_sha256={result.bundle_sha256} budget={status}"
+        f"bundle_sha256={result.bundle_sha256} budget={status} "
+        f"on_demand={len(result.on_demand_plan)}"
     )
     return 0
 
 
 def cmd_build(args) -> int:
-    result = compile_project(
-        args.profile, args.manifest, args.local_root, args.builtin_root
-    )
+    result = _compile_from_args(args)
     emit_warnings(result.warnings)
     out_path = Path(args.out)
     ensure_outside_repo(out_path, "compiled instructions")
@@ -1573,6 +2263,69 @@ def cmd_build(args) -> int:
         f"build: wrote {out_path} chars={result.chars} "
         f"estimated_tokens={result.estimated_tokens} "
         f"bundle_sha256={result.bundle_sha256} budget={status}"
+    )
+    return 0
+
+
+def cmd_install_on_demand(args) -> int:
+    result = _compile_from_args(args, verify_installed=False)
+    emit_warnings(result.warnings)
+    plan = result.on_demand_plan
+    if not plan:
+        print("install-on-demand: nothing to install")
+        return 0
+    statuses = []
+    for item in plan:
+        target = item["target_path"]
+        if target.is_symlink():
+            raise BpcError(2, f"on_demand target is a symlink (refused): {target}")
+        if target.exists() and not target.is_file():
+            raise BpcError(1, f"on_demand target is not a regular file: {target}")
+        unchanged = False
+        if target.is_file():
+            try:
+                existing = target.read_bytes()
+            except OSError as error:
+                raise BpcError(2, f"cannot read on_demand target {target}: {error}")
+            mode_ok = not (
+                os.name == "posix"
+                and (stat.S_IMODE(target.stat().st_mode) & 0o222)
+            )
+            unchanged = existing == item["source_bytes"] and mode_ok
+        statuses.append(unchanged)
+    if args.dry_run:
+        would_install = sum(1 for unchanged in statuses if not unchanged)
+        for item, unchanged in zip(plan, statuses):
+            status = "unchanged" if unchanged else "install"
+            print(
+                f"install-on-demand: dry-run id={item['id']} status={status} "
+                f"path={item['target_path']} sha256={item['source_sha256']}"
+            )
+        print(
+            f"install-on-demand: dry-run would_install={would_install} "
+            f"unchanged={len(plan) - would_install}"
+        )
+        return 0
+    installed = 0
+    unchanged_count = 0
+    for item, unchanged in zip(plan, statuses):
+        target = item["target_path"]
+        if unchanged:
+            unchanged_count += 1
+            print(
+                f"install-on-demand: unchanged id={item['id']} path={target} "
+                f"sha256={item['source_sha256']} mode=0444"
+            )
+        else:
+            atomic_write_file(target, item["source_bytes"], 0o444)
+            verify_on_demand_installed(item["id"], item["source_sha256"], target)
+            installed += 1
+            print(
+                f"install-on-demand: installed id={item['id']} path={target} "
+                f"sha256={item['source_sha256']} mode=0444"
+            )
+    print(
+        f"install-on-demand: ok installed={installed} unchanged={unchanged_count}"
     )
     return 0
 
@@ -1606,9 +2359,7 @@ def cmd_diff(args) -> int:
             raise BpcError(2, "diff accepts only one of --against or --live")
         if not args.live and not args.against:
             raise BpcError(2, "diff requires --against, --live, or --left/--right")
-        result = compile_project(
-            args.profile, args.manifest, args.local_root, args.builtin_root
-        )
+        result = _compile_from_args(args)
         emit_warnings(result.warnings)
         if args.live:
             codync_home = resolve_codync_home(args.codync_home)
@@ -1653,9 +2404,7 @@ def cmd_diff(args) -> int:
 
 
 def cmd_check_live(args) -> int:
-    result = compile_project(
-        args.profile, args.manifest, args.local_root, args.builtin_root
-    )
+    result = _compile_from_args(args)
     emit_warnings(result.warnings)
     codync_home = resolve_codync_home(args.codync_home)
     load_token(codync_home)
@@ -1678,9 +2427,7 @@ def cmd_check_live(args) -> int:
 
 
 def cmd_apply(args) -> int:
-    result = compile_project(
-        args.profile, args.manifest, args.local_root, args.builtin_root
-    )
+    result = _compile_from_args(args)
     emit_warnings(result.warnings)
     if result.chars > APPLY_HARD_MAX_CHARS:
         raise BpcError(
@@ -1743,6 +2490,118 @@ def cmd_apply(args) -> int:
     return 0
 
 
+def load_rollback_snapshot(path: str) -> dict:
+    snapshot_path = Path(path)
+    try:
+        raw = snapshot_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise BpcError(2, f"cannot read rollback snapshot (not found): {path}")
+    except UnicodeDecodeError as error:
+        raise BpcError(2, f"cannot read rollback snapshot (not valid UTF-8): {path}: {error}")
+    except OSError as error:
+        raise BpcError(2, f"cannot read rollback snapshot {path}: {error}")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise BpcError(1, f"rollback snapshot is not valid JSON ({path}): {error}")
+    if not isinstance(data, dict):
+        raise BpcError(1, "rollback snapshot must be a JSON object")
+    if data.get("schema") != "bpc.manage/rollback/v1":
+        raise BpcError(
+            1, "rollback snapshot schema must be 'bpc.manage/rollback/v1'"
+        )
+    for field in ("target", "bot_id", "previous_description", "previous_sha256"):
+        if field not in data:
+            raise BpcError(1, f"rollback snapshot: missing required field '{field}'")
+    for field in ("target", "bot_id", "previous_sha256"):
+        if not isinstance(data[field], str) or not data[field]:
+            raise BpcError(1, f"rollback snapshot.{field}: expected non-empty string")
+    if not isinstance(data["previous_description"], str):
+        raise BpcError(1, "rollback snapshot.previous_description: expected string")
+    computed_sha = sha256_text(data["previous_description"])
+    if data["previous_sha256"] != computed_sha:
+        raise BpcError(
+            1,
+            f"rollback snapshot.previous_sha256 mismatch: declared={data['previous_sha256']} computed={computed_sha}",
+        )
+    if "previous_chars" in data:
+        if not is_int(data["previous_chars"]) or data["previous_chars"] != len(
+            data["previous_description"]
+        ):
+            raise BpcError(
+                1,
+                f"rollback snapshot.previous_chars mismatch: declared={data['previous_chars']} computed={len(data['previous_description'])}",
+            )
+    return data
+
+
+def cmd_rollback(args) -> int:
+    snapshot = load_rollback_snapshot(args.snapshot)
+    codync_home = resolve_codync_home(args.codync_home)
+    token = load_token(codync_home)
+    port = get_port()
+    db_path = codync_home / "codync.db"
+    target = snapshot["target"]
+    bot_id = snapshot["bot_id"]
+    resolve_live_bot_by_id(db_path, bot_id, "rollback")
+    current = readback_description(db_path, bot_id, "rollback")
+    restore = snapshot["previous_description"]
+    restore_sha = sha256_text(restore)
+    if current == restore:
+        print(
+            f"rollback: already matches target={target} bot_id={bot_id} "
+            f"chars={len(restore)} sha256={restore_sha}"
+        )
+        return 0
+    if args.dry_run:
+        print(
+            f"rollback: dry-run target={target} bot_id={bot_id} "
+            f"current_chars={len(current)} restore_chars={len(restore)} "
+            f"current_sha256={sha256_text(current)} restore_sha256={restore_sha}"
+        )
+        return 0
+    state_dir = (
+        Path(args.state_dir)
+        if args.state_dir
+        else codync_home / "bpc.manage" / "state"
+    )
+    new_snapshot = write_snapshot_values(
+        state_dir,
+        target,
+        bot_id,
+        current,
+        restore,
+        len(restore),
+        restore_sha,
+    )
+    try:
+        host_api(
+            port,
+            token,
+            UPDATE_METHOD,
+            {"id": bot_id, "description": restore},
+        )
+    except BpcError as error:
+        raise BpcError(
+            error.code,
+            f"{error.message} (new rollback snapshot: {new_snapshot})",
+        )
+    observed = readback_description(db_path, bot_id, "rollback")
+    if observed != restore:
+        raise BpcError(
+            1,
+            f"rollback: readback mismatch after updateBot for bot {bot_id}: "
+            f"expected_sha256={restore_sha} observed_sha256={sha256_text(observed)} "
+            f"(new rollback snapshot: {new_snapshot})",
+        )
+    print(
+        f"rollback: restored target={target} bot_id={bot_id} "
+        f"chars={len(restore)} sha256={restore_sha} "
+        f"previous_sha256={sha256_text(current)} snapshot={new_snapshot}"
+    )
+    return 0
+
+
 # --- CLI --------------------------------------------------------------------
 
 
@@ -1765,17 +2624,29 @@ def add_compile_options(parser: argparse.ArgumentParser, required: bool = True) 
         "--builtin-root",
         help="root directory for builtin: fragment references (default: extension root)",
     )
+    parser.add_argument(
+        "--install-root",
+        help="root directory for installed read-only on_demand documents",
+    )
+    parser.add_argument(
+        "--codync-home", help="Codync home directory (default: CODYNC_HOME or ~/.codync)"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bpc.manage",
-        description="Validate, compile, diff, check-live, and apply Codync bot standing instructions.",
+        description="Validate, compile, install on_demand docs, diff, check-live, apply, and rollback Codync bot standing instructions.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    validate_profile = subparsers.add_parser(
+        "validate-profile", help="validate team_profile.json only"
+    )
+    validate_profile.add_argument("--profile", required=True, help="path to team_profile.json")
+
     validate = subparsers.add_parser(
-        "validate", help="validate profile, manifest, fragments, locks, variables, and budget"
+        "validate", help="validate profile, manifest, fragments, locks, variables, installed on_demand docs, and budget"
     )
     add_compile_options(validate)
 
@@ -1784,6 +2655,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_compile_options(build)
     build.add_argument("--out", required=True, help="output markdown file path")
+
+    install_on_demand = subparsers.add_parser(
+        "install-on-demand",
+        help="install read-only on_demand documents to the bot-readable install root",
+    )
+    add_compile_options(install_on_demand)
+    install_on_demand.add_argument(
+        "--dry-run", action="store_true", help="show planned installs without writing"
+    )
 
     diff = subparsers.add_parser(
         "diff", help="deterministically diff compiled output against a snapshot, live bot, or file pair"
@@ -1795,29 +2675,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     diff.add_argument("--left", help="left file for file-to-file diff")
     diff.add_argument("--right", help="right file for file-to-file diff")
-    diff.add_argument("--codync-home", help="Codync home directory (default: CODYNC_HOME or ~/.codync)")
 
     check_live = subparsers.add_parser(
         "check-live", help="read-only drift check against the live bot"
     )
     add_compile_options(check_live)
-    check_live.add_argument(
-        "--codync-home", help="Codync home directory (default: CODYNC_HOME or ~/.codync)"
-    )
 
     apply = subparsers.add_parser(
         "apply", help="validate, snapshot, deploy via host updateBot, and read back"
     )
     add_compile_options(apply)
     apply.add_argument(
-        "--codync-home", help="Codync home directory (default: CODYNC_HOME or ~/.codync)"
-    )
-    apply.add_argument(
         "--state-dir",
         help="local rollback snapshot directory (default: <codync-home>/bpc.manage/state)",
     )
     apply.add_argument(
         "--dry-run", action="store_true", help="validate and show planned change without writing"
+    )
+
+    rollback = subparsers.add_parser(
+        "rollback", help="restore a bot description from a bpc.manage/rollback/v1 snapshot via updateBot"
+    )
+    rollback.add_argument(
+        "--snapshot", required=True, help="path to a bpc.manage/rollback/v1 snapshot JSON file"
+    )
+    rollback.add_argument(
+        "--codync-home", help="Codync home directory (default: CODYNC_HOME or ~/.codync)"
+    )
+    rollback.add_argument(
+        "--state-dir",
+        help="local rollback snapshot directory (default: <codync-home>/bpc.manage/state)",
+    )
+    rollback.add_argument(
+        "--dry-run", action="store_true", help="validate snapshot and show planned change without writing"
     )
     return parser
 
@@ -1826,16 +2716,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "validate-profile":
+            return cmd_validate_profile(args)
         if args.command == "validate":
             return cmd_validate(args)
         if args.command == "build":
             return cmd_build(args)
+        if args.command == "install-on-demand":
+            return cmd_install_on_demand(args)
         if args.command == "diff":
             return cmd_diff(args)
         if args.command == "check-live":
             return cmd_check_live(args)
         if args.command == "apply":
             return cmd_apply(args)
+        if args.command == "rollback":
+            return cmd_rollback(args)
         raise BpcError(2, f"unknown command: {args.command}")
     except BpcError as error:
         print(f"bpc.manage: error: {error.message}", file=sys.stderr)

@@ -27,24 +27,39 @@
       ]
     },
     "blackboard": {
-      "version": "0.1.0",
+      "version": "0.2.0",
       "path": "extensions/blackboard",
       "requirements": [
         "Python 3.12 (stdlib only)",
         "Git for workspace commits and git archive verifier sandbox",
         "No codync-host runtime dependency; tested baseline codync-host 2.64.3",
-        "Optional developer/verifier backend CLI; Claude Code 2.1.352 was used for the v0.1.0 benchmark"
+        "Optional developer/verifier backend CLI; Claude Code 2.1.352 was used for the v0.1.0 benchmark",
+        "Optional read-only team bindings loader consumes $CODYNC_HOME/blackboard/team_bindings.json projected by codync-diy sync (schema codync-diy/blackboard-bindings/v1)"
       ]
     },
     "bpc.manage": {
-      "version": "0.1.0",
+      "version": "0.2.0",
       "path": "extensions/bpc.manage",
       "requirements": [
         "Python 3.12 (stdlib only; no third-party runtime dependencies)",
-        "validate, build, and offline diff (--against, --left/--right) require no codync-host runtime dependency; tested baseline codync-host 2.64.3",
+        "validate-profile, validate, build, install-on-demand, and offline diff (--against, --left/--right) require no codync-host runtime dependency; tested baseline codync-host 2.64.3",
+        "install-on-demand and compiled commands resolve the on_demand install root via --install-root, manifest on_demand_install_root, the host bot config.cwd read from $CODYNC_HOME/codync.db, or $CODYNC_HOME/bots/<bot-id>/workspace; installed documents are read-only (0444) and hash-verified",
         "check-live and diff --live read $CODYNC_HOME/codync.db read-only and require a readable non-empty $CODYNC_HOME/token",
-        "apply writes only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions are hard-capped at 3800 characters (host updateBot limit is 4000)"
+        "apply and rollback write only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions are hard-capped at 3800 characters (host updateBot limit is 4000); rollback consumes existing bpc.manage/rollback/v1 snapshots and verifies readback hash",
+        "team_profile.json schema bpc.manage/v1 supports the new organization/companies/members shape and remains backward compatible with admin/workers/lenses profiles"
       ]
     }
+  },
+  "root": {
+    "version": "0.3.0",
+    "entry": "codync-diy",
+    "module": "ops/codync-diy.py",
+    "requirements": [
+      "Python 3.12 (stdlib only; no third-party runtime dependencies)",
+      "Run from the repository checkout (./codync-diy) or symlink the root executable to PATH; wrapper resolves ops/codync-diy.py from the real repository path",
+      "Consumes the shared team_profile.json and invokes outreach/bpc.manage as subprocesses only; no cross-extension Python imports",
+      "sync writes projections under $CODYNC_HOME (outreach/group_policy.json, blackboard/team_bindings.json, diy/projections.json) and read-only on_demand documents; check chains outreach --preflight, bpc.manage check-live, and hash consistency checks",
+      "All sync/check tests run offline with a temp CODYNC_HOME, temp SQLite, and mock local HTTP host; no real Bot config, group_policy, or credentials are required"
+    ]
   }
 }

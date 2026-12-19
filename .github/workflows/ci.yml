@@ -118,6 +118,15 @@ jobs:
           print("text hygiene: clean")
           PY
 
+      - name: Root CLI smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x codync-diy
+          test -f ops/codync-diy.py
+          ./codync-diy --version
+          ./codync-diy --help >/dev/null
+
       - name: Run root tests
         shell: bash
         run: |

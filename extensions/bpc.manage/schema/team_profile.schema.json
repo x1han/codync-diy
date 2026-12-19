@@ -2,54 +2,29 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:bpc.manage:schema:team-profile:v1",
   "title": "bpc.manage team profile",
-  "description": "Generalized organization profile (team_profile.json) consumed by bpc.manage. Planned to be shared with outreach and blackboard in a future step (not yet implemented). Declares the company identity and role entries: admin, optional lead, workers mapping, and lenses mapping. The document schema identifier is 'bpc.manage/v1'. Real names, handles, and identities live only in private deployment configuration, never in the public repository.",
+  "description": "Organization profile (team_profile.json) consumed by bpc.manage and the codync-diy sync/check integration. Supports either the legacy v1 shape (admin, optional lead, workers, lenses) or the member shape (governance_role plus multi-select capabilities/lens tags). Optional organization and companies[] declare the two-level organization/company structure; single-company users may keep only company. Real names, handles, and identities live only in private deployment configuration, never in the public repository.",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "schema",
-    "company",
-    "admin",
-    "workers",
-    "lenses"
+    "company"
   ],
   "properties": {
     "schema": {
       "const": "bpc.manage/v1",
-      "description": "Schema identifier. Every bpc.manage/v1 document uses this exact string."
+      "description": "Schema identifier. Every bpc.manage/v1 document uses this exact string (additive optional fields keep legacy v1 documents valid)."
     },
     "company": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "id",
-        "name"
-      ],
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/slug",
-          "description": "Company profile key referenced by manifest.company."
-        },
-        "name": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 200,
-          "description": "Display name injected as {{company.name}}."
-        },
-        "description": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 1000,
-          "description": "Optional private-deployment note; not injected into standing instructions."
-        }
-      }
+      "$ref": "#/$defs/company",
+      "description": "Active company identity (legacy single-company shape). Must match manifest.company."
     },
     "admin": {
       "$ref": "#/$defs/roleEntry",
-      "description": "Required admin role entry. Selected by a manifest with role 'admin'."
+      "description": "Legacy required admin role entry (or a member entry with governance_role admin when members is used)."
     },
     "lead": {
       "$ref": "#/$defs/roleEntry",
-      "description": "Optional lead role entry. When absent the profile is still valid, but no lead bot can be compiled and a manifest with role 'lead' fails validation with exit 1. No lead identity is synthesized and no lead.* variables exist in the variable whitelist."
+      "description": "Optional lead role entry (legacy slot or a member entry with governance_role lead). When absent the profile is still valid, but no lead bot can be compiled and a manifest with role 'lead' fails validation with exit 1."
     },
     "workers": {
       "type": "object",
@@ -60,7 +35,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/roleEntry"
       },
-      "description": "Required mapping from worker bot key to role entry. A manifest with role 'worker' resolves team_profile.workers[manifest.id]."
+      "description": "Legacy worker mapping from worker bot key to role entry. A manifest with role 'worker' resolves team_profile.workers[manifest.id] first and may fall back to a matching member with a worker:* capability."
     },
     "lenses": {
       "type": "object",
@@ -70,7 +45,72 @@
       "additionalProperties": {
         "$ref": "#/$defs/roleEntry"
       },
-      "description": "Mapping from lens key to role entry (may be an empty object). A manifest with role 'lens' resolves team_profile.lenses[manifest.id]."
+      "description": "Legacy lens mapping from lens key to role entry (may be an empty object). A manifest with role 'lens' resolves team_profile.lenses[manifest.id] first and may fall back to a matching member with a lens:* capability."
+    },
+    "organization": {
+      "$ref": "#/$defs/company",
+      "description": "Optional organization-level identity. Injected as {{organization.id}} and {{organization.name}}; defaults to the active company when absent."
+    },
+    "companies": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/company"
+      },
+      "description": "Optional multi-company list. When present it must include the active company (matching id and name) and company ids must be unique."
+    },
+    "members": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/slug"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/memberEntry"
+      },
+      "description": "Capability-based team members keyed by slug. Each entry declares governance_role (admin, lead, or member) and optional capabilities tags such as worker:code, lens:verdict_only, worker:design, lens:direct_patch."
+    },
+    "outreach": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional outreach policy fields managed by codync-diy sync and projected into $CODYNC_HOME/outreach/group_policy.json defaults. Unspecified keys keep the outreach built-in defaults.",
+      "properties": {
+        "briefing_mode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "chief": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "allow_cross_group_reach": {
+          "type": "boolean"
+        },
+        "brief_quota_without_boss": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "strict_workorder": {
+          "type": "boolean"
+        },
+        "brief_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "closing_hint_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "closing_nudge_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        }
+      }
     }
   },
   "$defs": {
@@ -115,6 +155,29 @@
           "minLength": 1,
           "maxLength": 1000,
           "description": "Optional private-deployment note; not injected into standing instructions."
+        },
+        "governance_role": {
+          "type": "string",
+          "enum": [
+            "admin",
+            "lead",
+            "member"
+          ],
+          "description": "Governance role (admin, lead, member). Inferred from the legacy slot when omitted; required in members entries."
+        },
+        "capabilities": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(worker|lens):[a-z0-9][a-z0-9_-]{0,47}$"
+          },
+          "description": "Multi-select capability and lens tags, for example worker:code, worker:design, lens:verdict_only, lens:direct_patch. Injected as {{bot.capabilities}}."
+        },
+        "company": {
+          "$ref": "#/$defs/slug",
+          "description": "Optional company id this role entry belongs to. Must be declared by company/companies and match manifest.company."
         }
       }
     },
@@ -164,6 +227,59 @@
           "description": "Target mode mix in percent: x-as-a-service default about 80%, time-boxed collaboration about 15%, facilitating about 5%. Sum must be 100."
         }
       }
+    },
+    "company": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug",
+          "description": "Company profile key referenced by manifest.company."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Display name injected as {{company.name}}."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Optional private-deployment note; not injected into standing instructions."
+        }
+      }
+    },
+    "memberEntry": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/roleEntry"
+        },
+        {
+          "required": [
+            "governance_role"
+          ]
+        }
+      ],
+      "description": "Member role entry requiring governance_role; capabilities are optional for admin/lead and select the template for member."
     }
-  }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "admin",
+        "workers",
+        "lenses"
+      ]
+    },
+    {
+      "required": [
+        "members"
+      ]
+    }
+  ]
 }

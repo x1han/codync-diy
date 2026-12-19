@@ -7,6 +7,57 @@
 
 ## Unreleased
 
+- Root integration (`codync-diy` executable + `ops/codync-diy.py`, version 0.3.0):
+  - Added `codync-diy sync`: validates `team_profile.json` via
+    `bpc.manage validate-profile`, drives `install-on-demand`, optionally `apply`,
+    projects `$CODYNC_HOME/outreach/group_policy.json` (managed fields only,
+    preserving unrelated fields/groups, with timestamped backup and recorded
+    hashes), projects `$CODYNC_HOME/blackboard/team_bindings.json`, and records
+    hashes in `$CODYNC_HOME/diy/projections.json`; supports `--dry-run`.
+  - Added `codync-diy check`: chains outreach `--preflight`, `bpc.manage
+    validate`/`check-live`, `validate-profile`, and profile/projection hash and
+    managed-field consistency checks; exit codes 0/1/2; output redacts tokens
+    and host absolute paths.
+  - All sync/check paths are thin subprocess calls (no cross-extension Python
+    import) and are covered by offline tests with a temp `CODYNC_HOME`, temp
+    SQLite, and mock HTTP host.
+- `bpc.manage` 0.2.0:
+  - Added `install-on-demand` and read-only `on_demand` installation to
+    `<install-root>/bpc.manage/on_demand/<id>.md` (mode 0444) with deterministic
+    install-root resolution (`--install-root` > manifest
+    `on_demand_install_root` > host bot `config.cwd` > `$CODYNC_HOME/bots/<id>/workspace`),
+    symlink/escape/public-repo refusals, and source/target hash verification in
+    compiled commands; compiled `on_demand` pointers now print real readable
+    paths instead of dangling `local:`/`builtin:` symbolic pointers.
+  - Added `rollback --snapshot FILE [--dry-run] [--codync-home] [--state-dir]`
+    consuming `bpc.manage/rollback/v1` snapshots: validates snapshot schema and
+    hashes, writes a new pre-restore snapshot, restores only via host
+    `POST /api/updateBot`, and verifies readback hash; failures never partially
+    write the description and errors carry the new snapshot path.
+  - Added optional `validate-profile` command and compile option `--install-root`.
+  - Team profile Schema upgrade (backward-compatible `bpc.manage/v1` addition):
+    optional `organization`, `companies[]` (two-level org model with active
+    company match), `members` with `governance_role ∈ {admin, lead, member}`
+    and multi-select `capabilities` tags (`worker:*` / `lens:*`), optional
+    `outreach` projection block; legacy `admin`/`workers`/`lenses` profiles
+    remain valid. Manifest `role` gains `member` (may have empty `includes`,
+    auto-prepends a default role template), plus optional `policy` fragment and
+    `on_demand_install_root`; `on_demand` id duplicates rejected. Default budget
+    `warn_chars` raised to 2600 (`max_chars` remains 3800).
+  - Added locked Chinese policy fragment replacement: manifest `policy` must
+    reference a locked whole fragment and replaces built-in English
+    `hard-red-lines` section; added `examples/shared/policy.md`,
+    `examples/on_demand/deep-review.md`, and
+    `examples/team_profile.legacy.example.json`; updated schemas, templates,
+    examples, README, and SPEC.
+  - Expanded offline unit tests (72 cases) and mutation harness seeds (30/30
+    caught) for on_demand install/security, rollback, schema upgrade, policy
+    replacement, and budget defaults.
+- `blackboard` 0.2.0:
+  - Added read-only `core/team_bindings.py` loader for
+    `$CODYNC_HOME/blackboard/team_bindings.json` (schema
+    `codync-diy/blackboard-bindings/v1`) and `tests/test_team_bindings.py`;
+    existing blackboard APIs and files are unchanged.
 - Implemented the `extensions/bpc.manage` compiler: stdlib-only
   `scripts/bpc_manage.py` with `validate`, `build`, `diff`, `check-live`, and
   `apply`; deterministic rendering, locked-section/override rules, variable

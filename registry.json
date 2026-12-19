@@ -13,7 +13,12 @@
       "modules[].frozen": "Whether the component is frozen and accepts no feature changes.",
       "modules[].tested_hosts": "codync-host version identifiers on which the component was verified.",
       "modules[].verify": "Commands, relative to the repository root, that verify the component.",
-      "future_modules": "Planned extension components not yet added under extensions/."
+      "future_modules": "Planned extension components not yet added under extensions/.",
+      "root": "Root entry metadata: version, executable entry, implementation module, and verify commands relative to the repository root.",
+      "root.version": "Root codync-diy CLI version.",
+      "root.entry": "Root executable path relative to the repository root.",
+      "root.module": "Root implementation module path relative to the repository root.",
+      "root.verify": "Commands, relative to the repository root, that verify the root entry."
     }
   },
   "modules": [
@@ -36,7 +41,7 @@
     {
       "id": "blackboard",
       "path": "extensions/blackboard",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "layer": "L7 collaboration protocol",
       "entry": "extensions/blackboard/core",
       "frozen": false,
@@ -51,7 +56,7 @@
     {
       "id": "bpc.manage",
       "path": "extensions/bpc.manage",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "layer": "L2 instruction compiler",
       "entry": "extensions/bpc.manage/scripts",
       "frozen": false,
@@ -64,5 +69,15 @@
       ]
     }
   ],
-  "future_modules": []
+  "future_modules": [],
+  "root": {
+    "version": "0.3.0",
+    "entry": "codync-diy",
+    "module": "ops/codync-diy.py",
+    "verify": [
+      "python3 codync-diy --version",
+      "python3 codync-diy --help",
+      "python3 -m unittest discover -s tests -v"
+    ]
+  }
 }

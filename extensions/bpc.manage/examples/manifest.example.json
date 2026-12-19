@@ -1,8 +1,8 @@
 {
   "schema": "bpc.manage/v1",
-  "id": "example-worker-one",
+  "id": "example-worker-code",
   "company": "example-org",
-  "role": "worker",
+  "role": "member",
   "interaction_mode": {
     "default": "x-as-a-service",
     "mix": {
@@ -11,13 +11,11 @@
       "facilitating": 5
     }
   },
-  "includes": [
-    "builtin:templates/roles/worker.md"
-  ],
+  "includes": [],
   "on_demand": [
     {
       "id": "deep-review",
-      "ref": "local:docs/deep-review.md",
+      "ref": "local:on_demand/deep-review.md",
       "triggers": [
         "deep review",
         "verification plan"
@@ -25,13 +23,14 @@
       "summary": "Deeper review checklist loaded only when a trigger matches."
     }
   ],
+  "policy": "local:shared/policy.md",
   "overrides": [],
   "budget": {
-    "warn_chars": 2200,
+    "warn_chars": 2600,
     "max_chars": 3800
   },
   "deploy": {
-    "target": "example-worker-one",
+    "target": "example-worker-code",
     "via": "updateBot"
   }
 }

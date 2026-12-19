@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Root executable wrapper for ops/codync-diy.py (stdlib only)."""
+import os
+import runpy
+import sys
+
+SCRIPT = os.path.join(
+    os.path.dirname(os.path.realpath(__file__)), "ops", "codync-diy.py"
+)
+sys.argv[0] = SCRIPT
+runpy.run_path(SCRIPT, run_name="__main__")

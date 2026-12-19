@@ -91,7 +91,7 @@ MUTANTS = [
         "test_apply_readback_db_failure_fails_closed_exit2",
         """    if config is None:
         raise BpcError(
-            2, f"apply: cannot read back instructions for bot {bot_id} from host database"
+            2, f"{label}: cannot read back instructions for bot {bot_id} from host database"
         )""",
         """    if config is None:
         config = {"description": ""}""",
@@ -121,15 +121,17 @@ MUTANTS = [
     (
         "missing lead synthesized from admin",
         "test_missing_optional_lead_fails_only_for_lead_manifest",
-        """        if "lead" not in profile:
-            raise BpcError(
-                1, "optional role 'lead' is not configured in team_profile"
-            )
-        role_entry = profile["lead"]""",
-        """        if "lead" not in profile:
-            role_entry = profile["admin"]
-        else:
-            role_entry = profile["lead"]""",
+        '''            entry = member_for("lead")
+            if entry is None:
+                raise BpcError(
+                    1, "optional role 'lead' is not configured in team_profile"
+                )
+            role_key, role_entry, inferred = manifest_id, entry, "lead"''',
+        '''            entry = member_for("lead")
+            if entry is None:
+                role_key, role_entry, inferred = "admin", profile["admin"], "lead"
+            else:
+                role_key, role_entry, inferred = manifest_id, entry, "lead"''',
     ),
     (
         "duplicate section id allowed",
@@ -166,10 +168,12 @@ MUTANTS = [
     (
         "dry-run performs deployment",
         "test_apply_dry_run_no_request_no_snapshot",
-        """    if args.dry_run:
-        print(""",
-        """    if False:
-        print(""",
+        '''    if args.dry_run:
+        print(
+            f"apply: dry-run target={result.target} bot_id={bot_id} "''',
+        '''    if False:
+        print(
+            f"apply: dry-run target={result.target} bot_id={bot_id} "''',
     ),
     (
         "token redaction disabled",
@@ -197,6 +201,90 @@ MUTANTS = [
             f"{where}: string contains an unpaired surrogate and is not valid UTF-8",
         )""",
         """    pass""",
+    ),
+    (
+        "on_demand compiled pointer falls back to symbolic ref",
+        "test_compiled_output_has_no_dangling_pointers",
+        '''            line = f"- {entry['id']}: triggers [{triggers}] -> {installed}"''',
+        '''            line = f"- {entry['id']}: triggers [{triggers}] -> {entry['ref']}"''',
+    ),
+    (
+        "on_demand install writes writable mode",
+        "test_install_on_demand_read_only_hash_drift",
+        """            atomic_write_file(target, item["source_bytes"], 0o444)""",
+        """            atomic_write_file(target, item["source_bytes"], 0o644)""",
+    ),
+    (
+        "on_demand installed hash verification disabled",
+        "test_install_on_demand_read_only_hash_drift",
+        """    if observed != source_sha:
+        raise BpcError(""",
+        """    if False:
+        raise BpcError(""",
+    ),
+    (
+        "rollback snapshot schema check disabled",
+        "test_rollback_rejects_invalid_snapshot",
+        """    if data.get("schema") != "bpc.manage/rollback/v1":""",
+        """    if False:""",
+    ),
+    (
+        "rollback snapshot previous hash check disabled",
+        "test_rollback_rejects_invalid_snapshot",
+        """    if data["previous_sha256"] != computed_sha:""",
+        """    if False:""",
+    ),
+    (
+        "rollback dry-run performs deployment",
+        "test_rollback_dry_run_no_request_no_snapshot",
+        '''    if args.dry_run:
+        print(
+            f"rollback: dry-run target={target} bot_id={bot_id} "''',
+        '''    if False:
+        print(
+            f"rollback: dry-run target={target} bot_id={bot_id} "''',
+    ),
+    (
+        "rollback readback verification disabled",
+        "test_rollback_readback_mismatch_exit1",
+        """    if observed != restore:""",
+        """    if False:""",
+    ),
+    (
+        "policy locked requirement disabled",
+        "test_policy_replacement_requires_locked_fragment",
+        """        if not policy_fragment.locked:""",
+        """        if False:""",
+    ),
+    (
+        "member default template selection wrong",
+        "test_member_profile_compiles_and_selects_templates",
+        '''            default_template = "worker" if "worker" in allowed_templates else "lens"''',
+        '''            default_template = "lens"''',
+    ),
+    (
+        "capability tag validation disabled",
+        "test_profile_and_capability_validation",
+        """    if not isinstance(value, str) or not CAPABILITY_RE.fullmatch(value):""",
+        """    if False:""",
+    ),
+    (
+        "governance_role validation disabled",
+        "test_profile_and_capability_validation",
+        """        if role not in GOVERNANCE_ROLES:""",
+        """        if False:""",
+    ),
+    (
+        "active company presence check disabled",
+        "test_profile_and_capability_validation",
+        """        if not active_match:""",
+        """        if False:""",
+    ),
+    (
+        "default warn_chars reverted to 2200",
+        "test_warn_chars_default_2600_and_max_3800",
+        """DEFAULT_WARN_CHARS = 2600""",
+        """DEFAULT_WARN_CHARS = 2200""",
     ),
 ]
 
