@@ -135,10 +135,31 @@ def next_backup_path(path: Path, stamp: str | None = None) -> Path:
     stamp = stamp or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     candidate = path.with_name(f"{path.name}.bak.{stamp}")
     counter = 1
-    while candidate.exists():
+    while True:
+        if candidate.is_symlink():
+            raise CliError(
+                2,
+                f"cannot back up {path}: backup target must not be a symlink: {candidate}",
+            )
+        if not candidate.exists():
+            return candidate
         candidate = path.with_name(f"{path.name}.bak.{stamp}-{counter}")
         counter += 1
-    return candidate
+
+
+def preflight_backup_target(path: Path, label: str) -> None:
+    """Validate a backup target before any side-effecting sync step runs."""
+    if path.is_symlink():
+        raise CliError(2, f"{label} backup target must not be a symlink: {path}")
+    if path.exists() and not path.is_file():
+        raise CliError(2, f"{label} backup target is not a regular file: {path}")
+    ancestor = _nearest_existing_path(path.parent)
+    if ancestor is None:
+        raise CliError(2, f"{label} backup has no accessible parent directory: {path.parent}")
+    if ancestor.is_symlink() and not ancestor.exists():
+        raise CliError(2, f"{label} backup parent path is a broken symlink: {ancestor}")
+    if not ancestor.is_dir():
+        raise CliError(2, f"{label} backup parent path is not a directory: {ancestor}")
 
 
 def backup_existing(path: Path, stamp: str | None = None) -> Path:
@@ -170,6 +191,12 @@ def preflight_projection_target(path: Path, label: str, require_writable: bool) 
         raise CliError(2, f"{label} target must not be a symlink: {path}")
     if path.exists() and not path.is_file():
         raise CliError(2, f"{label} target is not a regular file: {path}")
+    if path.exists():
+        try:
+            with path.open("rb") as handle:
+                handle.read(1)
+        except OSError as error:
+            raise CliError(2, f"{label} target is not readable: {path}: {error}")
     ancestor = _nearest_existing_path(path.parent)
     if ancestor is None:
         raise CliError(2, f"{label} has no accessible parent directory: {path.parent}")
@@ -181,6 +208,42 @@ def preflight_projection_target(path: Path, label: str, require_writable: bool) 
         raise CliError(2, f"{label} parent directory is not writable: {ancestor}")
 
 
+def copy_backup_no_follow(source: Path, backup: Path) -> None:
+    """Create a backup copy without following or overwriting symlinks."""
+    if backup.is_symlink():
+        raise CliError(
+            2,
+            f"cannot back up {source}: backup target must not be a symlink: {backup}",
+        )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    created = False
+    try:
+        with open(source, "rb") as src_handle:
+            dst_fd = os.open(str(backup), flags, 0o600)
+            created = True
+            try:
+                with os.fdopen(dst_fd, "wb") as dst_handle:
+                    shutil.copyfileobj(src_handle, dst_handle)
+                    dst_handle.flush()
+                    os.fsync(dst_handle.fileno())
+            except BaseException:
+                try:
+                    os.close(dst_fd)
+                except OSError:
+                    pass
+                raise
+        shutil.copystat(source, backup)
+    except OSError as error:
+        if created:
+            try:
+                os.unlink(backup)
+            except OSError:
+                pass
+        raise CliError(2, f"cannot back up {source}: {error}")
+
+
 def apply_projection_transaction(
     backups: list[tuple[Path, Path]],
     writes: list[tuple[Path, bytes, int]],
@@ -189,14 +252,7 @@ def apply_projection_transaction(
     undo: list[tuple] = []
     try:
         for source, backup in backups:
-            try:
-                shutil.copy2(source, backup)
-            except OSError as error:
-                try:
-                    os.unlink(backup)
-                except OSError:
-                    pass
-                raise CliError(2, f"cannot back up {source}: {error}")
+            copy_backup_no_follow(source, backup)
             undo.append(("unlink", backup))
         for path, data, mode in writes:
             existed = path.exists()
@@ -687,9 +743,24 @@ def command_sync(args) -> int:
         except OSError as error:
             raise CliError(2, f"cannot read existing blackboard bindings: {error}")
     bb_changed = bb_old_bytes is None or bb_old_bytes != blackboard_bytes
+    backup_name = None
+    bb_backup = None
+    outreach_backup_path = None
+    blackboard_backup_path = None
+    if outreach_changed and old_bytes is not None:
+        outreach_backup_path = next_backup_path(outreach_path)
+        preflight_backup_target(outreach_backup_path, "outreach group_policy.json")
+        backup_name = outreach_backup_path.name
+    if bb_changed and bb_old_bytes is not None:
+        blackboard_backup_path = next_backup_path(blackboard_path)
+        preflight_backup_target(
+            blackboard_backup_path, "blackboard team_bindings.json"
+        )
+        bb_backup = blackboard_backup_path.name
 
     # 2. Drive bpc.manage compile / read-only on_demand install per manifest.
     manifest_state = {}
+    pending_success_lines: list[str] = []
     for manifest_path, manifest, manifest_sha in manifest_entries:
         base = bpc_base_args(
             profile_path,
@@ -764,7 +835,7 @@ def command_sync(args) -> int:
             "manifest_sha256": manifest_sha,
             "compiled_sha256": compiled_sha,
         }
-        print(
+        pending_success_lines.append(
             f"  [ok] bpc.manage: manifest={manifest_path.name} "
             f"compiled_sha256={compiled_sha}"
             + (f" installed_on_demand={installed}" if installed else "")
@@ -785,18 +856,12 @@ def command_sync(args) -> int:
 
     # 3. Project outreach group_policy.json, blackboard team_bindings.json,
     #    and record the state file as one transaction.
-    backup_name = None
-    bb_backup = None
     backups: list[tuple[Path, Path]] = []
     writes: list[tuple[Path, bytes, int]] = []
-    if outreach_changed and old_bytes is not None:
-        outreach_backup = next_backup_path(outreach_path)
-        backup_name = outreach_backup.name
-        backups.append((outreach_path, outreach_backup))
-    if bb_changed and bb_old_bytes is not None:
-        blackboard_backup = next_backup_path(blackboard_path)
-        bb_backup = blackboard_backup.name
-        backups.append((blackboard_path, blackboard_backup))
+    if outreach_backup_path is not None:
+        backups.append((outreach_path, outreach_backup_path))
+    if blackboard_backup_path is not None:
+        backups.append((blackboard_path, blackboard_backup_path))
     if outreach_changed:
         writes.append((outreach_path, new_bytes, 0o644))
     if bb_changed:
@@ -824,6 +889,8 @@ def command_sync(args) -> int:
     }
     writes.append((state_path, pretty_json_bytes(state), 0o600))
     apply_projection_transaction(backups, writes)
+    for line in pending_success_lines:
+        print(line)
     print(
         f"  [ok] outreach: path=outreach/group_policy.json "
         f"changed={'yes' if outreach_changed else 'no'} "

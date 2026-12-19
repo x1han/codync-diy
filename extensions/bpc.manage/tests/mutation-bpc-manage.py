@@ -385,6 +385,48 @@ MUTANTS = [
                 installed = int(match.group(1))''',
         OPS_REL,
     ),
+    (
+        "ops sync backup symlink rejection disabled",
+        "test_sync_rejects_symlink_backup_target_outside_home",
+        (
+            """        if candidate.is_symlink():
+            raise CliError(
+                2,
+                f"cannot back up {path}: backup target must not be a symlink: {candidate}",
+            )
+        if not candidate.exists():""",
+            """    if path.is_symlink():
+        raise CliError(2, f"{label} backup target must not be a symlink: {path}")""",
+        ),
+        (
+            """        if False:
+            raise CliError(
+                2,
+                f"cannot back up {path}: backup target must not be a symlink: {candidate}",
+            )
+        if not candidate.exists():""",
+            """    if False:
+        raise CliError(2, f"{label} backup target must not be a symlink: {path}")""",
+        ),
+        OPS_REL,
+    ),
+    (
+        "ops sync projection target readability preflight disabled",
+        "test_sync_unreadable_state_file_fails_before_on_demand_install",
+        """    if path.exists():
+        try:
+            with path.open("rb") as handle:
+                handle.read(1)
+        except OSError as error:
+            raise CliError(2, f"{label} target is not readable: {path}: {error}")""",
+        """    if False:
+        try:
+            with path.open("rb") as handle:
+                handle.read(1)
+        except OSError as error:
+            raise CliError(2, f"{label} target is not readable: {path}: {error}")""",
+        OPS_REL,
+    ),
 ]
 
 

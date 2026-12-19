@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -1169,6 +1170,86 @@ class RootCliTests(unittest.TestCase):
         self.assertFalse(
             (self.cwd / "bpc.manage" / "on_demand" / "deep-review.md").exists()
         )
+
+    def test_sync_rejects_symlink_backup_target_outside_home(self):
+        policy_path = self.home / "outreach" / "group_policy.json"
+        policy_path.parent.mkdir(parents=True)
+        old_bytes = b'{"version": 1, "defaults": {"custom_default": "keep"}}\n'
+        policy_path.write_bytes(old_bytes)
+        outside = self.base / "outside"
+        outside.mkdir()
+
+        def place_symlinks(target_factory):
+            now = int(time.time())
+            links = []
+            for offset in (0, 1, 2, 3):
+                stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now + offset))
+                link = policy_path.parent / f"group_policy.json.bak.{stamp}"
+                os.symlink(str(target_factory(offset)), link)
+                links.append(link)
+            return links
+
+        links = place_symlinks(lambda offset: outside / f"escaped-{offset}.json")
+        proc = self.run_cli(self.sync_args())
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("codync-diy: error:", proc.stderr)
+        self.assertIn("symlink", proc.stderr)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertNotIn("[ok]", proc.stdout)
+        self.assertNotIn("codync-diy sync: ok", proc.stdout)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(policy_path.read_bytes(), old_bytes)
+        self.assertFalse((self.home / "diy" / "projections.json").exists())
+        self.assertFalse((self.home / "blackboard" / "team_bindings.json").exists())
+        self.assertFalse(
+            (self.cwd / "bpc.manage" / "on_demand" / "deep-review.md").exists()
+        )
+        for link in links:
+            link.unlink()
+
+        existing_target = outside / "existing-target.json"
+        existing_target.write_bytes(b"keep-outside-bytes")
+        links = place_symlinks(lambda offset: existing_target)
+        proc = self.run_cli(self.sync_args())
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("symlink", proc.stderr)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertNotIn("[ok]", proc.stdout)
+        self.assertEqual(existing_target.read_bytes(), b"keep-outside-bytes")
+        self.assertEqual(list(outside.iterdir()), [existing_target])
+        self.assertEqual(policy_path.read_bytes(), old_bytes)
+        self.assertFalse((self.home / "diy" / "projections.json").exists())
+        self.assertFalse(
+            (self.cwd / "bpc.manage" / "on_demand" / "deep-review.md").exists()
+        )
+
+    def test_sync_unreadable_state_file_fails_before_on_demand_install(self):
+        if os.geteuid() == 0:
+            self.skipTest("permission preflight cannot be observed as root")
+        policy_path = self.home / "outreach" / "group_policy.json"
+        policy_path.parent.mkdir(parents=True)
+        old_bytes = b'{"version": 1, "defaults": {"custom_default": "keep"}}\n'
+        policy_path.write_bytes(old_bytes)
+        state_path = self.home / "diy" / "projections.json"
+        old_state = b'{"schema": "codync-diy/projections/v1", "previous": true}\n'
+        state_path.write_bytes(old_state)
+        os.chmod(state_path, 0o000)
+        self.addCleanup(os.chmod, state_path, 0o600)
+        proc = self.run_cli(self.sync_args())
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("codync-diy: error:", proc.stderr)
+        self.assertIn("projection state", proc.stderr)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        self.assertNotIn("[ok]", proc.stdout)
+        self.assertNotIn("installed_on_demand", proc.stdout)
+        self.assertNotIn("codync-diy sync: ok", proc.stdout)
+        self.assertEqual(policy_path.read_bytes(), old_bytes)
+        self.assertEqual(list(policy_path.parent.glob("group_policy.json.bak.*")), [])
+        self.assertFalse((self.home / "blackboard" / "team_bindings.json").exists())
+        self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0)
+        os.chmod(state_path, 0o600)
+        self.assertEqual(state_path.read_bytes(), old_state)
+        self.assertFalse((self.cwd / "bpc.manage").exists())
 
     def test_check_classifies_missing_profile_and_corrupt_state_as_fail(self):
         mock = MockHostServer(self.db_path)

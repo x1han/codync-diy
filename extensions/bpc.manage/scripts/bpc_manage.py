@@ -2028,8 +2028,10 @@ def resolve_unique_target_id(db_path: Path, target: str) -> str | None:
     """Best-effort identity lookup for rollback snapshot cross-validation.
 
     Returns the bot id only when ``target`` unambiguously matches exactly one
-    active bot by id, full name, or name token. Unknown or ambiguous targets
-    return None so rollback remains keyed by the snapshot's ``bot_id``.
+    bot record: an exact id match considers any record (including deleted,
+    malformed, group, or hidden rows), while full-name and name-token matches
+    consider active bots only. Unknown or ambiguous targets return None so
+    rollback remains keyed by the snapshot's ``bot_id``.
     """
     wanted = (target or "").strip().lower()
     if not wanted:

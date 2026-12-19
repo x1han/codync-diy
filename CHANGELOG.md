@@ -19,12 +19,16 @@
     managed-field consistency checks; exit codes 0/1/2; output redacts tokens
     and `$CODYNC_HOME`/repo-root paths (caller-supplied external absolute paths
     may still appear in error messages).
-  - `sync` preflights all projection targets (path type and permissions) and
-    writes outreach/blackboard/state transactionally so failures leave no
-    partial projections; `sync --dry-run` reports `would_install` from the
-    dry-run install output; manifests with `on_demand` entries and no explicit
-    install root fail undecidable (exit 2) in `sync`/`check` when the host
-    database is missing or unreadable.
+  - `sync` preflights all projection targets (path type, permissions, and
+    readability of existing targets, including `diy/projections.json`) and
+    backup targets (symlink backup targets are refused with exit 2) before any
+    `install-on-demand` side effect, writes outreach/blackboard/state
+    transactionally so failures leave no partial projections, and buffers
+    per-manifest success lines until the projection transaction commits;
+    `sync --dry-run` reports `would_install` from the dry-run install output;
+    manifests with `on_demand` entries and no explicit install root fail
+    undecidable (exit 2) in `sync`/`check` when the host database is missing or
+    unreadable.
   - All sync/check paths are thin subprocess calls (no cross-extension Python
     import) and are covered by offline tests with a temp `CODYNC_HOME`, temp
     SQLite, and mock HTTP host.
@@ -61,11 +65,21 @@
     `examples/on_demand/deep-review.md`, and
     `examples/team_profile.legacy.example.json`; updated schemas, templates,
     examples, README, and SPEC.
-  - Expanded offline unit tests (77 cases) and mutation harness seeds (37/37
-    caught) for on_demand install/security and source error classification,
-    rollback validation/cross-check, schema upgrade, policy replacement,
-    budget defaults, sync projection preflight/transaction, and dry-run
-    would_install reporting.
+  - Documented host-dependency conditions consistently across
+    `compatibility.json`, root `README.md`, `extensions/bpc.manage/README.md`,
+    and `SPEC.md`: `validate-profile` and `diff --left/--right` are always
+    host-independent; `validate`/`build`/`install-on-demand`/`diff --against`
+    are host-independent only without `on_demand` entries or with an explicit
+    install root; `check-live`/`diff --live`/`apply`/`rollback` always require
+    the host runtime. Clarified that rollback `target`/`bot_id` cross-check
+    exact-id matching covers any bot record (including deleted, malformed,
+    group, or hidden rows), while name matching considers active bots only.
+  - Expanded offline unit tests (77 bpc.manage cases plus root sync/check
+    cases) and mutation harness seeds (39/39 caught) for on_demand
+    install/security and source error classification, rollback
+    validation/cross-check, schema upgrade, policy replacement, budget
+    defaults, sync projection/backup/readability preflight and transaction,
+    and dry-run would_install reporting.
 - `blackboard` 0.2.0:
   - Added read-only `core/team_bindings.py` loader for
     `$CODYNC_HOME/blackboard/team_bindings.json` (schema

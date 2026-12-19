@@ -72,7 +72,7 @@ $CODYNC_HOME/
 
 - `sync` 细节：
   - 先调用 `bpc.manage validate-profile` 校验 `team_profile.json`，再对每个 manifest 调用 `install-on-demand`；非 `--dry-run` 时继续调用 `validate` 校验已安装 `on_demand` 目标并记录 `compiled_sha256`。指定 `--apply` 时再调用 `apply`（仅经宿主 `POST /api/updateBot`）。
-  - `on_demand` 安装根优先用 manifest 的 `on_demand_install_root`；否则只读读取 `$CODYNC_HOME/codync.db` 中匹配 `deploy.target` 的 bot `config.cwd`（DB 缺失/不可读或目标不可解析返回 exit 2），再回退 `$CODYNC_HOME/bots/<bot-id>/workspace`。安装目标为 `<install-root>/bpc.manage/on_demand/<id>.md`（只读 `0444`）。
+  - `on_demand` 安装根优先用 manifest 的 `on_demand_install_root`；否则只读读取 `$CODYNC_HOME/codync.db` 中匹配 `deploy.target` 的 bot `config.cwd`，再回退 `$CODYNC_HOME/bots/<bot-id>/workspace`（仅含 `on_demand` 的清单在 DB 缺失/不可读或目标不可解析时返回 exit 2；不含 `on_demand` 的清单不因 DB 问题失败）。安装目标为 `<install-root>/bpc.manage/on_demand/<id>.md`（只读 `0444`）。
   - `outreach/group_policy.json` 只改写由 `team_profile.outreach` 管理的字段（默认托管 `briefing_mode=dri`、`allow_cross_group_reach=false`、`brief_quota_without_boss=3`、`strict_workorder=false`，可在 `team_profile.outreach` 中覆盖，另支持 `chief` 与三类模板字段）；保留既有 `version`、`groups`、自定义 `defaults` 与其他顶层字段。旧文件存在且内容将变化时先写 `group_policy.json.bak.<UTC时间戳>` 备份，并在状态中记录旧/新文件 hash。
   - `blackboard/team_bindings.json`（Schema `codync-diy/blackboard-bindings/v1`）由成员 `governance_role` 与 `capabilities` 生成：`admin`/`lead` → `coordinator`，`worker:*` → `developer`，`lens:*` → `verifier` 与 `lenses` 列表。旧形状 `team_profile` 的 `workers` 条目未声明 `capabilities` 时默认注入 `worker:code`（→ `developer`），`lenses` 条目默认注入 `lens:verdict_only`（→ `verifier`），旧 `admin`/`lead` 保留为 `coordinator`；`members` 条目不自动注入能力标签。`blackboard` 通过只读加载器 `extensions/blackboard/core/team_bindings.py` 消费；文件不存在返回 `None`，损坏抛 `TeamBindingsError`。
   - `--codync-home` 解析后若位于公开仓库目录树内，`sync` 拒绝写入（exit 2）。
@@ -91,7 +91,7 @@ $CODYNC_HOME/
 - 运行时：Linux + systemd `--user`，Python 3.12（仅标准库），已测试 `codync-host 2.64.3`；详见 `compatibility.json`。
 - `outreach` 只读访问本地 SQLite，并调用 `127.0.0.1:19222` 本地 API。
 - `blackboard` 不依赖宿主运行时，需要 Python 标准库与 Git；新增团队绑定加载器只读消费 `$CODYNC_HOME/blackboard/team_bindings.json`。
-- `bpc.manage` 只依赖 Python 3.12 标准库：`validate-profile` 与离线 `diff`（`--against`/`--left`/`--right`）不依赖 codync-host 运行时；不含 `on_demand` 或显式提供 `--install-root` / `manifest.on_demand_install_root` 的 `validate`/`build`/`install-on-demand` 同样不依赖宿主。含 `on_demand` 且走回落解析时，上述命令会读取 `$CODYNC_HOME/codync.db`（缺失/不可读即 exit 2）或落入 `$CODYNC_HOME/bots/<bot-id>/workspace`。`check-live`/`diff --live`/`apply`/`rollback` 只读访问 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`；`apply`/`rollback` 仅通过宿主本地 `updateBot` API 下发，编译产物硬上限 3800 字符。
+- `bpc.manage` 只依赖 Python 3.12 标准库：`validate-profile` 与文件对比 `diff --left/--right` 无条件不依赖 codync-host 运行时；`validate`/`build`/`install-on-demand`/`diff --against` 仅在清单不含 `on_demand` 或显式提供 `--install-root` / `manifest.on_demand_install_root` 时不依赖宿主。含 `on_demand` 且走回落解析时，上述命令会读取 `$CODYNC_HOME/codync.db`（缺失/不可读即 exit 2）或回落到 `$CODYNC_HOME/bots/<bot-id>/workspace`。`check-live`/`diff --live`/`apply`/`rollback` 始终依赖宿主运行时：只读访问 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`；`apply`/`rollback` 仅通过宿主本地 `updateBot` API 下发，编译产物硬上限 3800 字符。
 - 根入口 `codync-diy` 只依赖 Python 3.12 标准库；`sync`/`check` 的离线测试使用临时 `CODYNC_HOME`、临时 SQLite、模拟 HTTP 宿主，不触碰真实 Bot 配置、真实 `group_policy` 或凭据。
 
 ## 目录导航

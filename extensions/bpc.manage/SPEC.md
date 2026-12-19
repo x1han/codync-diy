@@ -182,7 +182,8 @@ locked: false
 
 ### 6.2 `on_demand` 只读安装与校验
 
-- 安装根解析顺序：`--install-root` 显式参数 > manifest `on_demand_install_root`（相对路径按 `--local-root` 解析）> 宿主数据库 `$CODYNC_HOME/codync.db` 中匹配 `deploy.target` 的 bot 的 `config.cwd` > `$CODYNC_HOME/bots/<bot-id>/workspace`。无法确定安装根、宿主数据库缺失或目标不可解析返回 exit 2。
+- 安装根解析顺序（仅对含 `on_demand` 的清单）：`--install-root` 显式参数 > manifest `on_demand_install_root`（相对路径按 `--local-root` 解析）> 宿主数据库 `$CODYNC_HOME/codync.db` 中匹配 `deploy.target` 的 bot 的 `config.cwd` > `$CODYNC_HOME/bots/<bot-id>/workspace`。无法确定安装根、宿主数据库缺失或目标不可解析返回 exit 2；不含 `on_demand` 的清单不解析安装根、不依赖宿主。
+- 宿主依赖口径：`validate-profile` 与文件对比 `diff --left/--right` 无条件不依赖 codync-host 运行时；`validate`/`build`/`install-on-demand`/`diff --against` 仅在清单不含 `on_demand` 或显式提供 `--install-root`/`manifest.on_demand_install_root` 时不依赖宿主；`check-live`/`diff --live`/`apply`/`rollback` 始终依赖宿主运行时（`$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`，`apply`/`rollback` 另经宿主本地 `updateBot` API）。
 - 安装根经符号链接循环检查后必须位于公开仓库目录树之外；位于公开仓内返回 exit 2。
 - 每个 `on_demand` 文档安装到 `<install-root>/bpc.manage/on_demand/<id>.md`，路径逐级拒绝符号链接组件与逃逸安装根的解析结果（exit 2）；写入使用临时文件 + `fsync` + `os.replace` 原子替换，POSIX 权限 `0444`（只读）。
 - 源文档读取字节并校验 UTF-8；源文件缺失/不可读（含不是普通文件）exit 2，编码非法（非法 UTF-8）exit 1；源引用越出 `local:`/`builtin:` 根按 exit 1 拒绝。已安装目标为普通可读文件、POSIX 只读、内容 SHA-256 与源文档一致；缺失/可写/hash 漂移 exit 1，符号链接/不可读 exit 2。
@@ -206,7 +207,7 @@ CLI 入口（在仓库根目录执行，纯 Python 3.12 标准库）：`python3 
 
 `--codync-home` 仅在 `validate`、`build`、`install-on-demand`、`diff`、`check-live`、`apply`、`rollback` 中受支持（`validate-profile` 只接受 `--profile`，不提供 `--codync-home`）。`--install-root`、`--local-root`、`--builtin-root` 由 `validate`/`build`/`install-on-demand`/`diff`/`check-live`/`apply` 共用。`validate-profile` 仅 `--profile`；`build` 另需 `--out`；`install-on-demand` 另支持 `--dry-run`；`diff` 另支持 `--against`、`--live`、`--left`/`--right`；`apply` 另支持 `--state-dir` 与 `--dry-run`；`rollback` 支持必需的 `--snapshot` 及 `--codync-home`、`--state-dir`、`--dry-run`。路径解析失败（例如 symlink loop 的片段引用、`--local-root`、`--builtin-root`、`--out`、`--state-dir`、`--install-root`）按 exit 2 受控拒绝：打印 `bpc.manage: error:`，不打印 traceback，不写盘。
 
-`rollback` 快照校验：快照缺失/不可读/非 UTF-8 exit 2；JSON 非对象、`schema != "bpc.manage/rollback/v1"`、缺少 `target`/`bot_id`/`previous_description`/`previous_sha256`、字段类型错误、字段字符串含不可编码的 lone surrogate、`previous_sha256` 与实际内容不符、`previous_chars` 与实际长度不符 exit 1；任何校验都在创建或修改状态目录之前完成。回滚按 `bot_id` 定位目标；`target` 仅作展示与审计，但若 `target` 在宿主数据库中唯一匹配到另一个活动 bot 则 exit 1 拒绝。当前描述已等于 `previous_description` 时返回 0 且不发请求/不写新快照。实际恢复写入前必须成功原子写入新快照；`updateBot` 失败 exit 2、回读不一致 exit 1，错误消息包含新快照路径；所有错误输出中的 token 替换为 `[REDACTED]`。
+`rollback` 快照校验：快照缺失/不可读/非 UTF-8 exit 2；JSON 非对象、`schema != "bpc.manage/rollback/v1"`、缺少 `target`/`bot_id`/`previous_description`/`previous_sha256`、字段类型错误、字段字符串含不可编码的 lone surrogate、`previous_sha256` 与实际内容不符、`previous_chars` 与实际长度不符 exit 1；任何校验都在创建或修改状态目录之前完成。回滚按 `bot_id` 定位目标；`target` 仅作展示与审计，但若 `target` 在宿主数据库中唯一匹配到另一个 bot 记录则 exit 1 拒绝：精确 id 匹配对任意记录（含已删除、group、hidden 或配置畸形）生效，完整名称与名称词回退匹配仅考虑活动 bot。当前描述已等于 `previous_description` 时返回 0 且不发请求/不写新快照。实际恢复写入前必须成功原子写入新快照；`updateBot` 失败 exit 2、回读不一致 exit 1，错误消息包含新快照路径；所有错误输出中的 token 替换为 `[REDACTED]`。
 
 ### 6.4 退出码语义
 

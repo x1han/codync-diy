@@ -108,12 +108,14 @@ python3 extensions/bpc.manage/scripts/bpc_manage.py rollback \
 3. 宿主数据库 `$CODYNC_HOME/codync.db` 中匹配 `deploy.target` 的 bot 的 `config.cwd`；
 4. `$CODYNC_HOME/bots/<bot-id>/workspace`。
 
-无法确定安装根、宿主数据库缺失或目标不可解析时返回 exit 2。未提供 `--install-root` 或 `manifest.on_demand_install_root` 时，含 `on_demand` 的命令会读取 `$CODYNC_HOME/codync.db`（缺失即 exit 2）或落入 `$CODYNC_HOME/bots/<bot-id>/workspace`。安装根必须位于公开仓目录树之外（否则 exit 2）。`on_demand` 文档安装到 `<install-root>/bpc.manage/on_demand/<id>.md`，写入为原子写入 + 权限 `0444`；同一 manifest 的 `on_demand` id 不可重复（exit 1）。安装/校验拒绝任一符号链接组件、逃逸安装根或符号链接循环（exit 2）。`install-on-demand` 编译后只做安装和状态汇报；`validate` / `build` / `diff --against` / `diff --live` / `check-live` / `apply` 都会校验已安装目标存在、为普通可读文件、只读且内容 SHA-256 与源文档一致：缺失/可写/hash 漂移 exit 1，符号链接/不可读 exit 2。编译产物中的 `## On-demand pointers` 行输出真实可读路径，不含 `local:` 或 `builtin:` 符号引用。
+对含 `on_demand` 的清单，无法确定安装根、宿主数据库缺失或目标不可解析时返回 exit 2；不含 `on_demand` 的清单不解析安装根、不依赖宿主。未提供 `--install-root` 或 `manifest.on_demand_install_root` 时，含 `on_demand` 的命令会读取 `$CODYNC_HOME/codync.db`（缺失/不可读即 exit 2）或回落 `$CODYNC_HOME/bots/<bot-id>/workspace`。安装根必须位于公开仓目录树之外（否则 exit 2）。`on_demand` 文档安装到 `<install-root>/bpc.manage/on_demand/<id>.md`，写入为原子写入 + 权限 `0444`；同一 manifest 的 `on_demand` id 不可重复（exit 1）。安装/校验拒绝任一符号链接组件、逃逸安装根或符号链接循环（exit 2）。`install-on-demand` 编译后只做安装和状态汇报；`validate` / `build` / `diff --against` / `diff --live` / `check-live` / `apply` 都会校验已安装目标存在、为普通可读文件、只读且内容 SHA-256 与源文档一致：缺失/可写/hash 漂移 exit 1，符号链接/不可读 exit 2。编译产物中的 `## On-demand pointers` 行输出真实可读路径，不含 `local:` 或 `builtin:` 符号引用。
+
+宿主依赖口径：`validate-profile` 与文件对比 `diff --left/--right` 无条件不依赖 codync-host 运行时；`validate` / `build` / `install-on-demand` / `diff --against` 仅在清单不含 `on_demand` 或显式提供 `--install-root` / `manifest.on_demand_install_root` 时不依赖宿主；`check-live` / `diff --live` / `apply` / `rollback` 始终依赖宿主运行时（`$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`，`apply`/`rollback` 另经宿主本地 `updateBot` API）。
 
 ### `rollback` 语义
 
 - 只接受现有 `bpc.manage/rollback/v1` 快照，读取 `target`、`bot_id`、`previous_description`、`previous_sha256`（以及可选 `previous_chars` 一致性校验）。
-- 快照缺失/不可读/非 UTF-8 exit 2；JSON 非法、schema 不符、必需字段缺失或类型错误、字段字符串含 lone surrogate、`previous_sha256`/`previous_chars` 与 `previous_description` 不一致 exit 1；所有校验在任何状态目录创建或写盘之前完成。回滚按 `bot_id` 定位，若 `target` 在宿主数据库中唯一匹配到另一个活动 bot 则 exit 1 拒绝。
+- 快照缺失/不可读/非 UTF-8 exit 2；JSON 非法、schema 不符、必需字段缺失或类型错误、字段字符串含 lone surrogate、`previous_sha256`/`previous_chars` 与 `previous_description` 不一致 exit 1；所有校验在任何状态目录创建或写盘之前完成。回滚按 `bot_id` 定位，若 `target` 在宿主数据库中唯一匹配到另一个 bot 记录则 exit 1 拒绝：精确 id 匹配对任意记录（含已删除、group、hidden 或配置畸形）生效，完整名称与名称词回退匹配仅考虑活动 bot。
 - 通过宿主数据库只读解析 `bot_id` 当前描述；当前描述已等于快照 `previous_description` 时返回 0 且不发请求、不写新快照。
 - `--dry-run` 只校验并展示当前/恢复 hash 与字符数，不发请求、不写新快照；与 `apply --dry-run` 一样，仍需可读 token、合法 `CODYNC_PORT`、可读宿主数据库与目标 bot。
 - 实际写入前先在状态目录（默认 `$CODYNC_HOME/bpc.manage/state`，可用 `--state-dir` 覆盖）原子写入一份新的 `bpc.manage/rollback/v1` 快照（记录当前描述，便于再次回滚），随后仅调用 `POST http://127.0.0.1:$CODYNC_PORT/api/updateBot`，再从宿主数据库回读校验 hash。
