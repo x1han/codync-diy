@@ -177,6 +177,27 @@ MUTANTS = [
         """        return value.replace(token, "[REDACTED]") if token else value""",
         """        return value""",
     ),
+    (
+        "path resolve error guard disabled",
+        "test_symlink_loop_paths_fail_controlled_no_traceback",
+        """    try:
+        return candidate.resolve()
+    except (RuntimeError, OSError) as error:
+        raise BpcError(2, f"cannot resolve {label} path ({candidate}): {error}")""",
+        """    return candidate.resolve()""",
+    ),
+    (
+        "lone surrogate UTF-8 check disabled",
+        "test_lone_surrogate_rejected_in_validate_and_build",
+        """    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise BpcError(
+            1,
+            f"{where}: string contains an unpaired surrogate and is not valid UTF-8",
+        )""",
+        """    pass""",
+    ),
 ]
 
 

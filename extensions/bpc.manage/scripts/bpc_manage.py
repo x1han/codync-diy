@@ -92,7 +92,22 @@ def canonical(value) -> str:
 
 
 def sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise BpcError(
+            1, "text contains an unpaired surrogate and is not valid UTF-8"
+        )
+    return hashlib.sha256(data).hexdigest()
+
+
+def resolve_path_checked(path, label: str) -> Path:
+    """Resolve a path into a controlled failure instead of a raw traceback."""
+    candidate = Path(path)
+    try:
+        return candidate.resolve()
+    except (RuntimeError, OSError) as error:
+        raise BpcError(2, f"cannot resolve {label} path ({candidate}): {error}")
 
 
 # --- JSON schema validation (stdlib only, matching schema/*.json) -----------
@@ -116,6 +131,13 @@ def check_keys(obj: dict, allowed, required, where: str) -> None:
 def check_string(value, where: str, min_len: int = 1, max_len: int | None = None) -> str:
     if not isinstance(value, str):
         raise BpcError(1, f"{where}: expected string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise BpcError(
+            1,
+            f"{where}: string contains an unpaired surrogate and is not valid UTF-8",
+        )
     if len(value) < min_len:
         raise BpcError(1, f"{where}: string is too short (minimum {min_len})")
     if max_len is not None and len(value) > max_len:
@@ -715,8 +737,11 @@ def parse_fragment_ref(ref: str) -> tuple[str, str, str | None]:
 
 def resolve_fragment_path(ref: str, local_root: Path, builtin_root: Path) -> tuple[Path, str | None]:
     scheme, rel_path, section_id = parse_fragment_ref(ref)
-    root = (builtin_root if scheme == "builtin" else local_root).resolve()
-    candidate = (root / rel_path).resolve()
+    root = resolve_path_checked(
+        builtin_root if scheme == "builtin" else local_root,
+        f"fragment root for {ref}",
+    )
+    candidate = resolve_path_checked(root / rel_path, f"fragment reference {ref}")
     try:
         candidate.relative_to(root)
     except ValueError:
@@ -1136,11 +1161,15 @@ def compile_project(
         )
 
     builtin_path = (
-        Path(builtin_root).resolve() if builtin_root else EXTENSION_ROOT
+        resolve_path_checked(builtin_root, "--builtin-root")
+        if builtin_root
+        else EXTENSION_ROOT
     )
-    manifest_path_obj = Path(manifest_path).resolve()
+    manifest_path_obj = resolve_path_checked(manifest_path, "manifest")
     local_path = (
-        Path(local_root).resolve() if local_root else manifest_path_obj.parent
+        resolve_path_checked(local_root, "--local-root")
+        if local_root
+        else manifest_path_obj.parent
     )
 
     units, _definitions, overrides = build_compile_plan(
@@ -1218,7 +1247,7 @@ def connect_ro(db_path: Path) -> sqlite3.Connection:
     path = Path(db_path)
     if not path.is_file():
         raise BpcError(2, f"host database not found: {db_path}")
-    quoted = urllib.parse.quote(str(path.resolve()), safe="/")
+    quoted = urllib.parse.quote(str(resolve_path_checked(path, "host database")), safe="/")
     try:
         return sqlite3.connect(f"file:{quoted}?mode=ro", uri=True)
     except sqlite3.Error as error:
@@ -1405,9 +1434,10 @@ def host_api(port: int, token: str, method: str, body: dict, timeout: int = UPDA
 
 
 def ensure_outside_repo(path: Path, label: str) -> None:
-    repo = REPO_ROOT.resolve()
+    repo = resolve_path_checked(REPO_ROOT, "repository root")
     lexical = Path(os.path.abspath(str(path)))
-    candidates = [lexical, Path(path).resolve()]
+    resolved = resolve_path_checked(path, label)
+    candidates = [lexical, resolved]
     for candidate in candidates:
         try:
             candidate.relative_to(repo)

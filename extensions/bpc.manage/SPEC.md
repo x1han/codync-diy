@@ -1,6 +1,6 @@
 # bpc.manage Spec v1
 
-**Status: Spec v1 / compiler implemented (step 2).** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。
+**Status: Spec v1 / compiler implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。
 
 ## 1. 命名与范围
 
@@ -75,6 +75,7 @@
 - 禁止回退为空字符串，禁止读取环境变量或主目录做隐式展开，禁止自动创建缺失字段。
 - 变量扫描覆盖被包含片段的正文（含代码块）；片段元数据中也不得出现变量语法。
 - 变量错误时不写出任何编译产物（原子失败）。
+- 所有 JSON 输入字符串必须可编码为 UTF-8；JSON 转义产生的 lone surrogate（如 `\ud800`）在校验阶段按确定性错误拒绝，返回 **exit 1**，不写产物。
 
 ## 4. md 片段与节的锁定元数据
 
@@ -155,23 +156,27 @@ locked: false
 - 必须删除与宿主 MCP Tool Schema 重复的操作手册：工具参数以宿主 MCP Tool Schema 为唯一来源，模板只保留极简清单与指针。
 - 部署只允许走宿主 `updateBot`；严禁绕过 `updateBot` 直接调用私有 API。
 
-### 6.2 计划命令
+### 6.2 命令
+
+CLI 入口（在仓库根目录执行，纯 Python 3.12 标准库）：`python3 extensions/bpc.manage/scripts/bpc_manage.py <cmd>`；完整示例见 README 的命令用法。
 
 | 命令 | 作用 | 写入 |
 |---|---|---|
-| `bpc.manage validate` | 静态校验 `team_profile.json`、manifest、片段元数据、锁定、override、变量白名单与预算 | 不写、不联网 |
-| `bpc.manage build` | 编译常驻指令到本地产物，输出字符数、估算 token 与预算状态 | 只写本地构建目录 |
-| `bpc.manage diff` | 展示新编译结果与当前线上指令（或两份本地快照）的 unified diff | 只读 |
-| `bpc.manage check-live` | 只读漂移检查：线上与编译结果是否一致 | 只读 |
-| `bpc.manage apply` | 校验与预算通过后，仅通过宿主 `updateBot` 写入 `deploy.target` | 仅经 `updateBot` |
+| `validate` | 静态校验 `team_profile.json`、manifest、片段元数据、锁定、override、变量白名单与预算 | 不写、不联网 |
+| `build --out FILE` | 编译常驻指令并确定性写入 `--out` 指定的文件（须在公开仓库之外，临时文件 + `fsync` + `os.replace` 原子写入），输出字符数、估算 token、`bundle_sha256` 与预算状态 | 只写 `--out` 指定文件 |
+| `diff` | 只读对比：`--against FILE` 对比编译结果与本地快照；`--live` 对比编译结果与线上 Bot（读 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`）；`--left FILE --right FILE` 对比任意两份文件 | 只读 |
+| `check-live` | 只读漂移检查：编译结果与线上 Bot 是否一致（读 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`） | 只读 |
+| `apply` | 校验与预算通过后，把回滚快照写入状态目录（默认 `$CODYNC_HOME/bpc.manage/state`，可用 `--state-dir` 覆盖），仅通过宿主 `updateBot` 写入 `deploy.target`，并从宿主数据库回读校验 hash；`--dry-run` 不发请求、不写快照，但仍需可读 token 与可解析的线上目标 | 本地回滚快照 + 仅经 `updateBot` |
+
+`diff --live`、`check-live` 与 `apply` 支持 `--codync-home` 覆盖 `$CODYNC_HOME`（默认 `~/.codync`）；`apply` 另支持 `--state-dir` 与 `--dry-run`。路径解析失败（例如 symlink loop 的片段引用、`--local-root`、`--builtin-root`、`--out`、`--state-dir`）按 exit 2 受控拒绝：打印 `bpc.manage: error:`，不打印 traceback，不写盘。
 
 ### 6.3 退出码语义
 
 | 退出码 | 含义 | 示例 |
 |---|---|---|
 | `0` | 成功（允许告警） | 编译成功；仅触发 `warn_chars` 告警；`check-live` 一致 |
-| `1` | 确定性校验失败或冲突 | Schema 不合法；未知/缺值变量；缺失必需角色或所选可选角色 lead 未配置；占比之和不为 100；`warn_chars` 大于 `max_chars`；超过 `max_chars`；未声明 override 的冲突；override 指向锁定目标；锁定定义碰撞；悬空引用；`check-live` 发现漂移 |
-| `2` | 不可判定（编译器不猜测，交人裁定） | front matter/节标记畸形或 `locked` 值非法；同一片段内重复节 id；同一 target 的冲突 override 声明；锁定元数据互相矛盾；`check-live` 无法读取或比较线上状态；命令行用法错误 |
+| `1` | 确定性校验失败或冲突 | Schema 不合法；未知/缺值变量；输入字符串含不可编码的 lone surrogate；缺少 front matter 必需 `id`；缺失必需角色或所选可选角色 lead 未配置；占比之和不为 100；`warn_chars` 大于 `max_chars`；超过 `max_chars`；未声明 override 的冲突；override 指向锁定目标；锁定定义碰撞；悬空引用；`diff` 发现差异；`check-live` 发现漂移；`apply` 回读不一致 |
+| `2` | 不可判定（编译器不猜测，交人裁定） | front matter/节标记语法畸形或 `locked` 值非法；同一片段内重复节 id；同一 target 的冲突 override 声明；锁定元数据互相矛盾；路径解析失败（如 symlink loop）；`diff` 输入文件不可读；无法读取线上状态/宿主 token/数据库；宿主 API 失败；命令行用法错误 |
 
 退出码 1 或 2 时不得写出产物或执行部署。
 

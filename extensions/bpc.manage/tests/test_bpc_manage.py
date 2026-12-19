@@ -599,6 +599,128 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("max_chars", proc.stderr)
 
+    def test_symlink_loop_paths_fail_controlled_no_traceback(self):
+        # Fragment include pointing at a symlink loop.
+        ws = Workspace(self)
+        ws.manifest = base_manifest(includes=["local:loop.md"])
+        ws.setup_files()
+        os.symlink("loop.md", ws.deploy_dir / "loop.md")
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("bpc.manage: error:", proc.stderr)
+        self.assertIn("local:loop.md", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+        # --local-root pointing at a symlink loop.
+        ws_local = Workspace(self)
+        ws_local.setup_files()
+        loop_local = ws_local.root / "local-loop"
+        os.symlink("local-loop", loop_local)
+        proc_local = run_cli(
+            [
+                "validate",
+                "--profile",
+                str(ws_local.profile_path),
+                "--manifest",
+                str(ws_local.manifest_path),
+                "--local-root",
+                str(loop_local),
+                "--builtin-root",
+                str(EXT_DIR),
+            ]
+        )
+        self.assertEqual(proc_local.returncode, 2)
+        self.assertIn("bpc.manage: error:", proc_local.stderr)
+        self.assertIn("--local-root", proc_local.stderr)
+        self.assertNotIn("Traceback", proc_local.stderr)
+        self.assertEqual(proc_local.stdout, "")
+
+        # --builtin-root pointing at a symlink loop.
+        ws_builtin = Workspace(self)
+        ws_builtin.setup_files()
+        loop_builtin = ws_builtin.root / "builtin-loop"
+        os.symlink("builtin-loop", loop_builtin)
+        proc_builtin = run_cli(
+            [
+                "validate",
+                "--profile",
+                str(ws_builtin.profile_path),
+                "--manifest",
+                str(ws_builtin.manifest_path),
+                "--local-root",
+                str(ws_builtin.deploy_dir),
+                "--builtin-root",
+                str(loop_builtin),
+            ]
+        )
+        self.assertEqual(proc_builtin.returncode, 2)
+        self.assertIn("bpc.manage: error:", proc_builtin.stderr)
+        self.assertIn("--builtin-root", proc_builtin.stderr)
+        self.assertNotIn("Traceback", proc_builtin.stderr)
+        self.assertEqual(proc_builtin.stdout, "")
+
+    def test_lone_surrogate_rejected_in_validate_and_build(self):
+        ws = Workspace(self)
+        ws.profile["company"]["name"] = "Example \ud800 Organization"
+        ws.setup_files()
+
+        validate = run_cli(ws.compile_args("validate"))
+        self.assertEqual(validate.returncode, 1)
+        self.assertIn("bpc.manage: error:", validate.stderr)
+        self.assertIn("team_profile.company.name", validate.stderr)
+        self.assertIn("unpaired surrogate", validate.stderr)
+        self.assertNotIn("Traceback", validate.stderr)
+        self.assertEqual(validate.stdout, "")
+
+        out = ws.root / "out.md"
+        build = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(build.returncode, 1)
+        self.assertIn("bpc.manage: error:", build.stderr)
+        self.assertIn("team_profile.company.name", build.stderr)
+        self.assertNotIn("Traceback", build.stderr)
+        self.assertEqual(build.stdout, "")
+        self.assertFalse(out.exists())
+        self.assertEqual(list(ws.root.glob(".*.tmp")), [])
+
+        sentinel = ws.root / "sentinel.md"
+        sentinel.write_text("sentinel\n", encoding="utf-8")
+        build_existing = run_cli(ws.compile_args("build") + ["--out", str(sentinel)])
+        self.assertEqual(build_existing.returncode, 1)
+        self.assertNotIn("Traceback", build_existing.stderr)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "sentinel\n")
+
+        manifest_cases = [
+            (
+                "deploy",
+                {"target": "worker-\ud800", "via": "updateBot"},
+                "manifest.deploy.target",
+            ),
+            (
+                "on_demand",
+                [
+                    {
+                        "id": "ptr-one",
+                        "ref": "builtin:templates/roles/worker.md",
+                        "triggers": ["go"],
+                        "summary": "bad \ud800",
+                    }
+                ],
+                "manifest.on_demand[0].summary",
+            ),
+        ]
+        for field, value, where in manifest_cases:
+            with self.subTest(field=field):
+                ws_manifest = Workspace(self)
+                ws_manifest.manifest = base_manifest(**{field: value})
+                ws_manifest.setup_files()
+                proc = run_cli(ws_manifest.compile_args("validate"))
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("bpc.manage: error:", proc.stderr)
+                self.assertIn(where, proc.stderr)
+                self.assertIn("unpaired surrogate", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+
 
 class LockAndOverrideTests(unittest.TestCase):
     def test_override_locked_section_exit1(self):
@@ -1144,6 +1266,28 @@ class BuildAndDiffTests(unittest.TestCase):
         finally:
             if target.exists():
                 target.unlink()
+
+    def test_build_out_symlink_loop_fails_controlled_no_artifact(self):
+        ws = Workspace(self)
+        ws.setup_files()
+
+        loop_dir = ws.root / "out-loop"
+        os.symlink("out-loop", loop_dir)
+        out = loop_dir / "out.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("bpc.manage: error:", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual(list(ws.root.glob(".*.tmp")), [])
+
+        loop_file = ws.root / "out-loop-file.md"
+        os.symlink("out-loop-file.md", loop_file)
+        proc_file = run_cli(ws.compile_args("build") + ["--out", str(loop_file)])
+        self.assertEqual(proc_file.returncode, 2)
+        self.assertIn("bpc.manage: error:", proc_file.stderr)
+        self.assertNotIn("Traceback", proc_file.stderr)
+        self.assertEqual(list(ws.root.glob(".*.tmp")), [])
 
     def test_build_lead_missing_fails_without_output(self):
         ws = Workspace(self)
@@ -1817,8 +1961,24 @@ class ApplyTests(unittest.TestCase):
             if bad_dir.exists():
                 shutil.rmtree(bad_dir, ignore_errors=True)
 
+    def test_apply_state_dir_symlink_loop_exit2_no_request(self):
+        ws, _home, db_path, server, _token, env = self._pair()
+        loop_dir = ws.root / "state-loop"
+        os.symlink("state-loop", loop_dir)
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(loop_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("bpc.manage: error:", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(server.requests, [])
+        self.assertEqual(
+            read_bot_description(db_path, "bot-1"), "old standing instructions"
+        )
+        self.assertTrue(os.path.islink(loop_dir))
+        self.assertEqual(list(ws.root.glob(".*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
-
-

@@ -1,6 +1,6 @@
 # bpc.manage
 
-**Status: Spec v1 / compiler implemented (step 2)** — 编译器、离线单测与变异测试已实现，并已接入 `registry.json`、`compatibility.json` 与 CI。`team_profile.json` 当前仍仅由 `bpc.manage` 自身使用；与 `outreach` / `blackboard` 共享该配置是计划中的能力，尚未实现（not yet implemented）。
+**Status: Spec v1 / compiler implemented** — 编译器、离线单测与变异测试已实现，并已接入 `registry.json`、`compatibility.json` 与 CI。`team_profile.json` 当前仍仅由 `bpc.manage` 自身使用；与 `outreach` / `blackboard` 共享该配置是计划中的能力，尚未实现（not yet implemented）。
 
 本 README 面向维护 Codync bot 常驻指令的管理员与扩展开发者，用于了解 `bpc.manage` 的定位、输入模型、设计原则、目录结构与命令用法。
 
@@ -77,19 +77,21 @@ python3 extensions/bpc.manage/scripts/bpc_manage.py apply \
   --state-dir /path/outside/repo/bpc-manage-state
 ```
 
-- `build` 输出 `chars`、`estimated_tokens`（`ceil(chars / 4)`）、`bundle_sha256`（UTF-8 编译文本的 SHA-256）与 `budget`（`ok` / `warn`）。`chars` 是实际写入的编译文本字符数（含末尾单个 LF）。同输入同字节、同 hash。超过 `max_chars` 返回 exit 1 且不写产物；超过 `warn_chars` 仅告警并返回 0。
-- `diff`：一致返回 0；有差异返回 1（打印 unified diff 与增删行数摘要）；文件不可读或参数不合法返回 2。
-- `check-live`：一致返回 0；漂移返回 1；无法判定（缺 token、数据库不可读、目标不存在/歧义/已删除等）返回 2。输出只含 SHA-256 与长度，不打印 token 或凭据。
-- `apply`：先执行完整校验与预算检查（硬上限 3800 字符）；目标与线上一致时返回 0 且不发请求；`--dry-run` 不发请求、不写快照；实际写入前把 `previous_description` 与前后 hash 以临时文件 + `fsync` + `os.replace` 原子写入状态目录（文件权限 `0600`，默认 `$CODYNC_HOME/bpc.manage/state`）；只调用 `POST http://127.0.0.1:$CODYNC_PORT/api/updateBot`（默认端口 19222，禁用环境代理与重定向）；写后从宿主数据库回读校验 hash，不一致返回 1，数据库不可读/记录缺失/配置畸形返回 2（不回退信任 API 响应）。
-- 宿主环境变量：`CODYNC_HOME`（默认 `~/.codync`）、`CODYNC_PORT`（默认 `19222`，取值 1–65535）。
+- `build` 输出 `chars`、`estimated_tokens`（`ceil(chars / 4)`）、`bundle_sha256`（UTF-8 编译文本的 SHA-256）与 `budget`（`ok` / `warn`）。`chars` 是实际写入的编译文本字符数（含末尾单个 LF）。同输入同字节、同 hash。超过 `max_chars` 返回 exit 1 且不写产物；超过 `warn_chars` 仅告警并返回 0。随仓示例 `examples/manifest.example.json` 含 `on_demand` 指针（指针清单计入常驻字符数），按示例值编译为 2336 字符，超过默认 `warn_chars = 2200`：按上述示例命令运行会输出 `WARNING` 且 `budget=warn`，仍返回 0。
+- `diff`：一致返回 0；有差异返回 1（打印 unified diff 与增删行数摘要）；文件不可读或参数不合法返回 2。三种只读模式：`--against FILE` 对比编译结果与本地快照；`--live` 对比编译结果与线上 Bot；`--left FILE --right FILE` 对比任意两份文件。
+- `check-live`：一致返回 0；漂移返回 1；无法判定（缺 token、数据库不可读、目标不存在/歧义/已删除等）返回 2。输出 `target`、`bot_id`、长度与 SHA-256（match 行含 `chars` 与 `sha256`；drift 行含 `expected_*` 与 `live_*`），不打印 token 或凭据。
+- `apply`：先执行完整校验与预算检查（硬上限 3800 字符）；目标与线上一致时返回 0 且不发请求。
+- `apply --dry-run`：不发请求、不写快照，但仍需可读 token、合法 `CODYNC_PORT` 与可解析的线上目标（先解析线上状态才能判断是否一致或展示计划变更）。
+- `apply` 实际写入前把 `previous_description` 与前后 hash 以临时文件 + `fsync` + `os.replace` 原子写入状态目录（文件权限 `0600`，默认 `$CODYNC_HOME/bpc.manage/state`，可用 `--state-dir` 覆盖），随后只调用 `POST http://127.0.0.1:$CODYNC_PORT/api/updateBot`（默认端口 19222，禁用环境代理与重定向），写后从宿主数据库回读校验 hash：不一致返回 1，数据库不可读/记录缺失/配置畸形返回 2（不回退信任 API 响应）。
+- `--codync-home` 可在 `diff`、`check-live`、`apply` 中覆盖 `$CODYNC_HOME`；宿主环境变量 `CODYNC_HOME`（默认 `~/.codync`）、`CODYNC_PORT`（默认 `19222`，取值 1–65535）。
 
 ### 退出码
 
 | 退出码 | 含义 |
 |---|---|
 | `0` | 成功（允许 `warn_chars` 告警） |
-| `1` | 确定性校验失败或冲突：Schema 不合法、未知/缺值变量、缺少角色绑定或 lead 未配置、占比之和不为 100、未声明 override 的重复地址、override 指向锁定目标或包含锁定内容、悬空引用、超过 `max_chars`、`diff` 发现差异、`check-live` 漂移、`apply` 回读不一致 |
-| `2` | 不可判定或用法/状态错误：front matter/节标记畸形、非法 `locked` 值、同片段重复节 id、冲突 override 声明、锁定元数据互相矛盾、无法读取线上状态/宿主 token/数据库、宿主 API 失败、用法错误 |
+| `1` | 确定性校验失败或冲突：Schema 不合法、未知/缺值变量、输入字符串含不可编码的 lone surrogate、缺少 front matter 必需 `id`、缺少角色绑定或 lead 未配置、占比之和不为 100、`warn_chars` 大于 `max_chars`、未声明 override 的重复地址、override 指向锁定目标或包含锁定内容、悬空引用、超过 `max_chars`、`diff` 发现差异、`check-live` 漂移、`apply` 回读不一致 |
+| `2` | 不可判定或用法/状态错误：front matter/节标记语法畸形、非法 `locked` 值、同片段重复节 id、冲突 override 声明、锁定元数据互相矛盾、路径解析失败（如 symlink loop）、输出/状态目录不可写、无法读取输入文件或线上状态/宿主 token/数据库、宿主 API 失败、用法错误 |
 
 ### 实现补充约定（与 SPEC 一致）
 
@@ -100,6 +102,8 @@ python3 extensions/bpc.manage/scripts/bpc_manage.py apply \
 - override 内容替换目标地址在编译输出中的首次出现（重复定义的后续出现被抑制），不作为新地址加入地址空间；替换片段自身声明的地址不得与已包含地址（目标本身除外）或其他替换片段冲突，也不得重定义任何锁定 id，否则 exit 1。`target` 为整片段时，若该片段含任何锁定节则拒绝（exit 1），避免整片段替换删除锁定红线。
 - 代码块（fenced code）内的 `#` 标题与节标记按正文处理，不参与节边界与元数据解析。
 - `on_demand` 引用的文件在 `validate` 阶段只校验引用语法与路径安全，不要求深层文档存在。
+- 路径解析失败（例如 symlink loop 的片段引用、`--local-root`、`--builtin-root`、`--out`、`--state-dir`）按 exit 2 受控拒绝：打印 `bpc.manage: error:`，不打印 traceback、不写盘。
+- JSON 输入字符串必须可编码为 UTF-8；lone surrogate（如 `\ud800`）在 `validate` 与 `build` 阶段一致以 exit 1 受控拒绝，不打印 traceback、不写产物。
 - 退出码 1 或 2 时不写出编译产物、不回读部署、不覆盖已有产物。
 
 ## 测试与验证

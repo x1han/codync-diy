@@ -41,7 +41,7 @@
       "path": "extensions/bpc.manage",
       "requirements": [
         "Python 3.12 (stdlib only; no third-party runtime dependencies)",
-        "validate/build/diff require no codync-host runtime dependency; tested baseline codync-host 2.64.3",
+        "validate, build, and offline diff (--against, --left/--right) require no codync-host runtime dependency; tested baseline codync-host 2.64.3",
         "check-live and diff --live read $CODYNC_HOME/codync.db read-only and require a readable non-empty $CODYNC_HOME/token",
         "apply writes only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions are hard-capped at 3800 characters (host updateBot limit is 4000)"
       ]

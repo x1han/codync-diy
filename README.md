@@ -39,7 +39,7 @@ python3 ~/.local/bin/codync-outreach-mcp.py --preflight
 - 运行时：Linux + systemd `--user`，Python 3.12（仅标准库），已测试 `codync-host 2.64.3`；详见 `compatibility.json`。
 - `outreach` 只读访问本地 SQLite，并调用 `127.0.0.1:19222` 本地 API。
 - `blackboard` 不依赖宿主运行时，需要 Python 标准库与 Git。
-- `bpc.manage` 的 `validate`/`build`/`diff` 只依赖 Python 3.12 标准库；`check-live`/`diff --live` 只读访问 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`；`apply` 仅通过宿主本地 `updateBot` API 下发，编译产物硬上限 3800 字符。
+- `bpc.manage` 的 `validate`/`build` 与离线 `diff`（`--against`/`--left`/`--right`）只依赖 Python 3.12 标准库；`check-live`/`diff --live` 只读访问 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`；`apply` 仅通过宿主本地 `updateBot` API 下发，编译产物硬上限 3800 字符。
 
 ## 目录导航
 

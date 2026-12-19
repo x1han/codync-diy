@@ -5,18 +5,20 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
-## Unreleased — 2026-12-19
+## Unreleased
 
-- Implemented `extensions/bpc.manage` step 2: stdlib-only compiler
-  (`scripts/bpc_manage.py`) with `validate`, `build`, `diff`, `check-live`, and
+- Implemented the `extensions/bpc.manage` compiler: stdlib-only
+  `scripts/bpc_manage.py` with `validate`, `build`, `diff`, `check-live`, and
   `apply`; deterministic rendering, locked-section/override rules, variable
-  whitelist fail-closed checks, 3800-character hard cap, and read-only live
-  drift checks. `apply` writes only through host `updateBot`, saves a local
-  rollback snapshot before writing, and verifies the stored hash on readback.
+  whitelist fail-closed checks, 3800-character hard cap, controlled rejection
+  of symlink-loop paths and non-UTF-8-encodable JSON strings, and read-only
+  live drift checks. `apply` writes only through host `updateBot`, saves a
+  local rollback snapshot before writing, and verifies the stored hash on
+  readback.
 - Added offline unittest suite and mutation harness under
   `extensions/bpc.manage/tests/`; registered `bpc.manage` in `registry.json`
-  and `compatibility.json`; added CI unit and mutation jobs and updated root
-  README/tests.
+  and `compatibility.json`; added a `bpc.manage` test step to the existing CI
+  test job and a separate mutation job, and updated root README/tests.
 
 ## 0.2.0 — 2026-12-18
 
