@@ -23,6 +23,7 @@ REGISTRY = ROOT / "registry.json"
 COMPAT = ROOT / "compatibility.json"
 OUTREACH_DIR = ROOT / "extensions" / "outreach"
 BLACKBOARD_DIR = ROOT / "extensions" / "blackboard"
+BPC_MANAGE_DIR = ROOT / "extensions" / "bpc.manage"
 BACKUP_RE = re.compile(r"\.bak\.\d{8}T\d{6}Z$")
 
 
@@ -69,7 +70,8 @@ class SchemaTests(unittest.TestCase):
         self.assertIsInstance(data.get("future_modules", []), list)
 
         self.assertEqual(
-            [item["id"] for item in data["modules"]], ["outreach", "blackboard"]
+            [item["id"] for item in data["modules"]],
+            ["outreach", "blackboard", "bpc.manage"],
         )
         outreach = data["modules"][0]
         self.assertEqual(outreach["path"], "extensions/outreach")
@@ -83,13 +85,23 @@ class SchemaTests(unittest.TestCase):
 
         blackboard = data["modules"][1]
         self.assertEqual(blackboard["path"], "extensions/blackboard")
-        self.assertEqual(blackboard["version"], "0.1.0")
+        self.assertEqual(blackboard["version"], "0.4.0")
         self.assertEqual(blackboard["layer"], "L7 collaboration protocol")
         self.assertEqual(blackboard["entry"], "extensions/blackboard/core")
         self.assertIs(blackboard["frozen"], False)
         self.assertEqual(blackboard["tested_hosts"], ["codync-host 2.64.3"])
         self.assertIsInstance(blackboard["verify"], list)
         self.assertTrue(blackboard["verify"])
+
+        bpc_manage = data["modules"][2]
+        self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
+        self.assertEqual(bpc_manage["version"], "0.2.0")
+        self.assertEqual(bpc_manage["layer"], "L2 instruction compiler")
+        self.assertEqual(bpc_manage["entry"], "extensions/bpc.manage/scripts")
+        self.assertIs(bpc_manage["frozen"], False)
+        self.assertEqual(bpc_manage["tested_hosts"], ["codync-host 2.64.3"])
+        self.assertIsInstance(bpc_manage["verify"], list)
+        self.assertTrue(bpc_manage["verify"])
         for module in data["modules"]:
             self.assertNotIn("repo", module)
             self.assertNotIn("submodule", module)
@@ -99,6 +111,14 @@ class SchemaTests(unittest.TestCase):
             self.assertTrue((ROOT / module["entry"]).is_dir())
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
+        root = data["root"]
+        self.assertEqual(root["version"], "0.3.0")
+        self.assertEqual(root["entry"], "codync-diy")
+        self.assertEqual(root["module"], "ops/codync-diy.py")
+        self.assertTrue((ROOT / root["entry"]).is_file())
+        self.assertTrue((ROOT / root["module"]).is_file())
+        self.assertIsInstance(root["verify"], list)
+        self.assertTrue(root["verify"])
 
     def test_compatibility_json_schema(self):
         data = json.loads(COMPAT.read_text(encoding="utf-8"))
@@ -130,12 +150,27 @@ class SchemaTests(unittest.TestCase):
         self.assertIsInstance(outreach["requirements"], list)
         self.assertTrue(outreach["requirements"])
         blackboard = data["modules"]["blackboard"]
-        self.assertEqual(blackboard["version"], "0.1.0")
+        self.assertEqual(blackboard["version"], "0.4.0")
         self.assertEqual(blackboard["path"], "extensions/blackboard")
         self.assertNotIn("pinned_tag", blackboard)
         self.assertNotIn("pinned_commit", blackboard)
         self.assertIsInstance(blackboard["requirements"], list)
         self.assertTrue(blackboard["requirements"])
+        bpc_manage = data["modules"]["bpc.manage"]
+        self.assertEqual(bpc_manage["version"], "0.2.0")
+        self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
+        self.assertNotIn("pinned_tag", bpc_manage)
+        self.assertNotIn("pinned_commit", bpc_manage)
+        self.assertIsInstance(bpc_manage["requirements"], list)
+        self.assertTrue(bpc_manage["requirements"])
+        self.assertIn("rollback", " ".join(bpc_manage["requirements"]))
+        self.assertIn("on_demand", " ".join(bpc_manage["requirements"]))
+        root = data["root"]
+        self.assertEqual(root["version"], "0.3.0")
+        self.assertEqual(root["entry"], "codync-diy")
+        self.assertEqual(root["module"], "ops/codync-diy.py")
+        self.assertIsInstance(root["requirements"], list)
+        self.assertTrue(root["requirements"])
 
     def test_registry_and_compatibility_agree(self):
         registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
@@ -152,16 +187,29 @@ class SchemaTests(unittest.TestCase):
             )
             self.assertEqual(compat["modules"][module_id]["path"], module["path"])
             self.assertEqual(module["tested_hosts"], expected_hosts)
+        self.assertEqual(compat["root"]["version"], registry["root"]["version"])
+        self.assertEqual(compat["root"]["entry"], registry["root"]["entry"])
+        self.assertEqual(compat["root"]["module"], registry["root"]["module"])
 
     def test_extension_paths_exist(self):
         self.assertTrue(OUTREACH_DIR.is_dir())
         self.assertTrue(BLACKBOARD_DIR.is_dir())
+        self.assertTrue(BPC_MANAGE_DIR.is_dir())
         self.assertTrue(
             (OUTREACH_DIR / "ops" / "install-codync-outreach-mcp.sh").is_file()
         )
         self.assertTrue((OUTREACH_DIR / "USAGE.md").is_file())
         self.assertTrue((BLACKBOARD_DIR / "core" / "board.py").is_file())
-        for extension in (OUTREACH_DIR, BLACKBOARD_DIR):
+        self.assertTrue(
+            (BPC_MANAGE_DIR / "scripts" / "bpc_manage.py").is_file()
+        )
+        self.assertTrue((BPC_MANAGE_DIR / "SPEC.md").is_file())
+        self.assertTrue((BPC_MANAGE_DIR / "README.md").is_file())
+        self.assertTrue((BLACKBOARD_DIR / "core" / "team_bindings.py").is_file())
+        self.assertTrue(ROOT_CLI.is_file())
+        self.assertTrue(os.access(ROOT_CLI, os.X_OK))
+        self.assertTrue(ROOT_SCRIPT.is_file())
+        for extension in (OUTREACH_DIR, BLACKBOARD_DIR, BPC_MANAGE_DIR):
             self.assertEqual(list(extension.rglob(".git")), [])
 
     def test_no_gitmodules_or_gitlinks(self):
@@ -628,3 +676,406 @@ class RepositoryHygieneTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- root codync-diy sync/check integration -------------------------------
+
+import hashlib
+import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT_CLI = ROOT / "codync-diy"
+ROOT_SCRIPT = ROOT / "ops" / "codync-diy.py"
+
+
+def sha256_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def create_host_db(db_path, cwd=None):
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    config = {
+        "name": "Example Worker",
+        "description": "previous compiled instructions",
+        "cwd": str(cwd) if cwd else "",
+    }
+    connection = sqlite3.connect(str(db_path))
+    try:
+        connection.execute(
+            "create table bots (id text primary key, deleted integer default 0, config text)"
+        )
+        connection.execute(
+            "create table entries (seq integer primary key, bot_id text, kind text, "
+            "turn integer, created_at text, data text)"
+        )
+        connection.execute("create table kv (k text primary key, v text)")
+        connection.execute(
+            "insert into bots (id, deleted, config) values (?, 0, ?)",
+            ("example-worker-code", json.dumps(config)),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+class MockHostServer:
+    """Offline mock of the Codync local API used by outreach/bpc.manage."""
+
+    def __init__(self, db_path, fail_update=False, fail_preflight=False):
+        self.db_path = Path(db_path)
+        self.fail_update = fail_update
+        self.fail_preflight = fail_preflight
+        self.calls = []
+        self.auth_headers = []
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send(self, status, payload):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body_raw = self.rfile.read(length).decode("utf-8")
+                try:
+                    body = json.loads(body_raw) if body_raw else {}
+                except ValueError:
+                    body = {}
+                owner.calls.append((self.path, body))
+                owner.auth_headers.append(self.headers.get("Authorization", ""))
+                if self.path == "/api/history":
+                    if owner.fail_preflight:
+                        self._send(500, {"error": "simulated failure"})
+                        return
+                    self._send(200, {"messages": []})
+                    return
+                if self.path == "/api/chatCall":
+                    if owner.fail_preflight:
+                        self._send(500, {"error": "simulated failure"})
+                        return
+                    self._send(200, {"tasks": []})
+                    return
+                if self.path == "/api/updateBot":
+                    if owner.fail_update:
+                        self._send(500, {"error": "simulated failure"})
+                        return
+                    bot_id = body.get("id")
+                    description = body.get("description", "")
+                    connection = sqlite3.connect(str(owner.db_path))
+                    try:
+                        row = connection.execute(
+                            "select config from bots where id = ?", (bot_id,)
+                        ).fetchone()
+                        if row is None:
+                            self._send(404, {"error": "unknown bot"})
+                            return
+                        config = json.loads(row[0]) if row[0] else {}
+                        config["description"] = description
+                        connection.execute(
+                            "update bots set config = ? where id = ?",
+                            (json.dumps(config), bot_id),
+                        )
+                        connection.commit()
+                    finally:
+                        connection.close()
+                    self._send(200, {"ok": True})
+                    return
+                self._send(404, {"error": "unknown method"})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class RootCliTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(prefix="codync-diy-root-")
+        self.addCleanup(td.cleanup)
+        self.base = Path(td.name)
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.diy = self.home / "diy"
+        self.manifests = self.diy / "manifests"
+        self.manifests.mkdir(parents=True)
+        examples = BPC_MANAGE_DIR / "examples"
+        shutil.copytree(examples / "on_demand", self.diy / "on_demand")
+        shutil.copytree(examples / "shared", self.diy / "shared")
+        profile = json.loads((ROOT / "schemas" / "examples" / "team_profile.example.json").read_text(encoding="utf-8"))
+        profile["outreach"] = {
+            "briefing_mode": "cooldown",
+            "allow_cross_group_reach": True,
+            "brief_quota_without_boss": 5,
+            "strict_workorder": True,
+        }
+        self.profile_path = self.diy / "team_profile.json"
+        self.profile_path.write_text(
+            json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        manifest = json.loads((examples / "manifest.example.json").read_text(encoding="utf-8"))
+        self.manifest_path = self.manifests / "example-worker.json"
+        self.manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        self.cwd = self.home / "bots" / "example-worker-code" / "workspace"
+        self.token = "test-token-9f3a8c1b7d6e5f4a"
+        (self.home / "token").write_text(self.token + "\n", encoding="utf-8")
+        self.db_path = self.home / "codync.db"
+        create_host_db(self.db_path, cwd=self.cwd)
+        self.env = os.environ.copy()
+        self.env["CODYNC_HOME"] = str(self.home)
+        self.env.pop("CODYNC_PORT", None)
+
+    def run_cli(self, args, extra_env=None, direct=False):
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        if direct:
+            cmd = [str(ROOT_CLI)] + args
+        else:
+            cmd = [sys.executable, str(ROOT_SCRIPT)] + args
+        return subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
+    def sync_args(self, *extra):
+        return [
+            "sync",
+            "--codync-home",
+            str(self.home),
+            "--profile",
+            str(self.profile_path),
+            "--manifests-dir",
+            str(self.manifests),
+            "--local-root",
+            str(self.diy),
+        ] + list(extra)
+
+    def check_args(self):
+        return [
+            "check",
+            "--codync-home",
+            str(self.home),
+            "--profile",
+            str(self.profile_path),
+            "--manifests-dir",
+            str(self.manifests),
+            "--local-root",
+            str(self.diy),
+        ]
+
+    def assert_no_leak(self, text):
+        self.assertNotIn(self.token, text)
+        self.assertNotIn(str(self.home), text)
+        self.assertNotIn(str(self.base), text)
+
+    def test_cli_help_version_and_usage_exit_code(self):
+        version = self.run_cli(["--version"], direct=True)
+        self.assertEqual(version.returncode, 0, version.stderr)
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.3.0")
+        help_proc = self.run_cli(["--help"])
+        self.assertEqual(help_proc.returncode, 0)
+        self.assertIn("sync", help_proc.stdout)
+        self.assertIn("check", help_proc.stdout)
+        bad = self.run_cli(["unknown-command"])
+        self.assertEqual(bad.returncode, 2)
+        no_cmd = self.run_cli([])
+        self.assertEqual(no_cmd.returncode, 2)
+
+    def test_sync_projects_three_surfaces_backs_up_outreach_and_installs_on_demand(self):
+        policy_path = self.home / "outreach" / "group_policy.json"
+        policy_path.parent.mkdir(parents=True)
+        old_policy = {
+            "version": 1,
+            "defaults": {
+                "strict_workorder": False,
+                "custom_default": "keep-me",
+                "briefing_mode": "dri",
+            },
+            "groups": {"example-group": {"briefing_mode": "cooldown", "chief": "example-chief"}},
+            "custom_top": {"unchanged": True},
+        }
+        old_bytes = (json.dumps(old_policy, indent=2) + "\n").encode("utf-8")
+        policy_path.write_bytes(old_bytes)
+
+        proc = self.run_cli(self.sync_args())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        data = json.loads(policy_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["defaults"]["briefing_mode"], "cooldown")
+        self.assertEqual(data["defaults"]["allow_cross_group_reach"], True)
+        self.assertEqual(data["defaults"]["brief_quota_without_boss"], 5)
+        self.assertEqual(data["defaults"]["strict_workorder"], True)
+        self.assertEqual(data["defaults"]["custom_default"], "keep-me")
+        self.assertEqual(data["groups"], old_policy["groups"])
+        self.assertEqual(data["custom_top"], {"unchanged": True})
+        backups = list(policy_path.parent.glob("group_policy.json.bak.*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), old_bytes)
+        self.assertIn(f"backup={backups[0].name}", proc.stdout)
+
+        bindings = json.loads(
+            (self.home / "blackboard" / "team_bindings.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(bindings["schema"], "codync-diy/blackboard-bindings/v1")
+        self.assertEqual(
+            bindings["members"]["example-admin"]["blackboard_roles"], ["coordinator"]
+        )
+        self.assertEqual(
+            bindings["members"]["example-worker-code"]["blackboard_roles"], ["developer"]
+        )
+        self.assertEqual(
+            bindings["members"]["example-lens-verdict"]["blackboard_roles"], ["verifier"]
+        )
+        self.assertEqual(
+            bindings["members"]["example-worker-design"]["capabilities"],
+            ["worker:design", "lens:direct_patch"],
+        )
+        self.assertEqual(
+            bindings["organization"], {"id": "example-org", "name": "Example Organization"}
+        )
+
+        installed = self.cwd / "bpc.manage" / "on_demand" / "deep-review.md"
+        self.assertTrue(installed.is_file())
+        source = self.diy / "on_demand" / "deep-review.md"
+        self.assertEqual(installed.read_bytes(), source.read_bytes())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o444)
+
+        state_path = self.home / "diy" / "projections.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["schema"], "codync-diy/projections/v1")
+        self.assertEqual(state["profile_sha256"], sha256_file(self.profile_path))
+        self.assertEqual(state["outreach"]["previous_file_sha256"], hashlib.sha256(old_bytes).hexdigest())
+        self.assertEqual(state["outreach"]["file_sha256"], sha256_file(policy_path))
+        self.assertEqual(state["outreach"]["backup"], backups[0].name)
+        self.assertEqual(
+            state["blackboard"]["file_sha256"],
+            sha256_file(self.home / "blackboard" / "team_bindings.json"),
+        )
+        manifest_key = "example-worker.json"
+        self.assertEqual(
+            state["manifests"][manifest_key]["manifest_sha256"],
+            sha256_file(self.manifest_path),
+        )
+        self.assertRegex(state["manifests"][manifest_key]["compiled_sha256"], r"^[0-9a-f]{64}$")
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+        self.assert_no_leak(proc.stdout + proc.stderr)
+
+        rerun = self.run_cli(self.sync_args())
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertIn("changed=no", rerun.stdout)
+        self.assertEqual(
+            len(list(policy_path.parent.glob("group_policy.json.bak.*"))), 1
+        )
+
+    def test_sync_dry_run_writes_nothing_and_apply_uses_public_update_bot(self):
+        proc = self.run_cli(self.sync_args("--dry-run"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("dry-run", proc.stdout)
+        self.assertFalse((self.home / "outreach" / "group_policy.json").exists())
+        self.assertFalse((self.home / "blackboard" / "team_bindings.json").exists())
+        self.assertFalse((self.home / "diy" / "projections.json").exists())
+        self.assertFalse(self.cwd.exists())
+
+        mock = MockHostServer(self.db_path)
+        self.addCleanup(mock.close)
+        applied = self.run_cli(
+            self.sync_args("--apply"), extra_env={"CODYNC_PORT": str(mock.port)}
+        )
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assert_no_leak(applied.stdout + applied.stderr)
+        update_calls = [call for call in mock.calls if call[0] == "/api/updateBot"]
+        self.assertEqual(len(update_calls), 1)
+        self.assertEqual(update_calls[0][1]["id"], "example-worker-code")
+        self.assertTrue(all(header.startswith("Bearer ") for header in mock.auth_headers))
+        connection = sqlite3.connect(str(self.db_path))
+        try:
+            config = json.loads(
+                connection.execute(
+                    "select config from bots where id = 'example-worker-code'"
+                ).fetchone()[0]
+            )
+        finally:
+            connection.close()
+        self.assertIn("Example Organization", config["description"])
+        snapshots = list((self.home / "bpc.manage" / "state").rglob("*.json"))
+        self.assertTrue(snapshots)
+
+    def test_check_ok_and_detects_projection_and_install_drift(self):
+        mock = MockHostServer(self.db_path)
+        self.addCleanup(mock.close)
+        sync = self.run_cli(
+            self.sync_args("--apply"), extra_env={"CODYNC_PORT": str(mock.port)}
+        )
+        self.assertEqual(sync.returncode, 0, sync.stderr)
+
+        ok = self.run_cli(self.check_args(), extra_env={"CODYNC_PORT": str(mock.port)})
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("codync-diy check: ok", ok.stdout)
+        self.assertIn("[ok] profile:", ok.stdout)
+        self.assertIn("[ok] outreach-hash:", ok.stdout)
+        self.assertIn("[ok] blackboard-hash:", ok.stdout)
+        self.assertIn("[ok] bpc.manage:example-worker.json:", ok.stdout)
+        self.assertIn("[ok] check-live:example-worker.json:", ok.stdout)
+        self.assertIn("[ok] outreach-preflight:", ok.stdout)
+        self.assert_no_leak(ok.stdout + ok.stderr)
+
+        policy_path = self.home / "outreach" / "group_policy.json"
+        good_policy = policy_path.read_bytes()
+        data = json.loads(good_policy.decode("utf-8"))
+        data["defaults"]["strict_workorder"] = False
+        policy_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        drift = self.run_cli(self.check_args(), extra_env={"CODYNC_PORT": str(mock.port)})
+        self.assertEqual(drift.returncode, 1, drift.stdout + drift.stderr)
+        self.assertIn("[FAIL] outreach-hash:", drift.stdout)
+        self.assertIn("codync-diy check: failed", drift.stdout)
+        self.assert_no_leak(drift.stdout + drift.stderr)
+        policy_path.write_bytes(good_policy)
+
+        installed = self.cwd / "bpc.manage" / "on_demand" / "deep-review.md"
+        os.chmod(installed, 0o644)
+        installed.write_text("tampered\n", encoding="utf-8")
+        install_drift = self.run_cli(
+            self.check_args(), extra_env={"CODYNC_PORT": str(mock.port)}
+        )
+        self.assertEqual(install_drift.returncode, 1, install_drift.stdout)
+        self.assertIn("[FAIL] bpc.manage:example-worker.json:", install_drift.stdout)
+        os.chmod(installed, 0o644)
+        installed.write_bytes((self.diy / 'on_demand' / 'deep-review.md').read_bytes())
+        os.chmod(installed, 0o444)
+
+        fail_mock = MockHostServer(self.db_path, fail_preflight=True)
+        self.addCleanup(fail_mock.close)
+        preflight_fail = self.run_cli(
+            self.check_args(),
+            extra_env={"CODYNC_PORT": str(fail_mock.port)},
+        )
+        self.assertEqual(preflight_fail.returncode, 1)
+        self.assertIn("[FAIL] outreach-preflight:", preflight_fail.stdout)
+
+    def test_check_undecidable_without_projection_state(self):
+        mock = MockHostServer(self.db_path)
+        self.addCleanup(mock.close)
+        proc = self.run_cli(self.check_args(), extra_env={"CODYNC_PORT": str(mock.port)})
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("[UNDECIDABLE] state:", proc.stdout)
+        self.assertIn("codync-diy check: undecidable", proc.stdout)
+        self.assert_no_leak(proc.stdout + proc.stderr)

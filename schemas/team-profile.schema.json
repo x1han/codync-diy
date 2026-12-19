@@ -1,0 +1,442 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:codync-diy:schema:team-profile:v1",
+  "title": "codync-diy shared team profile",
+  "description": "Single shared organization profile (team_profile.json) consumed by bpc.manage, blackboard, outreach projection, and codync-diy sync/check. Supports the legacy role-slot shape (admin, optional lead, workers, lenses) or the member shape (governance_role plus multi-select capabilities/lens tags). Optional organization and companies[] declare the two-level organization/company structure; single-company users may keep only company. The optional blackboard block configures the collaboration runtime (primary group, lens scopes/direct-patch permissions, quiet terminal brief, transport policy) without introducing a second profile schema; it is optional for bpc.manage/outreach-only profiles, while the blackboard runtime requires it when loading a profile. Real names, handles, and identities live only in private deployment configuration, never in the public repository.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "company"
+  ],
+  "properties": {
+    "schema": {
+      "const": "bpc.manage/v1",
+      "description": "Schema identifier. Every bpc.manage/v1 document uses this exact string (additive optional fields keep legacy v1 documents valid)."
+    },
+    "company": {
+      "$ref": "#/$defs/company",
+      "description": "Active company identity (legacy single-company shape). Must match manifest.company."
+    },
+    "admin": {
+      "$ref": "#/$defs/roleEntry",
+      "description": "Legacy required admin role entry (or a member entry with governance_role admin when members is used)."
+    },
+    "lead": {
+      "$ref": "#/$defs/roleEntry",
+      "description": "Optional lead role entry (legacy slot or a member entry with governance_role lead). When absent the profile is still valid, but no lead bot can be compiled and a manifest with role 'lead' fails validation with exit 1."
+    },
+    "workers": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/slug"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/roleEntry"
+      },
+      "description": "Legacy worker mapping from worker bot key to role entry. A manifest with role 'worker' resolves team_profile.workers[manifest.id] first and may fall back to a matching member with a worker:* capability."
+    },
+    "lenses": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/slug"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/roleEntry"
+      },
+      "description": "Legacy lens mapping from lens key to role entry (may be an empty object). A manifest with role 'lens' resolves team_profile.lenses[manifest.id] first and may fall back to a matching member with a lens:* capability."
+    },
+    "organization": {
+      "$ref": "#/$defs/company",
+      "description": "Optional organization-level identity. Injected as {{organization.id}} and {{organization.name}}; defaults to the active company when absent."
+    },
+    "companies": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/company"
+      },
+      "description": "Optional multi-company list. When present it must include the active company (matching id and name) and company ids must be unique."
+    },
+    "members": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "#/$defs/slug"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/memberEntry"
+      },
+      "description": "Capability-based team members keyed by slug. Each entry declares governance_role (admin, lead, or member) and optional capabilities tags such as worker:code, lens:verdict_only, worker:design, lens:direct_patch."
+    },
+    "outreach": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional outreach policy fields managed by codync-diy sync and projected into $CODYNC_HOME/outreach/group_policy.json defaults. Unspecified keys keep the outreach built-in defaults.",
+      "properties": {
+        "briefing_mode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "chief": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "allow_cross_group_reach": {
+          "type": "boolean"
+        },
+        "brief_quota_without_boss": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "strict_workorder": {
+          "type": "boolean"
+        },
+        "brief_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "closing_hint_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "closing_nudge_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        }
+      }
+    },
+    "blackboard": {
+      "$ref": "#/$defs/blackboard",
+      "description": "Optional collaboration runtime configuration consumed by blackboard from the same shared profile."
+    }
+  },
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,47}$",
+      "description": "Lowercase ASCII identifier: letters, digits, and hyphens; starts with a letter or digit; 2-48 characters."
+    },
+    "roleEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "title",
+        "identity_anchor"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name injected as {{bot.name}}."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Role title injected as {{role.title}}."
+        },
+        "identity_anchor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Identity Anchor text injected as {{identity.anchor}} into the locked identity-anchor section of the compiled standing instructions."
+        },
+        "interaction_mode": {
+          "$ref": "#/$defs/interactionMode",
+          "description": "Optional interaction-mode defaults for this role entry. Manifest interaction_mode fields take precedence when present; schema defaults apply otherwise."
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Optional private-deployment note; not injected into standing instructions."
+        },
+        "governance_role": {
+          "type": "string",
+          "enum": [
+            "admin",
+            "lead",
+            "member"
+          ],
+          "description": "Governance role (admin, lead, member). Inferred from the legacy slot when omitted; required in members entries."
+        },
+        "capabilities": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(worker|lens):[a-z0-9][a-z0-9_-]{0,47}$"
+          },
+          "description": "Multi-select capability and lens tags, for example worker:code, worker:design, lens:verdict_only, lens:direct_patch. Injected as {{bot.capabilities}}."
+        },
+        "company": {
+          "$ref": "#/$defs/slug",
+          "description": "Optional company id this role entry belongs to. Must be declared by company/companies and match manifest.company."
+        }
+      }
+    },
+    "interactionMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Explicit interaction-mode configuration. Mode names are 'x-as-a-service', 'collaboration' (time-boxed), and 'facilitating'. The mix percentages must sum to 100; the compiler checks this and fails with exit 1 when it does not.",
+      "properties": {
+        "default": {
+          "type": "string",
+          "enum": [
+            "x-as-a-service",
+            "collaboration",
+            "facilitating"
+          ],
+          "default": "x-as-a-service",
+          "description": "Default interaction mode for most turns."
+        },
+        "mix": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {
+            "x_as_a_service": 80,
+            "collaboration": 15,
+            "facilitating": 5
+          },
+          "properties": {
+            "x_as_a_service": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 80
+            },
+            "collaboration": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 15
+            },
+            "facilitating": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 5
+            }
+          },
+          "description": "Target mode mix in percent: x-as-a-service default about 80%, time-boxed collaboration about 15%, facilitating about 5%. Sum must be 100."
+        }
+      }
+    },
+    "company": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug",
+          "description": "Company profile key referenced by manifest.company."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Display name injected as {{company.name}}."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Optional private-deployment note; not injected into standing instructions."
+        }
+      }
+    },
+    "memberEntry": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/roleEntry"
+        },
+        {
+          "required": [
+            "governance_role"
+          ]
+        }
+      ],
+      "description": "Member role entry requiring governance_role; capabilities are optional for admin/lead and select the template for member."
+    },
+    "globPattern": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500,
+      "pattern": "^(?![A-Za-z]:)(?!/)(?!.*\\\\)(?!.*(?:^|/)(?:\\.|\\.\\.)(?:/|$))(?!.*//)(?!.*/$)(?!.*\\x00).+$"
+    },
+    "repoPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "pattern": "^(?![A-Za-z]:)(?!/)(?!.*\\\\)(?!.*(?:^|/)(?:\\.|\\.\\.)(?:/|$))(?!.*//)(?!.*/$)(?!.*\\x00).+$"
+    },
+    "globList": {
+      "type": "array",
+      "maxItems": 128,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/globPattern"
+      }
+    },
+    "blackboardLens": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bot",
+        "scope_globs",
+        "allowed_patch_globs"
+      ],
+      "properties": {
+        "bot": {
+          "$ref": "#/$defs/slug",
+          "description": "Physical bot/member key that executes this lens."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "VERDICT_ONLY",
+            "DIRECT_PATCH"
+          ],
+          "description": "Optional; derived from the bot lens capability tag (lens:verdict_only or lens:direct_patch) when omitted."
+        },
+        "scope_globs": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/globList"
+            },
+            {
+              "minItems": 1
+            }
+          ]
+        },
+        "allowed_patch_globs": {
+          "$ref": "#/$defs/globList"
+        },
+        "rubric_path": {
+          "$ref": "#/$defs/repoPath"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "VERDICT_ONLY"
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "allowed_patch_globs": {
+                "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "DIRECT_PATCH"
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "allowed_patch_globs": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "blackboard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "primary_group",
+        "quiet_when_human_away",
+        "terminal_brief_max_chars",
+        "lenses",
+        "transport"
+      ],
+      "properties": {
+        "primary_group": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "\\S"
+        },
+        "quiet_when_human_away": {
+          "type": "boolean"
+        },
+        "terminal_brief_max_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 150
+        },
+        "lenses": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 32,
+          "propertyNames": {
+            "$ref": "#/$defs/slug"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/blackboardLens"
+          }
+        },
+        "transport": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "allow_message_bot_for_formal_deliverables",
+            "allow_brief_in_pair_groups"
+          ],
+          "properties": {
+            "allow_message_bot_for_formal_deliverables": {
+              "const": false
+            },
+            "allow_brief_in_pair_groups": {
+              "const": false
+            }
+          }
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "admin",
+        "workers",
+        "lenses"
+      ]
+    },
+    {
+      "required": [
+        "members"
+      ]
+    }
+  ]
+}

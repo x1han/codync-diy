@@ -5,6 +5,118 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.4.0 — unreleased
+
+- Root integration (`codync-diy` executable + `ops/codync-diy.py`, version 0.3.0):
+  - Added `codync-diy sync`: validates `team_profile.json` via
+    `bpc.manage validate-profile`, drives `install-on-demand`, optionally `apply`,
+    projects `$CODYNC_HOME/outreach/group_policy.json` (managed fields only,
+    preserving unrelated fields/groups, with timestamped backup and recorded
+    hashes), projects `$CODYNC_HOME/blackboard/team_bindings.json`, and records
+    hashes in `$CODYNC_HOME/diy/projections.json`; supports `--dry-run`.
+  - Added `codync-diy check`: chains outreach `--preflight`, `bpc.manage
+    validate`/`check-live`, `validate-profile`, and profile/projection hash and
+    managed-field consistency checks; exit codes 0/1/2; output redacts tokens
+    and host absolute paths.
+  - All sync/check paths are thin subprocess calls (no cross-extension Python
+    import) and are covered by offline tests with a temp `CODYNC_HOME`, temp
+    SQLite, and mock HTTP host.
+- `bpc.manage` 0.2.0:
+  - Added `install-on-demand` and read-only `on_demand` installation to
+    `<install-root>/bpc.manage/on_demand/<id>.md` (mode 0444) with deterministic
+    install-root resolution (`--install-root` > manifest
+    `on_demand_install_root` > host bot `config.cwd` > `$CODYNC_HOME/bots/<id>/workspace`),
+    symlink/escape/public-repo refusals, and source/target hash verification in
+    compiled commands; compiled `on_demand` pointers now print real readable
+    paths instead of dangling `local:`/`builtin:` symbolic pointers.
+  - Added `rollback --snapshot FILE [--dry-run] [--codync-home] [--state-dir]`
+    consuming `bpc.manage/rollback/v1` snapshots: validates snapshot schema and
+    hashes, writes a new pre-restore snapshot, restores only via host
+    `POST /api/updateBot`, and verifies readback hash; failures never partially
+    write the description and errors carry the new snapshot path.
+  - Added optional `validate-profile` command and compile option `--install-root`.
+  - Team profile Schema upgrade (backward-compatible `bpc.manage/v1` addition):
+    optional `organization`, `companies[]` (two-level org model with active
+    company match), `members` with `governance_role ∈ {admin, lead, member}`
+    and multi-select `capabilities` tags (`worker:*` / `lens:*`), optional
+    `outreach` projection block; legacy `admin`/`workers`/`lenses` profiles
+    remain valid. Manifest `role` gains `member` (may have empty `includes`,
+    auto-prepends a default role template), plus optional `policy` fragment and
+    `on_demand_install_root`; `on_demand` id duplicates rejected. Default budget
+    `warn_chars` raised to 2600 (`max_chars` remains 3800).
+  - Added locked Chinese policy fragment replacement: manifest `policy` must
+    reference a locked whole fragment and replaces built-in English
+    `hard-red-lines` section; added `examples/shared/policy.md`,
+    `examples/on_demand/deep-review.md`, and
+    `schemas/examples/team_profile.legacy.example.json`; updated schemas, templates,
+    examples, README, and SPEC.
+  - Expanded offline unit tests (72 cases) and mutation harness seeds (30/30
+    caught) for on_demand install/security, rollback, schema upgrade, policy
+    replacement, and budget defaults.
+- `blackboard` 0.2.0:
+  - Added read-only `core/team_bindings.py` loader for
+    `$CODYNC_HOME/blackboard/team_bindings.json` (schema
+    `codync-diy/blackboard-bindings/v1`) and `tests/test_team_bindings.py`;
+    existing blackboard APIs and files are unchanged.
+- Implemented the `extensions/bpc.manage` compiler: stdlib-only
+  `scripts/bpc_manage.py` with `validate`, `build`, `diff`, `check-live`, and
+  `apply`; deterministic rendering, locked-section/override rules, variable
+  whitelist fail-closed checks, 3800-character hard cap, controlled rejection
+  of symlink-loop paths and non-UTF-8-encodable JSON strings, and read-only
+  live drift checks. `apply` writes only through host `updateBot`, saves a
+  local rollback snapshot before writing, and verifies the stored hash on
+  readback.
+- Added offline unittest suite and mutation harness under
+  `extensions/bpc.manage/tests/`; registered `bpc.manage` in `registry.json`
+  and `compatibility.json`; added a `bpc.manage` test step to the existing CI
+  test job and a separate mutation job, and updated root README/tests.
+
+- Bumped the bundled `blackboard` component to v0.4.0 with the generalized
+  collaboration layer:
+  - One shared Team Profile Schema at repository root
+    `schemas/team-profile.schema.json` (`bpc.manage/v1`) and shared examples
+    under `schemas/examples/`; consumed by `bpc.manage`, `blackboard` (its
+    optional `blackboard` block), and root `codync-diy sync/check`. No
+    duplicate second profile Schema exists in any extension directory.
+  - Strict team-profile validation, runtime normalization, globally unique
+    role/member identifiers (a physical bot may hold multiple roles such as
+    worker + lens), and commander-first authorization: whenever `control` is
+    supplied, every task-level lead action including `terminal_brief`
+    hard-checks `actor_id == control["commander_id"]`; only admin emergency
+    control-plane actions (`force_cancel` / `emergency_supersede`) are exempt.
+  - Per-task collaboration control (`control.json` + hash-chained
+    `control-history.jsonl`), commander handoff, supersede/cancel fence,
+    process-tree tracking/cleanup, and board/control terminal-state mirroring.
+  - Lens review bundles, deterministic review sandboxes and direct-patch
+    worktree application with boundary/frozen checks, runtime self-review
+    guards (`lens session_id != producer_session_id`, lens bot != artifact
+    producer), explicit `merge_patch_back` (clean worktree check + ff-only, no
+    implicit `reset --hard`/`clean`) and `gc_patch_branches` with
+    `core/patch_maintenance.py` CLI, plus `ARTIFACT_REVISED` history events and
+    `history-event.schema.json` 1.1.0.
+  - Optional Spec `gate_git_metadata` (default `false`): default gate sandbox
+    has no `.git`; when true only a fresh single-commit synthetic `.git` over
+    the snapshot tree is created (no host history, remotes, or blackboard
+    paths; host `.git` is never mounted).
+  - `HighSpeedRunner` with developer feedback, phase-based crash recovery,
+    at-most-once terminal notification using profile brief limits, quiet
+    `boss_active` behavior (still exactly one terminal brief on
+    `DONE`/`BLOCKED_FOR_HUMAN`), `DONE` `final_artifact` refs, and opt-in
+    `auto_merge_back` + `merge_back_target`; CLI adapter lens role, process
+    tracker, and durable notification dedupe.
+- Updated blackboard README/CHANGELOG/spec (including controlled-task read
+  purity while legacy no-control parent tasks keep compatibility),
+  compatibility requirements, and root tests for the new version.
+  `extensions/outreach` and `codync-host` were not changed.
+
+## 0.3.0 — 2026-12-19
+
+- Renamed extension directories to remove numeric prefixes:
+  `extensions/01-outreach` → `extensions/outreach` and
+  `extensions/02-blackboard` → `extensions/blackboard`.
+- Updated paths in `registry.json`, `compatibility.json`, README, installer,
+  CI workflow, and tests to match the new directory names.
+
 ## 0.2.0 — 2026-12-18
 
 - Consolidated both components into one self-contained monorepo:

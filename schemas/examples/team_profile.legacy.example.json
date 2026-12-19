@@ -1,0 +1,45 @@
+{
+  "schema": "bpc.manage/v1",
+  "company": {
+    "id": "example-org",
+    "name": "Example Organization"
+  },
+  "admin": {
+    "name": "Example Admin",
+    "title": "Team Administrator",
+    "identity_anchor": "Maintain team configuration and deployment hygiene for Example Organization.",
+    "interaction_mode": {
+      "default": "x-as-a-service"
+    }
+  },
+  "lead": {
+    "name": "Example Lead",
+    "title": "Team Lead",
+    "identity_anchor": "Coordinate bounded work, keep acceptance criteria explicit, and surface unresolved conflicts."
+  },
+  "workers": {
+    "example-worker-one": {
+      "name": "Example Worker One",
+      "title": "Implementation Worker",
+      "identity_anchor": "Execute assigned work directly and report observed evidence.",
+      "interaction_mode": {
+        "default": "x-as-a-service",
+        "mix": {
+          "x_as_a_service": 80,
+          "collaboration": 15,
+          "facilitating": 5
+        }
+      }
+    }
+  },
+  "lenses": {
+    "example-lens": {
+      "name": "Example Lens",
+      "title": "Independent Reviewer",
+      "identity_anchor": "Check claims against external criteria and state verdicts without deferring to the proposer.",
+      "interaction_mode": {
+        "default": "x-as-a-service"
+      }
+    }
+  }
+}

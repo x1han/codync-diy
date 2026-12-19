@@ -48,6 +48,7 @@ HISTORY_EVENTS = (
     "SPEC_UPDATED",
     "DISPATCH",
     "SUBMIT_ARTIFACT",
+    "ARTIFACT_REVISED",
     "GATE_PASS",
     "GATE_FAIL",
     "GATE_UNDECIDABLE",
@@ -249,6 +250,8 @@ def normalize_spec(spec: dict) -> dict:
     out = copy.deepcopy(_require_dict(spec, "spec"))
     if "max_failed_rounds" not in out:
         out["max_failed_rounds"] = 2
+    if "gate_git_metadata" not in out:
+        out["gate_git_metadata"] = False
     commands = out.get("acceptance_commands")
     if isinstance(commands, list):
         for command in commands:
@@ -278,6 +281,7 @@ def validate_spec(spec: Any) -> dict:
             "max_failed_rounds",
             "parent_task_id",
             "child_task_ids",
+            "gate_git_metadata",
         ),
     )
     if spec["schema_version"] != SPEC_SCHEMA_VERSION:
@@ -366,6 +370,8 @@ def validate_spec(spec: Any) -> dict:
 
     if "max_failed_rounds" in spec:
         _valid_int(spec["max_failed_rounds"], "spec.max_failed_rounds", 1, 10)
+    if "gate_git_metadata" in spec and not isinstance(spec["gate_git_metadata"], bool):
+        _fail("spec.gate_git_metadata", "must be a boolean")
 
     has_parent = "parent_task_id" in spec
     has_children = "child_task_ids" in spec

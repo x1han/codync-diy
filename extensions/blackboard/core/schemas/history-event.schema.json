@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:agent-blackboard:schema:history-event:1.0.0",
+  "$id": "urn:agent-blackboard:schema:history-event:1.1.0",
   "title": "Board History Event",
   "description": "One line of tasks/<task_id>/history.jsonl, the sole authoritative append-only log. Each event embeds the post-transition state snapshot and a SHA-256 hash chain (prev_hash -> entry_hash).",
   "type": "object",
@@ -29,6 +29,7 @@
         "SPEC_UPDATED",
         "DISPATCH",
         "SUBMIT_ARTIFACT",
+        "ARTIFACT_REVISED",
         "GATE_PASS",
         "GATE_FAIL",
         "GATE_UNDECIDABLE",

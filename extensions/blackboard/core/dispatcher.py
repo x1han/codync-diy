@@ -216,10 +216,14 @@ class Dispatcher:
         state = self.board.get_task(task_id)
         steps = 0
         while True:
+            if self.board.is_task_cancelled(task_id):
+                return state
             steps += 1
             if steps > self.max_steps:
                 raise BoardError(f"max_steps exceeded while driving {task_id}")
             current = state["state"]
+            if current not in TERMINAL_STATES and self.board.is_task_cancelled(task_id):
+                return self.board.get_task(task_id)
             if current == "SPEC_READY":
                 state = self.board.dispatch(task_id)
                 continue

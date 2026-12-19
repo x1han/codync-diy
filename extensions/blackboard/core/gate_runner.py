@@ -82,9 +82,16 @@ def _compact(s: str, limit: int) -> str:
 class GateRunner:
     """Run baseline, frozen-boundary, and acceptance checks in a clean archive tree."""
 
-    def __init__(self, board: Any, now: Callable[[], str] | str | None = None) -> None:
+    def __init__(
+        self,
+        board: Any,
+        now: Callable[[], str] | str | None = None,
+        *,
+        actor_id: str | None = None,
+    ) -> None:
         self.board = board
         self._now_value = now
+        self.actor_id = actor_id
 
     def _now(self) -> str:
         if self._now_value is None:
@@ -173,7 +180,14 @@ class GateRunner:
             )
         return actual
 
-    def _materialize(self, repo_root: str, commit_sha: str, work_root: Path) -> Path:
+    def _materialize(
+        self,
+        repo_root: str,
+        commit_sha: str,
+        work_root: Path,
+        *,
+        git_metadata: bool = False,
+    ) -> Path:
         worktree = work_root / "worktree"
         worktree.mkdir(parents=True, exist_ok=True)
         archive = self._git(Path(repo_root), ["archive", "--format=tar", commit_sha])
@@ -187,7 +201,63 @@ class GateRunner:
                 tar.extractall(path=str(worktree), filter="data")
             except TypeError:  # pragma: no cover - older Python
                 tar.extractall(path=str(worktree))
+        if git_metadata:
+            self._init_synthetic_git(worktree)
         return worktree
+
+    @staticmethod
+    def _init_synthetic_git(worktree: Path) -> None:
+        """Create a fresh single-commit .git for the snapshot tree only.
+
+        Never mounts or copies the host repository's real .git: no history,
+        remotes, hooks, or blackboard paths are inherited.
+        """
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LANG": "C.UTF-8",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "agent-blackboard-gate",
+            "GIT_AUTHOR_EMAIL": "agent-blackboard-gate@example.invalid",
+            "GIT_COMMITTER_NAME": "agent-blackboard-gate",
+            "GIT_COMMITTER_EMAIL": "agent-blackboard-gate@example.invalid",
+        }
+
+        def git(*args: str) -> None:
+            proc = subprocess.run(
+                ["git", "-C", str(worktree), *args],
+                capture_output=True,
+                env=env,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    "synthetic gate git failed: "
+                    + proc.stderr.decode("utf-8", errors="replace").strip()
+                )
+
+        git("init", "-q")
+        # Force-add every snapshot file so files matched by the snapshot's
+        # .gitignore but present in the archived tree are still represented.
+        git("add", "-A", "-f")
+        git(
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-verify",
+            "-q",
+            "-m",
+            "synthetic snapshot",
+        )
+        count = subprocess.run(
+            ["git", "-C", str(worktree), "rev-list", "--count", "HEAD"],
+            capture_output=True,
+            env=env,
+        )
+        if count.returncode != 0 or count.stdout.strip() != b"1":
+            raise RuntimeError("synthetic gate git must contain exactly one commit")
 
     def _frozen_hits(
         self, patterns: list[str], actual_changes: list[tuple[str, str, str | None]]
@@ -342,7 +412,8 @@ class GateRunner:
             }
         return check
 
-    def run(self, task_id: str) -> dict:
+    def run(self, task_id: str, *, actor_id: str | None = None) -> dict:
+        record_actor = actor_id if actor_id is not None else self.actor_id
         state = self.board.get_task(task_id)
         if state["state"] != "GATE_CHECKING":
             raise InvalidTransition(
@@ -404,13 +475,20 @@ class GateRunner:
                     }
                 ]
                 verdict = _build_verdict(exc.exit_code, exc.reason, checks)
-                return self.board.record_verdict(task_id, verdict, now=now_str)
+                return self.board.record_verdict(
+                    task_id, verdict, now=now_str, actor_id=record_actor
+                )
 
             try:
                 work_root = Path(tempfile.mkdtemp(prefix="agent-blackboard-gate-"))
                 home_dir = work_root / "home"
                 home_dir.mkdir(parents=True, exist_ok=True)
-                worktree = self._materialize(repo_root, commit_sha, work_root)
+                worktree = self._materialize(
+                    repo_root,
+                    commit_sha,
+                    work_root,
+                    git_metadata=bool(spec.get("gate_git_metadata", False)),
+                )
             except Exception as exc:
                 reason = f"failed to materialize clean worktree: {exc}"
                 checks = [
@@ -421,7 +499,9 @@ class GateRunner:
                     }
                 ]
                 verdict = _build_verdict(2, reason, checks)
-                return self.board.record_verdict(task_id, verdict, now=now_str)
+                return self.board.record_verdict(
+                    task_id, verdict, now=now_str, actor_id=record_actor
+                )
 
             patterns = list(spec["frozen_boundaries"]["paths"])
             hits = self._frozen_hits(patterns, actual_changes)
@@ -439,7 +519,9 @@ class GateRunner:
                     }
                 ]
                 verdict = _build_verdict(1, reason, checks)
-                return self.board.record_verdict(task_id, verdict, now=now_str)
+                return self.board.record_verdict(
+                    task_id, verdict, now=now_str, actor_id=record_actor
+                )
 
             checks: list[dict] = []
             top_exit = 0
@@ -467,7 +549,9 @@ class GateRunner:
                     f"all {len(spec['acceptance_commands'])} acceptance commands passed"
                 )
             verdict = _build_verdict(top_exit, top_reason, checks)
-            return self.board.record_verdict(task_id, verdict, now=now_str)
+            return self.board.record_verdict(
+                task_id, verdict, now=now_str, actor_id=record_actor
+            )
         finally:
             if work_root is not None:
                 shutil.rmtree(work_root, ignore_errors=True)

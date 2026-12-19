@@ -172,6 +172,11 @@
     "created_at": {
       "$ref": "#/$defs/timestamp",
       "description": "When the Spec was created. The board writes UTC RFC 3339 timestamps."
+    },
+    "gate_git_metadata": {
+      "type": "boolean",
+      "default": false,
+      "description": "Optional gate sandbox option. Default false keeps the git archive sandbox .git-free (option B). When true the gate runner initializes only a fresh single-commit synthetic .git containing the current snapshot tree, with no host history, remotes, or blackboard paths (option A). The host repository's real .git is never mounted."
     }
   },
   "allOf": [

@@ -33,7 +33,7 @@ jobs:
           # itself never contains a literal token; the scan covers the whole
           # repo including .github and only skips .git and __pycache__.
           pattern = base64.b64decode(
-              "c0FJdHVybnxkZXZhbXzlhrDnrrHkuInljLp8XGJFdmVcYnxcYklyZW5cYnxcYk9yZW5cYnxcYktzaVxifFxiRmllblxifFxiU2llblxifFxiQm9cYg=="
+              "c0FJdHVybnxkZXZhbXzlhrDnrrHkuInljLp8XGJFdmVcYnxcYklyZW5cYnxcYk9yZW5cYnxcYktzaVxifFxiRmllblxifFxiU2llblxifFxiQm9cYnxcYkFHRU5UU1wubWFuYWdlXGI="
           ).decode("utf-8")
           rx = re.compile(pattern)
           bad = []
@@ -118,6 +118,15 @@ jobs:
           print("text hygiene: clean")
           PY
 
+      - name: Root CLI smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x codync-diy
+          test -f ops/codync-diy.py
+          ./codync-diy --version
+          ./codync-diy --help >/dev/null
+
       - name: Run root tests
         shell: bash
         run: |
@@ -129,6 +138,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s extensions/blackboard/tests -v
+
+      - name: Run bpc.manage tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s extensions/bpc.manage/tests -v
 
       - name: Run outreach tests
         shell: bash
@@ -171,3 +186,17 @@ jobs:
         run: |
           set -euo pipefail
           python3 extensions/outreach/mutation-outreach.py
+
+  mutation-bpc-manage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run bpc.manage mutation harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 extensions/bpc.manage/tests/mutation-bpc-manage.py

@@ -1,14 +1,15 @@
-# `core/board.py` 状态机规格（v3）
+# `core/board.py` 状态机规格（v3 + v0.4.0 协作层）
 
-- **状态**：已批准并实现（MVP）
-- **日期**：2026-12-18（v3 增加单层父子任务、`CHILD_BLOCKED`、默认 board_root、至多一次通知与隔离信任声明，并实现全部领域模块）
-- **范围**：`agent-blackboard` MVP 的共享黑板、状态迁移、轮次与熔断、门禁/复验结果的确定性落盘、单层父子 fan-in 聚合。不包含 LLM 调用、网络调用、聊天平台 SDK；不依赖 `codync-outreach` 源码。
+- **状态**：已批准并实现（MVP + v0.4.0 广义协作层）
+- **日期**：2026-12-19（v0.4.0 在 v3 状态机之上增加团队 profile/治理、任务控制、取消 fence、`ARTIFACT_REVISED`、lens 审阅/直接补丁、高速协作 runner 与 phase 崩溃恢复；不改变既有六状态语义）
+- **范围**：`agent-blackboard` 的共享黑板、状态迁移、轮次与熔断、门禁/复验结果的确定性落盘、单层父子 fan-in 聚合，以及可选的广义协作控制层。不包含 LLM 调用、网络调用、聊天平台 SDK；不依赖 `codync-outreach` 源码。
 - **配套契约**：
   - `schema/spec.schema.json`（Spec，1.1.0）
   - `schema/artifact.schema.json`（Handoff Artifact，1.0.0）
   - `schema/verdict.schema.json`（Verdict，1.0.0）
+  - `schemas/team-profile.schema.json`（仓库根共享 Team Profile，`bpc.manage/v1`；由 `bpc.manage`、`blackboard` 与根投影共同消费的唯一 profile Schema）
   - `core/schemas/state.schema.json`（Task State，1.0.0）
-  - `core/schemas/history-event.schema.json`（History Event，1.0.0）
+  - `core/schemas/history-event.schema.json`（History Event，1.1.0，新增 `ARTIFACT_REVISED`）
 
 ---
 
@@ -48,8 +49,16 @@
 │       │   └── round-<NNN>/<artifact_id>.json
 │       ├── verdicts/
 │       │   └── round-<NNN>/<verdict_id>.json
-│       └── logs/
-│           └── round-<NNN>/<attempt_id>/<check_id>.log
+│       ├── logs/
+│       │   └── round-<NNN>/<attempt_id>/<check_id>.log
+│       ├── cancelled.json                 # 可选取消 fence（supersede/人工取消）
+│       ├── control.json                   # 可选协作控制面（存在 collab/marker.json 时必需）
+│       ├── control-history.jsonl          # 控制面哈希链事件
+│       ├── collab/
+│       │   ├── marker.json                # 控制面初始化标记（先于 control.json 写入）
+│       │   └── round-<NNN>/phase.json     # 高速协作 phase 状态（及 revised-artifact.json）
+│       ├── reviews/round-<NNN>/           # lens 输出与 bundle.json
+│       └── patches/round-<NNN>/           # 直接补丁文件
 └── locks/
     ├── _create.lock                       # 串行化 create_task 的 ID 预留/唯一性检查
     └── <task_id>.lock                     # 每任务独立文件锁（不跨任务持锁）
@@ -69,11 +78,12 @@
 
 | 对象 | Schema | 何时校验 | 关键不可变/一致性约束 |
 |---|---|---|---|
-| Spec | `schema/spec.schema.json`（1.1.0） | `create_task` / `update_spec` | `schema_version/task_id/workspace/created_at/parent_task_id/child_task_ids` 创建后不可改；首次 `DISPATCH` 时计算并记录 `spec_sha256`；之后哈希不匹配 `IntegrityError` |
+| Spec | `schema/spec.schema.json`（1.1.0） | `create_task` / `update_spec` | `schema_version/task_id/workspace/created_at/parent_task_id/child_task_ids` 创建后不可改；首次 `DISPATCH` 时计算并记录 `spec_sha256`；之后哈希不匹配 `IntegrityError`；可选 `gate_git_metadata` 布尔默认 `false`（门禁沙箱默认无 `.git`，`true` 时见 §6） |
 | Handoff / Artifact | `schema/artifact.schema.json`（1.0.0） | `submit_artifact` | `task_id` 匹配；`round` 等于当前轮次；`workspace.repo_root` 按 `os.path.abspath` 等于 Spec；`base_commit` 等于 Spec；`commit_sha != base_commit`；`artifact_id` 在 task 内唯一；`changed_files` 路径唯一且规范化 |
 | Verdict | `schema/verdict.schema.json`（1.0.0） | `record_verdict` | `task_id`、`artifact_id`、`round`、`attempt_id` 与当前待判决对象一致；`stage` 与当前状态匹配；`exit_code` 与 `result` 一致；`verdict_id` 在 task 内唯一；verify 必须带 `producer_session_id`；Gate/Verify 聚合一致性见 §3.4 |
 | State | `core/schemas/state.schema.json`（1.0.0） | 每次状态生成/加载 | 21 个字段全部必填，`schema_version="1.0.0"`；终态必须有 `finished_at` 与 `notification`，非终态三者为空 |
-| History Event | `core/schemas/history-event.schema.json`（1.0.0） | 每次追加/加载 | 内嵌迁移后完整 `state` 快照，哈希链 `prev_hash -> entry_hash` |
+| History Event | `core/schemas/history-event.schema.json`（1.1.0） | 每次追加/加载 | 内嵌迁移后完整 `state` 快照，哈希链 `prev_hash -> entry_hash`；含 `ARTIFACT_REVISED` |
+| Team Profile | `schemas/team-profile.schema.json`（`bpc.manage/v1`，仓库根共享层） | 加载/校验 | 单一份共享配置：`organization`/`company`/`companies[]`、`members`（`governance_role` + `capabilities`）或旧 `admin`/`lead`/`workers`/`lenses`；`blackboard` 块（`primary_group`、`quiet_when_human_away`、`terminal_brief_max_chars` 1..150、`lenses` 1..32、`transport` 两个开关必须为 `false`）；admin/lead 唯一、角色/成员标识符全局唯一；`VERDICT_ONLY` 的 `allowed_patch_globs` 必须为空、`DIRECT_PATCH` 必须非空；未知字段拒绝，JSON 重复键拒绝 |
 
 ### 3.1 ID 归属与唯一性
 
@@ -117,7 +127,7 @@
 State 字段（全部必填）：`schema_version`, `task_id`, `state`, `seq>=1`, `round>=0`, `failed_rounds>=0`, `max_failed_rounds`（1..10）, `spec_sha256`（可空）, `created_at`, `updated_at`, `round_started_at`（可空）, `active_attempt_id`（可空）, `active_artifact_id`（可空）, `active_artifact_sha256`（可空）, `last_verdict_id`（可空）, `last_verdict_sha256`（可空）, `finished_at`（可空）, `blocked_reason`（可空，1..4000）, `notification`（可空对象：`pending`, `event_id`, `state ∈ {DONE, BLOCKED_FOR_HUMAN}`, `created_at`）, `parent_task_id`（可空）, `child_task_ids`（id 数组，最多 32，唯一）。
 
 History Event 字段：`seq`, `event`, `from_state`（可空）, `to_state`, `round`, `failed_rounds`, `at`, `payload`（对象）, `state`（完整 State 快照，`$ref` state schema）, `prev_hash`, `entry_hash`。事件枚举：
-`CREATE, SPEC_UPDATED, DISPATCH, SUBMIT_ARTIFACT, GATE_PASS, GATE_FAIL, GATE_UNDECIDABLE, VERIFY_PASS, VERIFY_FAIL, VERIFY_UNDECIDABLE, ESCALATE, NOTIFY_ACK, CHILD_BLOCKED`。
+`CREATE, SPEC_UPDATED, DISPATCH, SUBMIT_ARTIFACT, ARTIFACT_REVISED, GATE_PASS, GATE_FAIL, GATE_UNDECIDABLE, VERIFY_PASS, VERIFY_FAIL, VERIFY_UNDECIDABLE, ESCALATE, NOTIFY_ACK, CHILD_BLOCKED`。
 
 ### 3.7 状态迁移中 `failed_rounds` 语义
 
@@ -152,6 +162,7 @@ SPEC_READY → IN_PROGRESS → GATE_CHECKING → VERIFYING → DONE
 | `SPEC_READY` | `SPEC_UPDATED` | 仅 `SPEC_READY`；不可变字段未改 | `SPEC_READY` | 管理事件；写 history（payload 含完整新 Spec + `spec_sha256`）；同步 `max_failed_rounds`；原子写 `spec.json`；`seq += 1` |
 | `SPEC_READY` | `DISPATCH` | Spec 可读；`spec_sha256` 为空或等于当前哈希；父任务：所有声明子任务存在且 `parent_task_id` 互相指向 | `IN_PROGRESS` | `round=1`；`spec_sha256=当前 Spec 哈希`；进入 `IN_PROGRESS`；重复 `dispatch` 在 `IN_PROGRESS` 返回当前 state（幂等） |
 | `IN_PROGRESS` | `SUBMIT_ARTIFACT` | Artifact 校验通过；`round == state.round`；`repo_root/base_commit` 匹配；父任务：所有子任务 `DONE` | `GATE_CHECKING` | 写 Artifact；设置 `active_artifact_*`；进入 `GATE_CHECKING` |
+| `VERIFYING` | `ARTIFACT_REVISED` | 仅 `VERIFYING`；新 Artifact 校验通过且与 Spec/轮次一致；父任务子任务规则满足；同 ID 同字节幂等 | `GATE_CHECKING` | 写修订 Artifact；`active_artifact_*` 指向新 artifact；`active_attempt_id=att-<task>-r<NNN>-regate<k>`；保留 `last_verdict_*`；清空终态字段；`failed_rounds` 不变；payload 含 `previous_artifact_id`、`artifact_id`、`attempt_id`、`round`、`reason` |
 | `GATE_CHECKING` | `GATE_PASS` | Gate Verdict 通过校验与聚合检查；`attempt_id`/`artifact_id`/`round` 匹配；`exit_code=0` | `VERIFYING` | 写 Verdict；`last_verdict_*`；**不重置** `failed_rounds`；进入 `VERIFYING` |
 | `GATE_CHECKING` | `GATE_FAIL` | Gate Verdict 通过；匹配；`exit_code=1` | `IN_PROGRESS` 或 `BLOCKED_FOR_HUMAN` | 写 Verdict；`last_verdict_*`；`failed_rounds += 1`；`decide()` 为 BLOCK → `BLOCKED_FOR_HUMAN`（`blocked_reason` 含 rounds/max/reason/verdict_id）；否则 `IN_PROGRESS` 且 `round += 1`、清 `active_artifact_*`、保留 `last_verdict` 指向失败 Verdict |
 | `GATE_CHECKING` | `GATE_UNDECIDABLE` | Gate Verdict 通过；匹配；`exit_code=2` | `BLOCKED_FOR_HUMAN` | 写 Verdict；`last_verdict_*`；`blocked_reason=verdict.reason`；`failed_rounds` 不增加 |
@@ -226,7 +237,7 @@ SPEC_READY → IN_PROGRESS → GATE_CHECKING → VERIFYING → DONE
    - `commit_sha != base_commit`；`base_commit` 是 `commit_sha` 祖先（`git merge-base --is-ancestor`）；Artifact `branch` 的 ref（不以前缀 `refs/` 开头则加 `refs/heads/`）可解析且包含 `commit_sha`；不满足 → 产物句柄错误 `exit_code=1` BLOCK；
    - 实际 diff 固定用 `git -C repo -c core.quotepath=false diff --name-status -z --find-renames base_commit commit_sha` 解析（`status\0path\0`，`R***\0old\0new\0`），得到的 `(path, change_type, old_path)` 元组排序后必须与 Artifact `changed_files` 完全一致；重复路径拒绝；不一致 → synthetic `baseline-integrity` `exit_code=1`；
    - 无法读取仓库对象/执行 git 失败/物化失败等基础设施错误 → synthetic `exit_code=2`。
-2. **干净工作树**：`git archive --format=tar commit_sha` 解包到临时目录（无 `.git`）；失败 → `baseline-integrity` `exit_code=2`；结束在 `finally` 中清理。
+2. **干净工作树**：`git archive --format=tar commit_sha` 解包到临时目录；默认无 `.git`（选项 B）。若 Spec 显式设置 `gate_git_metadata: true`，则只在该快照树中初始化一个全新的单提交合成 `.git`（选项 A）：仅含当前快照树（强制纳入快照树中即使被 `.gitignore` 匹配的文件），无宿主历史、无 remote、无 hooks、无黑板路径，且绝不挂载/复制宿主真实 `.git`；失败 → `baseline-integrity` `exit_code=2`；结束在 `finally` 中清理。
 3. **冻结边界（synthetic `frozen-boundaries`）**：对实际 diff 的每个路径（rename 同时检查 `old_path` 与 `path`；added/modified/deleted 检查对应路径）与 `Spec.frozen_boundaries.paths` 匹配；命中 → 唯一 synthetic check `frozen-boundaries` `exit_code=1`，`reason` 列出命中路径（有界），不执行验收命令。
    - **Glob 语义**：模式与路径均为规范化 POSIX 相对路径，大小写敏感；按 `/` 分段匹配，`**` 匹配零或多个段，段内 `*` 匹配任意非 `/` 字符，`?` 匹配单个非 `/` 字符，`[...]` 字符类（`fnmatchcase` 语义）；模式不得含绝对路径/盘符/`..`/反斜杠/未闭合字符类；要冻结整个目录写作 `dir/**`。非法模式 → `ValidationError`。
 4. **验收命令**：按 `Spec.acceptance_commands` 顺序，在干净工作树内以 Linux `/bin/sh -c <command>` 执行，cwd = `worktree/<cwd>`（解析后必须在工作树内，否则该 check `exit_code=2` UNDECIDABLE）；受控环境仅含 `PATH`、`LANG=C.UTF-8`、隔离临时 `HOME`、`AGENT_BLACKBOARD_TASK_ID`、`AGENT_BLACKBOARD_ROUND`、`AGENT_BLACKBOARD_ATTEMPT_ID`；超时按 `timeout_seconds`，用 `start_new_session=True` 启动并在超时时 `killpg(SIGKILL)`。
@@ -353,3 +364,81 @@ class Board:
 4. 两个无冲突子任务同仓库并行执行（断言重叠）→ fan-in merge → 父 Gate 0 → Verify 0 → `DONE`；子任务阻断 → 父任务 `CHILD_BLOCKED` → `BLOCKED_FOR_HUMAN`。
 
 额外确定性检查：非法迁移、Spec 更新与不可变字段、Spec 哈希篡改恢复、Artifact/Verdict 篡改、重复 ID 幂等与字节冲突、历史哈希链/撕裂尾恢复/中间损坏/state 领先、路径与 glob 逃逸拒绝、父子预留/缺失/未完成 guard、基线 diff 不一致、冻结边界 rename 双侧、退出码归一化、超时、Verdict 聚合一致性（含 log 路径逃逸）、Verify 重复 check、150 code point 简报、通知 pending 跨重启与失败重试、outreach 账本并发至多一次、默认 board_root 隔离、CLIAdapter payload、jsonschema 校验落盘文件。
+
+---
+
+## 11. 广义协作层（v0.4.0）
+
+协作层为 opt-in：任务目录没有 `collab/marker.json` 与 `control.json` 时保持 v3 行为（既有 `dispatch`/`submit_artifact`/`record_verdict`/`escalate`/`mark_notified` 的 `actor_id` 可省略）。一旦存在 marker，控制面与黑板写操作必须 fail closed 校验。
+
+### 11.1 Team profile 与治理
+
+- 默认路径 `~/.codync/diy/team_profile.json`；`load_team_profile(path=None, *, required=True)` 缺失时 required 抛 `ValidationError`，否则返回 `None`；无效 JSON/结构、JSON 重复键一律 `ValidationError`。
+- **唯一共享 Schema**：磁盘上的 profile 只有一份，契约位于仓库根 `schemas/team-profile.schema.json`（`schema: "bpc.manage/v1"`），由 `bpc.manage`、`blackboard` 与根入口 `codync-diy sync/check` 共同消费；禁止同仓维护同名不同构的第二套 profile Schema。示例见 `schemas/examples/team_profile.example.json` 与 `schemas/examples/team_profile.legacy.example.json`。
+- 磁盘结构（共享 `bpc.manage/v1`）：必需 `schema`、`company`；可选 `organization`、`companies[]`（id 唯一且必须包含活动 company 的 id+name）、`members`（键为 slug；每项 `governance_role ∈ {admin, lead, member}`、可选 `capabilities` 如 `worker:code`/`lens:verdict_only`/`lens:direct_patch`、`company` 等）或旧形状 `admin`/`lead`/`workers`/`lenses`、`outreach`，以及 `blackboard` 块（共享 Schema 与 `bpc.manage` 对仅编译/outreach 的 profile 允许省略该块，`blackboard` 运行时要求其存在且外部加载禁止用 `runtime_schema` 跳过校验；`primary_group` 非空、`quiet_when_human_away` 布尔、`terminal_brief_max_chars` 1..150、`lenses` 映射 1..32、`transport` 两个开关必须为 `false`）。`blackboard.lenses` 每项含 `bot`、`scope_globs` 非空、`allowed_patch_globs`（`VERDICT_ONLY` 必须为空、`DIRECT_PATCH` 必须非空）、可选 `mode` 与 `rubric_path`；`mode` 必须与 bot 的 `lens:*` capability 一致。未知字段一律拒绝。标识符不得含路径分隔符、空白或控制字符，且不得为 `.`/`..`；glob/repo path 拒绝绝对路径、盘符、反斜杠、空段、`.`/`..` 段。
+- 运行时校验（`validate_team_profile`）将共享 profile 规范化为内部 runtime 视图（`runtime_schema="codync.blackboard/team-profile-runtime/v1"`，字段 `governance`/`workers`/`lenses`/`transport`），该 runtime 视图不是第二套磁盘 Schema，仅供内部消费者使用；`validate_team_profile` 对已规范化的 runtime 视图幂等。解析身份时恰好一个 admin、至多一个 lead 且 lead != admin、至少一个 worker、lens bot 必须解析到已知成员且 capability 与 mode 匹配。**角色/成员标识符全局唯一**（admin、lead、worker id、lens id 不得复用），但允许同一个物理 bot 同时持有不同角色（如 worker + lens，`lens.bot` 可指向 worker 成员；不得静态禁止 `lens.bot == worker.id`）。
+- `default_commander(profile)` = lead（存在时）否则 admin。`role_of(profile, id)` 返回 `admin`/`lead`/`None`；`validate_identity(profile, id)` 接受所有配置的 admin/lead/worker/lens bot，其他身份抛 `AuthorizationError`。
+- `authorize_action(profile, actor_id, action, control=None)`（commander-first）：
+  - **传入 `control` 时**：除 admin 的紧急控制面动作 `force_cancel` / `emergency_supersede` 外，所有任务级 `LEAD_ACTIONS`（`create_spec`、`dispatch_workers`、`schedule_lenses`、`aggregate`、`rework`、`terminal_brief`）统一硬校验 `isinstance(control, dict) and control["commander_id"] == actor_id`；不满足一律 `AuthorizationError`。因此 handoff 后旧 lead 不得再执行任何任务级动作，未 handoff 时 admin 也不得越过当前 lead 执行 `terminal_brief`。仅 admin 可执行的 `ADMIN_ACTIONS`（含 `env_ops`、`team_ops`、`cancel`、`supersede`、`force_cancel`、`emergency_supersede`、`audit`、`final_closeout`、`judge`、`fallback_dispatch`）不受 commander 校验；lead 执行任何 admin 动作（含紧急动作）均拒绝。
+  - **未传 `control` 时**：lead 可执行全部 `LEAD_ACTIONS`；admin 仅在 profile 不存在 lead（fallback commander）时可执行 lead 动作，lead 在场时拒绝。
+  - 非 admin/lead 或未知动作拒绝（未知动作 `ValidationError`）。
+- 自审防护（Q4）：`validate_review_bundle` 拒绝条目 `session_id == bundle.producer_session_id`；`LensRunner` 在运行期（包括复用已落盘输出时）若 lens 输出的 `session_id == producer_session_id` 或 `lens.bot == artifact.producer`，转为合成 `exit_code=2`、`rule_id="lens-self-review"` 的 UNDECIDABLE 输出；持久化/阶段复用 bundle 校验拒绝自审 lens bot 的非 exit2 结果；合成错误 session 不得与 `producer_session_id` 冲突。
+
+### 11.2 Task control、handoff、supersede 与取消 fence
+
+- `TaskControlStore(board, clock=None)` 初始化顺序：先原子写 `collab/marker.json`，再写 `control.json` 并追加首条 `INITIALIZED` 控制历史。控制历史 `control-history.jsonl` 每条含 `seq/event/at/payload/prev_hash/entry_hash`，`entry_hash` 为除自身外规范化 JSON 的 SHA-256，逐条 `fsync`。所有控制更新先原子持久化 `control.json`，再追加控制历史；显式控制读取/对账与写操作（`TaskControlStore.get/reconcile/sync_from_board` 及控制变更、`load_control_optional(..., reconcile=True)`）若 control 领先 history 一条则补写 `RECOVERED`，若 history 领先 control 一条则推进 control 序列（fence 另行对账、终止已登记进程），不使可恢复任务卡死。`load_control_optional` 默认是纯读取：不写任何控制/历史文件、不终止进程、不修复；**受控任务**的黑板只读方法（`get_task/get_spec/get_history/get_artifact/get_verdict/list_tasks`）必须保持无副作用；**legacy 无 control 的父任务**保留原兼容行为（不修改 legacy 代码，仅在文档收紧受控任务契约）。`collab/marker.json` 与 `control.json` 二者缺一、`control-history.jsonl` 无 marker/control 孤儿链、或 `task_id` 不等于任务目录名，均 `IntegrityError` fail closed。
+- `control.json` 字段：`schema_version="1.0.0"`、`task_id`、`commander_id`、`status ∈ {ACTIVE, CANCELLED, DONE, BLOCKED_FOR_HUMAN}`、`boss_active`、`superseded_by`、`supersedes`、`failed_rounds`、`max_failed_rounds`、`active_processes`、`handoffs`、`read_only_bots`、`terminal_commander_id`、`terminal_event_id`、`terminal_notified`、`history_seq`、`board_state`、`created_at`、`updated_at`。
+- 黑板写操作（`update_spec`/`dispatch`/`submit_artifact`/`record_verdict`/`escalate`/`reconcile_parent`/`mark_notified`/`revise_artifact`）在任务锁内执行 `_require_control_authorization_locked`：
+  - marker/control 任一缺失、字节损坏、task_id 不一致、控制状态与黑板明显冲突 → `IntegrityError`（fail closed）。
+  - `ACTIVE` 时 actor 必须等于当前 `commander_id`；终态后 `mark_notified` 要求 actor 等于 `terminal_commander_id`（缺失时回落当前 commander）；legacy 任务不变。
+  - marker 先于 control 写入，所以崩溃在两者之间时 marker 存在而 control 缺失 → fail closed。
+- `_commit_locked` 将 `failed_rounds`/`max_failed_rounds`/`board_state` 与终态字段（`status`、`terminal_commander_id`、`terminal_event_id`、`terminal_notified`）镜像到 control；history/state/control 任一步失败会回滚全部任务文件，避免镜像失败留下半提交状态。`get`/`reconcile`/`sync_from_board` 修复缺失镜像（control ACTIVE 但黑板已终态/失败轮次变化）及取消 fence 对账并追加控制事件；若 control 已终态但黑板非终态 → `IntegrityError`。
+- 取消 fence：`cancelled.json` 由 `Board._write_cancel_fence_locked`（或 supersede/cancel）原子写入，包含 `reason`、`superseded_by`、`at`。所有黑板变更、`create_task` 父子路径、`Dispatcher._drive`（以及协作 runner）都检查 fence；命中即拒绝变更（已取消/已替代任务不再派发/创建子任务/通知）。`Board.cancel_fence(task_id)` / `Board.is_task_cancelled(task_id)` 为公开读取接口。公开取消 API `TaskControlStore.cancel_task(task_id, *, profile=None, commander_id=None, reason="cancelled", now=None)`（及模块级 `cancel_task(board, ...)`）按 fence → 终止进程 → control `CANCELLED` → 追加 `CANCELLED` 历史顺序执行；profile 下仅 admin 可取消，重复调用幂等，冲突 fence/已替代任务拒绝。
+- `reconcile_parent` 的可选 `actor_id` 在受控父任务上必须为当前已授权 commander，缺失或错误 actor 抛 `AuthorizationError`（不再回落到 commander）；只读 `get_task` 对受控父任务跳过无 actor 的自动对账提交，避免读操作越权改状态。
+- `handoff_commander(task_id, from_id, to_id, *, profile, reason=None)`：仅在 `ACTIVE` 下允许；`from_id` 必须当前 commander（否则 `AuthorizationError`）；`to_id` 必须是 profile admin/lead 且不在 `read_only_bots`；成功后 `commander_id=to_id`、`from_id` 加入 `read_only_bots`、追加 handoff 记录与控制历史（先 control 后 history）。相同请求（当前 commander 已是 `to_id` 且最后 handoff 的 from/to/reason 一致）幂等返回；不一致再交接/目标只读/非 ACTIVE 拒绝。
+- `supersede_task(old_id, new_id, *, profile=None, commander_id=None)`：
+  - 先校验 old control 存在（否则 `IntegrityError`）与权限（profile 时默认 admin；lead 不可执行 `supersede`）。
+  - 在共享确定性任务锁内执行：多任务锁按全局父图做 parent-first/lexicographic 拓扑排序（父任务始终先于子任务，无环时取字典序最小拓扑序；同一对任务在任意重叠锁集合中顺序一致），避免并发 supersede 死锁。幂等重复（old 已 CANCELLED 且 `superseded_by == new_id`）仍确保 new 控制面已初始化/链接；冲突 old 状态/不同 new/冲突 `cancelled.json` reason 或 `superseded_by` 拒绝；new 若已存在控制状态必须 ACTIVE 且 `supersedes ∈ {None, old_id}`。
+  - 顺序：**先写 old 取消 fence** → 终止 old `active_processes` 中每个进程树 → old control `status=CANCELLED`、`superseded_by=new_id`、追加 `SUPERSEDED` 历史（persist control 后 append history） → 若 new 任务目录存在则创建/更新其 control（`supersedes=old_id`，追加 `INITIALIZED`/`SUPERSEDE_LINK` 历史）；若在 old 更新与 new 初始化之间崩溃，重试会补齐 new 的初始化/链接。
+- 进程引用 `{pid, pgid, start_time, token, leader_exited}`：
+  - `process_start_time(pid)` 解析 `/proc/<pid>/stat` field 22（正确处理含空格/括号的 comm）；`proc_pids_with_env_token(token)` 匹配环境变量 `AGENT_BLACKBOARD_PROCESS_TOKEN`；`process_group_members(pgid)` 枚举进程组成员。
+  - `process_ref_alive` / `terminate_process_tree` 以 `(pid, start_time)` 正身份校验；pid 复用/start_time 不符/self/PID1 永不发信号；仅当 `/proc/<pid>/stat` 的 start_time 与 pgrp 均匹配记录值时才调用 `killpg`，否则仅清理正身份识别的进程/组员；leader 已退出时按 pgid 成员与 token 匹配继续清理子进程。`unregister_process` 在 leader 退出但组内仍存活时保留引用并标记 `leader_exited=true`。
+
+### 11.3 Lens、审阅包与直接补丁
+
+- `lenses.py` 严格校验 Defect（`file` 仓库相对路径、`line>=1`、`rule_id`、`summary`、`repro_cmd`）、LensOutput（`role_id`、`exit_code ∈ {0,1,2}`、`defects`、`patch_diff`、`session_id`；输出含未知字段或 `VERDICT_ONLY` 带非空 patch 拒绝）与 `RoleLens`。
+- 路径推导 `derive_patch_paths`：解析 `diff --git` 头、`---/+++`、rename、`git apply --numstat -z`；集合包含 renamed 的 old/new 与 delete 的旧路径；拒绝空/非 diff、二进制（`GIT binary patch`/`Binary files`）、symlink/submodule 模式 120000/160000、`.git`/`.agent-blackboard` 组件、逃逸路径。
+- `validate_patch` 对照 lens `allowed_patch_globs` 与 spec `frozen_boundaries.paths` 校验每个推导路径；`apply_patch_sequence` 在确定性 worktree/branch（`collab-patch-<ident>-r<NNN>`）中按顺序 `git apply --check` + `git apply` 后提交一次，固定 commit 身份 `agent-blackboard <agent-blackboard@example.invalid>`；支持 `diff_base_commit` 生成 `changed_files`；失败时删除 worktree、prune 并安全删分支，原仓库工作树不受影响。
+- `LensRunner`：`git archive` 一次得到提交快照；按 profile lens 顺序以 `ThreadPoolExecutor(max_workers=min(len(lenses), max_workers))` 并行；每个 lens 独立全新解包沙箱（不含 `.git`/黑板文件/`artifact.summary`），写入只读 `spec.json`、`diff.patch`、`lens.json`（`VERDICT_ONLY` 只读）。输出/补丁原子落盘到 `reviews/round-<NNN>/` 与 `patches/round-<NNN>/`，重启时校验复用已完成输出（不再拉起已完成的 lens，且复用输出仍重新经过自审防护）；确定性写 `reviews/round-<NNN>/bundle.json`（含 `snapshot_sha256`、每 lens 退出码/输出句柄/patch 句柄与校验和、聚合 `defects`）。聚合状态优先级为 exit2 > exit1 > exit0（不按首个非零退出码）；畸形输出或异常转为合成 `exit_code=2`（`lens-invalid-output` / `lens-error`），不可决策。补丁路径解码 UTF-8 失败会转为校验/补丁应用错误；`apply_patch_sequence` 严格校验 branch 名，拒绝选项注入与非法 ref。
+- 直接补丁合并回主工作树必须由调用方显式执行：`merge_patch_back(repo_root, branch, *, target_branch, commit_sha=None)` 仅接受干净的已检出目标工作树（`git status --porcelain --untracked-files=normal` 必须为空），校验源 tip 与 `commit_sha` 一致、目标分支是源分支祖先（fast-forward only），以 `git merge --ff-only --no-edit` 更新目标分支并复核合并后 HEAD；已合并时幂等返回 `already_merged=true`；任何失败在写入前拒绝，绝不执行隐式 `reset --hard`、`clean` 或丢弃脏工作树。`gc_patch_branches(repo_root, *, target_branch, prefix="collab-patch-", dry_run=False)` 仅删除已合并且未被任何 worktree 检出的补丁分支（`git branch -d`），保留未合并/被检出/删除失败分支。CLI：`core/patch_maintenance.py merge-back --repo --branch --target-branch [--commit-sha]` 与 `gc-branches --repo --target-branch [--prefix] [--dry-run]`。
+- `LensRunner` 运行期自审防护：输出 `session_id == producer_session_id` 或 `lens.bot == artifact.producer` 转为合成 `exit_code=2` / `lens-self-review`；`validate_review_bundle` 同时拒绝该 session 碰撞，合成错误 session 主动避开 `producer_session_id`。
+
+### 11.4 `HighSpeedRunner` 与 phase 崩溃恢复
+
+- `HighSpeedRunner(board, adapter, profile=None, *, actor_id=None, boss_active=None, gate_runner=None, control_store=None, lens_runner=None, max_steps=200, clock=None, auto_merge_back=False, merge_back_target=None)`：
+  - 未提供 profile 时 `load_team_profile()`；显式 `actor_id` 必须通过 `validate_identity`。
+  - `DONE` 结果附带 `final_artifact`（当前 active artifact 的 `artifact_id`、`commit_sha`、`branch`、`repo_root`）。`HighSpeedRunner` 默认**不**自动合并回主工作树，也不 reset/clean 任何工作树；只有调用方显式传入 `auto_merge_back=True` 且 `merge_back_target=<目标分支>` 时，终态 `DONE` 才调用上述显式 `merge_patch_back` 并把结果写入 `merge_back`；`auto_merge_back=True` 缺少目标分支抛 `ValidationError`。
+  - 首次运行在控制面不存在时初始化（commander = 显式 actor 或 `default_commander`，admin 在 lead 存在且未 handoff 时不能作 commander）；之后每步读 control，fence/CANCELLED 直接返回当前 state 且**不通知**；actor 必须等于当前 commander（handoff 后旧 actor 抛 `AuthorizationError`）。
+  - `SPEC_READY` 授权并 `dispatch`；`IN_PROGRESS` 生成 developer 反馈（上一轮 bundle 的 `defects` 与 `bundle_path`）调用 developer 并 `submit_artifact`；`GATE_CHECKING` 通过 `GateRunner`；`VERIFYING` 走透镜与补丁。
+  - 单一 lens pass per developer artifact；lens 全 0 且无直接补丁 → Verify PASS；lens exit1 → Verify exit1（熔断/重试，反馈进入下一轮）；lens exit2 或合成 exit2 → Verify exit2 → `BLOCKED_FOR_HUMAN`（不计 `failed_rounds`）。Verify verdict `checks` 每个 lens 一条（含日志句柄与 sha256），可选合成 `patch-boundary`/`patch-apply` 检查；exit2 时 exit2 检查排在最前以满足聚合一致性；`producer_session_id` 来自 bundle。
+  - 直接补丁先对 lens allowed globs 与 spec frozen globs 校验；越界/冻结/应用失败会追加 bundle defect（`patch-boundary-violation`/`patch-apply-error`）并产生 Verify exit1（可重试/熔断），保持 `bundle.json` 与 phase 校验和一致。成功则应用补丁、构造 `producer="collab-lens-patch"`、`artifact_id="art-<ident[:12]>-r<NNN>-patch"` 的修订 Artifact，`Board.revise_artifact` 进入 `GATE_CHECKING`（`attempt_id` 带 `regate<k>`），重新门禁后使用同一 bundle 记录 Verify PASS，**不重跑 lens**。
+- `validate_review_bundle` 校验 `bundle.task_id == task_dir.name`（提供 `task_dir`/`expected_task_id` 时）与 `bundle.round == expected_round`；`load_review_bundle(..., bundle_path=...)` 可直接加载已校验候选路径。`HighSpeedRunner` 对所有加载的 bundle 校验 task/round、profile lens id 与 mode 精确集合、artifact_id、commit_sha 与 `snapshot_sha256`；`PATCHED_WAITING_REGATE` 修订分支记录 Verify PASS 前额外要求 bundle 状态 PASS、全部 lens exit 0、artifact 为原被审 artifact 且身份/快照匹配。
+- Phase 文件 `collab/round-<NNN>/phase.json`（schema_version `1.0.0`，字段 `task_id/round/artifact_id/phase/bundle_path/bundle_sha256/revised_artifact_id/revise_reason/created_at/updated_at`；`phase ∈ {LENS_STARTED, LENS_DONE, PATCHED_WAITING_REGATE, FINALIZED}`）：
+  - `LENS_STARTED`：bundle 已存在则校验加载，否则运行 `LensRunner`（复用已落盘 lens 输出）；随后记录 `LENS_DONE` 与 bundle sha256。
+  - `LENS_DONE`：校验 `bundle_path` 不逃逸任务目录、`bundle_sha256` 匹配后显式加载该候选 bundle，直接进入结果处理，不重新拉起 lens。
+  - `PATCHED_WAITING_REGATE`：若 active artifact 仍是原 artifact，读取并校验 `revised-artifact.json` 后重试 `revise_artifact`（幂等，不重新应用补丁）；若 active artifact 已是修订 artifact，加载 bundle 记录 Verify PASS 并收尾（不重跑 lens/gate）；否则 fail closed。
+  - `FINALIZED`：无额外动作。重复启动对已终态/已完成 phase 幂等。
+- 终态：仅在 `DONE`/`BLOCKED_FOR_HUMAN` 且 `notification.pending` 时投递一次终态简报（`format_brief(..., max_chars=profile.governance.terminal_brief_max_chars)`，1..150）；投递失败保持 pending 并打印 stderr，后续运行用同一 `event_id` 重试；成功后调用 `board.mark_notified`（terminal commander 授权）与 `control_store.mark_terminal_notified`。`boss_active=false` 或 `quiet_when_human_away=true` **只抑制进度通知，不抑制终态简报**（终态简报仍必须投递一次）。取消/替代任务不发通知。
+
+### 11.5 CLIAdapter 协作扩展
+
+- 构造参数新增 `lens_cmd` 与 `process_tracker`；提供 `lens_cmd` 时 `spawn_subagent("lens", ...)` 可用；verifier/lens 均使用沙箱 `cwd` 且在 stdin payload 中剥离 `artifact.summary`。
+- 配置 `process_tracker` 时以 `Popen(..., start_new_session=True)` 和 `AGENT_BLACKBOARD_PROCESS_TOKEN` 环境变量启动子进程（JSON 命令与 `notify_cmd` 一致），记录 pgid/start_time/token 并注册到控制面；超时 `killpg` 终止进程组并清理注册；未配置 tracker 时保持旧 `subprocess.run` 语义。
+- 通知去重：`outbox` 文件按 `event_id` 扫描跳过已存在事件（原子写/锁）；`notify_cmd` 使用同目录 `<stem>.ledger.jsonl` 持久账本，在持有账本锁时先检查事件是否已存在、执行命令成功后才写入账本记录，跨 adapter 实例/重启对同一 `event_id` 至多投递一次；命令失败不写账本，允许重试。
+
+### 11.6 兼容边界
+
+- legacy v0.1.0 任务（无 `collab/marker.json`/`control.json`）行为不变，不创建控制面文件；legacy 无 control 父任务的只读兼容行为保持原实现。
+- 仓库中只保留根共享 `schemas/team-profile.schema.json` 这一份 Team Profile Schema；`extensions/blackboard/` 与 `extensions/bpc.manage/` 下不存在第二份同名/不同构 profile Schema，示例统一位于 `schemas/examples/`。
+- 受控任务缺 marker/control、损坏、终态冲突或取消 fence 命中均 fail closed；不静默降级到旧路径。
+- v0.4.0 不修改 `extensions/outreach` 或 `codync-host`；协作层保持 stdlib-only、UTF-8 无 BOM/LF。

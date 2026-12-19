@@ -6,6 +6,7 @@ import copy
 import datetime as _dt
 import errno
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -18,7 +19,14 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .circuit_breaker import decide as breaker_decide
-from .errors import BoardError, IntegrityError, InvalidTransition, LockTimeout, ValidationError
+from .errors import (
+    AuthorizationError,
+    BoardError,
+    IntegrityError,
+    InvalidTransition,
+    LockTimeout,
+    ValidationError,
+)
 from .validation import (
     ATTEMPT_RE,
     ID_RE,
@@ -52,6 +60,7 @@ if fcntl is None and msvcrt is None:  # pragma: no cover
     raise RuntimeError("no supported file locking module available")
 
 ZERO_HASH = "0" * 64
+CANCELLED_FENCE = "cancelled.json"
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -292,6 +301,94 @@ class Board:
     def _lock_targets(self, task_id: str) -> list[str]:
         return [task_id] + self._existing_child_lock_targets_locked(task_id)
 
+    def _declared_parent_unsafe(self, task_id: str) -> str | None:
+        tdir = self.root / "tasks" / task_id
+        for path, getter in (
+            (tdir / "spec.json", lambda obj: obj.get("parent_task_id")),
+            (tdir / "state.json", lambda obj: (obj.get("state") or {}).get("parent_task_id")),
+        ):
+            try:
+                obj = json.loads(path.read_text(encoding="utf-8"))
+                value = getter(obj)
+                if isinstance(value, str) and value:
+                    return value
+            except Exception:
+                continue
+        return None
+
+    def _ordered_task_lock_targets(self, task_ids: list[str]) -> list[str]:
+        targets: set[str] = set()
+        for task_id in task_ids:
+            targets.add(task_id)
+            targets.update(self._existing_child_lock_targets_locked(task_id))
+        # Build a global parent graph so every caller derives the same relative
+        # order for overlapping lock sets. This is a lexicographically minimal
+        # topological order: parents always precede children, and unrelated
+        # tasks are visited in sorted order.
+        universe: set[str] = set(targets)
+        tasks_root = self.root / "tasks"
+        if tasks_root.is_dir():
+            for entry in tasks_root.iterdir():
+                if entry.is_dir() and ID_RE.match(entry.name):
+                    universe.add(entry.name)
+        parent_of: dict[str, str] = {}
+        for tid in sorted(universe):
+            parent = self._declared_parent_unsafe(tid)
+            if parent is not None and parent in universe and parent != tid:
+                parent_of[tid] = parent
+        for tid in sorted(universe):
+            for child in sorted(self._declared_children_unsafe(tid)):
+                if (
+                    child in universe
+                    and child != tid
+                    and child not in parent_of
+                ):
+                    parent_of[child] = tid
+        children_of: dict[str, list[str]] = {tid: [] for tid in universe}
+        ready: list[str] = []
+        for tid in sorted(universe):
+            parent = parent_of.get(tid)
+            if parent is None:
+                ready.append(tid)
+            else:
+                children_of[parent].append(tid)
+        heapq.heapify(ready)
+        ordered_all: list[str] = []
+        emitted: set[str] = set()
+        while ready:
+            tid = heapq.heappop(ready)
+            if tid in emitted:
+                continue
+            emitted.add(tid)
+            ordered_all.append(tid)
+            for child in children_of[tid]:
+                if child not in emitted:
+                    heapq.heappush(ready, child)
+        if len(ordered_all) < len(universe):
+            # A malformed graph containing a cycle must still fail safe with a
+            # deterministic total order rather than hanging or raising.
+            ordered_all.extend(sorted(universe - emitted))
+        ordered = [tid for tid in ordered_all if tid in targets]
+        if len(ordered) != len(targets):
+            remaining = sorted(targets - set(ordered))
+            ordered.extend(remaining)
+        return ordered
+
+    @contextmanager
+    def _acquire_tasks_locks(self, task_ids: list[str]) -> Iterator[None]:
+        """Acquire multiple tasks in global parent-first order.
+
+        Parent tasks always precede their existing declared children; unrelated
+        tasks are ordered lexicographically. This matches `_acquire_task_locks`
+        and avoids parent/child deadlocks for cross-task operations such as
+        supersede.
+        """
+        for task_id in task_ids:
+            validate_id(task_id, "task_id")
+        names = self._ordered_task_lock_targets(list(task_ids))
+        with self._acquire_locks(names):
+            yield
+
     @contextmanager
     def _acquire_task_locks(self, task_id: str) -> Iterator[None]:
         """Acquire parent lock first, then existing child locks under it.
@@ -413,10 +510,112 @@ class Board:
             if state["created_at"] != prev_state["created_at"]:
                 raise IntegrityError("history state created_at changed")
 
+    # ------------------------------------------------------------------ collab control/fence
+
+    def _fence_file(self, task_dir: Path) -> Path:
+        return task_dir / CANCELLED_FENCE
+
+    def _read_cancel_fence_file(self, task_dir: Path) -> dict | None:
+        path = self._fence_file(task_dir)
+        if not path.is_file():
+            return None
+        try:
+            info = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise IntegrityError(f"cancellation fence is corrupt: {exc}") from exc
+        if not isinstance(info, dict):
+            raise IntegrityError("cancellation fence is not an object")
+        return info
+
+    def _check_cancel_fence_locked(self, task_dir: Path) -> None:
+        path = self._fence_file(task_dir)
+        if not path.is_file():
+            return
+        try:
+            info = self._read_cancel_fence_file(task_dir)
+        except IntegrityError:
+            raise InvalidTransition("task is cancelled: corrupt cancellation fence")
+        assert info is not None
+        reason = info.get("reason") or "cancelled"
+        superseded_by = info.get("superseded_by")
+        message = f"task is cancelled: {reason}"
+        if superseded_by:
+            message += f" (superseded by {superseded_by})"
+        raise InvalidTransition(message)
+
+    def _write_cancel_fence_locked(
+        self,
+        task_dir: Path | str,
+        reason: str,
+        superseded_by: str | None,
+        now_str: str,
+    ) -> None:
+        tdir = Path(task_dir)
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValidationError("cancellation reason must be a non-empty string")
+        if superseded_by is not None:
+            validate_id(superseded_by, "superseded_by")
+        validate_timestamp(now_str, "now")
+        payload = {
+            "reason": reason,
+            "superseded_by": superseded_by,
+            "at": now_str,
+        }
+        atomic_write_bytes(tdir / CANCELLED_FENCE, canonical_bytes(payload))
+
+    def cancel_fence(self, task_id: str) -> dict | None:
+        validate_id(task_id, "task_id")
+        with self._acquire_locks([task_id]):
+            task_dir = self._task_dir(task_id)
+            info = self._read_cancel_fence_file(task_dir)
+            return copy.deepcopy(info)
+
+    def is_task_cancelled(self, task_id: str) -> bool:
+        return self.cancel_fence(task_id) is not None
+
+    def _require_control_authorization_locked(
+        self, task_dir: Path, actor_id: str | None, action: str
+    ) -> None:
+        from . import task_control as tc
+
+        control = tc.load_control_optional(task_dir, reconcile=True)
+        self._check_cancel_fence_locked(task_dir)
+        if control is None:
+            return
+        if control["status"] == "CANCELLED":
+            raise InvalidTransition("task is cancelled: control status is CANCELLED")
+        if control["status"] == "ACTIVE":
+            commander = control["commander_id"]
+            if not isinstance(actor_id, str) or actor_id == "" or actor_id != commander:
+                raise AuthorizationError(
+                    f"actor {actor_id!r} is not the active commander "
+                    f"{commander!r} for {action}"
+                )
+            return
+        if action == "mark_notified":
+            terminal_commander = (
+                control.get("terminal_commander_id") or control["commander_id"]
+            )
+            if (
+                not isinstance(actor_id, str)
+                or actor_id == ""
+                or actor_id != terminal_commander
+            ):
+                raise AuthorizationError(
+                    f"actor {actor_id!r} is not the terminal commander "
+                    f"{terminal_commander!r} for mark_notified"
+                )
+
+    def _check_control_integrity_locked(self, task_dir: Path) -> None:
+        from . import task_control as tc
+
+        tc.load_control_optional(task_dir)
+
     def _load_locked(self, task_id: str) -> dict:
         task_dir = self._task_dir(task_id)
         if not task_dir.is_dir():
             raise BoardError(f"task not found: {task_id}")
+        self._check_control_integrity_locked(task_dir)
         hist_path = task_dir / "history.jsonl"
         if not hist_path.is_file():
             raise IntegrityError(f"{task_id}: history.jsonl is missing")
@@ -470,6 +669,17 @@ class Board:
         last_state = copy.deepcopy(records[-1]["state"])
         head_hash = records[-1]["entry_hash"]
         validate_state(last_state)
+        from . import task_control as _tc
+
+        _control = _tc.load_control_optional(task_dir)
+        if (
+            _control is not None
+            and _control["status"] in ("DONE", "BLOCKED_FOR_HUMAN")
+            and last_state["state"] not in TERMINAL_STATES
+        ):
+            raise IntegrityError(
+                "control is terminal but board state is not terminal"
+            )
 
         state_path = task_dir / "state.json"
         adopt = False
@@ -571,10 +781,38 @@ class Board:
         record["entry_hash"] = entry_hash
         validate_history_event(record)
         task_dir = self._task_dir(task_id)
-        self._append_history_line_locked(task_dir, record)
-        if post_history_write is not None:
-            post_history_write()
-        self._write_state_file_locked(task_dir, new_state, entry_hash)
+        from . import task_control as tc
+
+        snapshot_paths = [
+            task_dir / "history.jsonl",
+            task_dir / "state.json",
+            task_dir / "spec.json",
+            task_dir / "control.json",
+            task_dir / "control-history.jsonl",
+        ]
+        snapshots = {
+            path: (path.read_bytes() if path.is_file() else None)
+            for path in snapshot_paths
+        }
+        try:
+            self._append_history_line_locked(task_dir, record)
+            if post_history_write is not None:
+                post_history_write()
+            self._write_state_file_locked(task_dir, new_state, entry_hash)
+            tc.mirror_board_state_locked(task_dir, new_state, event, now_str)
+        except Exception:
+            for path, data in snapshots.items():
+                try:
+                    if data is None:
+                        try:
+                            path.unlink()
+                        except FileNotFoundError:
+                            pass
+                    else:
+                        atomic_write_bytes(path, data)
+                except Exception:
+                    pass
+            raise
         loaded["records"].append(record)
         loaded["state"] = new_state
         loaded["head"] = entry_hash
@@ -649,10 +887,32 @@ class Board:
         )
         return _truncate_reason(text)
 
-    def _reconcile_parent_locked(self, parent_id: str, loaded: dict, now_str: str) -> dict:
+    def _reconcile_parent_locked(
+        self,
+        parent_id: str,
+        loaded: dict,
+        now_str: str,
+        actor_id: str | None = None,
+        *,
+        read_only: bool = False,
+    ) -> dict:
         state = loaded["state"]
         if state["state"] in TERMINAL_STATES or not state["child_task_ids"]:
             return loaded
+        task_dir = self._task_dir(parent_id)
+        from . import task_control as tc
+
+        control = tc.load_control_optional(task_dir)
+        if control is not None:
+            if read_only and actor_id is None:
+                # A read-only lookup must not commit a controlled parent
+                # mutation or trigger any control/fence side effects.
+                return loaded
+            self._require_control_authorization_locked(
+                task_dir, actor_id, "reconcile_parent"
+            )
+        else:
+            self._check_cancel_fence_locked(task_dir)
         for child_id in state["child_task_ids"]:
             child_dir = self.root / "tasks" / child_id
             if not child_dir.is_dir():
@@ -676,9 +936,23 @@ class Board:
                 return loaded
         return loaded
 
-    def _reconcile_if_parent_locked(self, task_id: str, loaded: dict, now_str: str) -> dict:
+    def _reconcile_if_parent_locked(
+        self,
+        task_id: str,
+        loaded: dict,
+        now_str: str,
+        actor_id: str | None = None,
+        *,
+        read_only: bool = False,
+    ) -> dict:
         if loaded["state"]["child_task_ids"]:
-            return self._reconcile_parent_locked(task_id, loaded, now_str)
+            return self._reconcile_parent_locked(
+                task_id,
+                loaded,
+                now_str,
+                actor_id=actor_id,
+                read_only=read_only,
+            )
         return loaded
 
     # ------------------------------------------------------------------ public API: create/spec
@@ -771,6 +1045,14 @@ class Board:
                 if not parent_dir.is_dir():
                     raise ValidationError(f"parent task does not exist: {parent_id}")
                 with self._acquire_locks([parent_id]):
+                    from . import task_control as tc
+
+                    parent_control = tc.load_control_optional(
+                        parent_dir, reconcile=True
+                    )
+                    self._check_cancel_fence_locked(parent_dir)
+                    if parent_control is not None and parent_control["status"] == "CANCELLED":
+                        raise InvalidTransition("parent task is cancelled")
                     parent_loaded = self._load_locked(parent_id)
                     parent_state = parent_loaded["state"]
                     parent_spec = parent_loaded["spec"]
@@ -806,15 +1088,27 @@ class Board:
         assert created_state is not None
         return copy.deepcopy(created_state)
 
-    def update_spec(self, task_id: str, spec: dict, *, now: str | None = None) -> dict:
+    def update_spec(
+        self,
+        task_id: str,
+        spec: dict,
+        *,
+        now: str | None = None,
+        actor_id: str | None = None,
+    ) -> dict:
         now_str = self._now(now)
         validate_id(task_id, "task_id")
         if not isinstance(spec, dict):
             raise ValidationError("spec must be an object")
         result: dict | None = None
         with self._acquire_task_locks(task_id):
+            self._require_control_authorization_locked(
+                self._task_dir(task_id), actor_id, "update_spec"
+            )
             loaded = self._load_locked(task_id)
-            loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
+            loaded = self._reconcile_if_parent_locked(
+                task_id, loaded, now_str, actor_id=actor_id
+            )
             old_state = loaded["state"]
             old_spec = loaded["spec"]
             if old_state["state"] != "SPEC_READY":
@@ -861,13 +1155,24 @@ class Board:
 
     # ------------------------------------------------------------------ public API: transitions
 
-    def dispatch(self, task_id: str, *, now: str | None = None) -> dict:
+    def dispatch(
+        self,
+        task_id: str,
+        *,
+        now: str | None = None,
+        actor_id: str | None = None,
+    ) -> dict:
         now_str = self._now(now)
         validate_id(task_id, "task_id")
         result_state: dict | None = None
         with self._acquire_task_locks(task_id):
+            self._require_control_authorization_locked(
+                self._task_dir(task_id), actor_id, "dispatch"
+            )
             loaded = self._load_locked(task_id)
-            loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
+            loaded = self._reconcile_if_parent_locked(
+                task_id, loaded, now_str, actor_id=actor_id
+            )
             state = loaded["state"]
             spec = loaded["spec"]
             if state["state"] == "IN_PROGRESS":
@@ -919,7 +1224,14 @@ class Board:
         assert result_state is not None
         return copy.deepcopy(result_state)
 
-    def submit_artifact(self, task_id: str, artifact: dict, *, now: str | None = None) -> dict:
+    def submit_artifact(
+        self,
+        task_id: str,
+        artifact: dict,
+        *,
+        now: str | None = None,
+        actor_id: str | None = None,
+    ) -> dict:
         now_str = self._now(now)
         validate_id(task_id, "task_id")
         validate_artifact(artifact)
@@ -927,8 +1239,13 @@ class Board:
             raise ValidationError("artifact.task_id must match task_id")
         result_state: dict | None = None
         with self._acquire_task_locks(task_id):
+            self._require_control_authorization_locked(
+                self._task_dir(task_id), actor_id, "submit_artifact"
+            )
             loaded = self._load_locked(task_id)
-            loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
+            loaded = self._reconcile_if_parent_locked(
+                task_id, loaded, now_str, actor_id=actor_id
+            )
             state = loaded["state"]
             spec = loaded["spec"]
             task_dir = self._task_dir(task_id)
@@ -1005,7 +1322,128 @@ class Board:
         assert result_state is not None
         return copy.deepcopy(result_state)
 
-    def record_verdict(self, task_id: str, verdict: dict, *, now: str | None = None) -> dict:
+    def revise_artifact(
+        self,
+        task_id: str,
+        artifact: dict,
+        *,
+        reason: str,
+        actor_id: str | None = None,
+        now: str | None = None,
+    ) -> dict:
+        now_str = self._now(now)
+        validate_id(task_id, "task_id")
+        validate_artifact(artifact)
+        if artifact["task_id"] != task_id:
+            raise ValidationError("artifact.task_id must match task_id")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValidationError("revise_artifact reason must be a non-empty string")
+        if len(reason) > 4000:
+            raise ValidationError("revise_artifact reason must be at most 4000 characters")
+        result_state: dict | None = None
+        with self._acquire_task_locks(task_id):
+            task_dir = self._task_dir(task_id)
+            self._require_control_authorization_locked(
+                task_dir, actor_id, "revise_artifact"
+            )
+            loaded = self._load_locked(task_id)
+            loaded = self._reconcile_if_parent_locked(
+                task_id, loaded, now_str, actor_id=actor_id
+            )
+            state = loaded["state"]
+            spec = loaded["spec"]
+            artifact_id = artifact["artifact_id"]
+            artifact_bytes = canonical_bytes(artifact)
+            artifact_sha = sha256_hex(artifact_bytes)
+            existing = self._find_document(task_dir / "artifacts", artifact_id)
+            if existing is not None:
+                if existing.read_bytes() != artifact_bytes:
+                    raise IntegrityError(
+                        f"artifact {artifact_id} already exists with different bytes"
+                    )
+                if (
+                    state["state"] == "GATE_CHECKING"
+                    and state.get("active_artifact_id") == artifact_id
+                    and state.get("active_artifact_sha256") == artifact_sha
+                ):
+                    return copy.deepcopy(state)
+            if state["state"] != "VERIFYING":
+                raise InvalidTransition(
+                    "revise_artifact is only allowed in VERIFYING, "
+                    f"not {state['state']}"
+                )
+            if artifact["round"] != state["round"]:
+                raise ValidationError(
+                    f"artifact.round {artifact['round']} does not match "
+                    f"state.round {state['round']}"
+                )
+            spec_hash = self._require_pinned_spec(task_id, loaded)
+            spec_workspace = spec["workspace"]
+            workspace = artifact["workspace"]
+            if os.path.abspath(workspace["repo_root"]) != os.path.abspath(
+                spec_workspace["repo_root"]
+            ):
+                raise ValidationError("artifact.workspace.repo_root does not match Spec")
+            if workspace["base_commit"] != spec_workspace["base_commit"]:
+                raise ValidationError("artifact.workspace.base_commit does not match Spec")
+            if state["child_task_ids"]:
+                for child_id in state["child_task_ids"]:
+                    if not (self.root / "tasks" / child_id).is_dir():
+                        raise ValidationError(f"declared child task does not exist: {child_id}")
+                    child_loaded = self._load_locked(child_id)
+                    child_status = child_loaded["state"]["state"]
+                    if child_status == "BLOCKED_FOR_HUMAN":
+                        raise InvalidTransition(
+                            f"parent cannot revise artifacts while child {child_id} is blocked"
+                        )
+                    if child_status != "DONE":
+                        raise InvalidTransition(
+                            f"parent requires all children DONE (child {child_id} is {child_status})"
+                        )
+            round_num = state["round"]
+            round_dir = task_dir / "artifacts" / f"round-{round_num:03d}"
+            round_dir.mkdir(parents=True, exist_ok=True)
+            artifact_path = round_dir / f"{artifact_id}.json"
+            if not artifact_path.exists():
+                atomic_write_bytes(artifact_path, artifact_bytes)
+            prior_revised = sum(
+                1 for record in loaded["records"] if record["event"] == "ARTIFACT_REVISED"
+            )
+            attempt_id = f"att-{task_id}-r{round_num:03d}-regate{prior_revised + 1}"
+            previous_artifact_id = state.get("active_artifact_id")
+            new_state = copy.deepcopy(state)
+            new_state["seq"] = state["seq"] + 1
+            new_state["state"] = "GATE_CHECKING"
+            new_state["active_artifact_id"] = artifact_id
+            new_state["active_artifact_sha256"] = artifact_sha
+            new_state["active_attempt_id"] = attempt_id
+            new_state["finished_at"] = None
+            new_state["blocked_reason"] = None
+            new_state["notification"] = None
+            payload = {
+                "previous_artifact_id": previous_artifact_id,
+                "artifact_id": artifact_id,
+                "artifact_sha256": artifact_sha,
+                "reason": reason,
+                "round": round_num,
+                "attempt_id": attempt_id,
+                "spec_sha256": spec_hash,
+            }
+            self._commit_locked(
+                task_id, loaded, new_state, "ARTIFACT_REVISED", payload, now_str
+            )
+            result_state = new_state
+        assert result_state is not None
+        return copy.deepcopy(result_state)
+
+    def record_verdict(
+        self,
+        task_id: str,
+        verdict: dict,
+        *,
+        now: str | None = None,
+        actor_id: str | None = None,
+    ) -> dict:
         now_str = self._now(now)
         validate_id(task_id, "task_id")
         validate_verdict(verdict)
@@ -1014,8 +1452,13 @@ class Board:
         result_state: dict | None = None
         propagate_parent = False
         with self._acquire_task_locks(task_id):
+            self._require_control_authorization_locked(
+                self._task_dir(task_id), actor_id, "record_verdict"
+            )
             loaded = self._load_locked(task_id)
-            loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
+            loaded = self._reconcile_if_parent_locked(
+                task_id, loaded, now_str, actor_id=actor_id
+            )
             state = loaded["state"]
             spec = loaded["spec"]
             task_dir = self._task_dir(task_id)
@@ -1189,11 +1632,18 @@ class Board:
                 and old_state.get("parent_task_id") is not None
             )
         if propagate_parent:
-            self.reconcile_parent(task_id, now=now_str)
+            self.reconcile_parent(task_id, now=now_str, actor_id=actor_id)
         assert result_state is not None
         return copy.deepcopy(result_state)
 
-    def escalate(self, task_id: str, reason: str, *, now: str | None = None) -> dict:
+    def escalate(
+        self,
+        task_id: str,
+        reason: str,
+        *,
+        now: str | None = None,
+        actor_id: str | None = None,
+    ) -> dict:
         now_str = self._now(now)
         validate_id(task_id, "task_id")
         if not isinstance(reason, str) or not reason.strip():
@@ -1203,8 +1653,13 @@ class Board:
         result_state: dict | None = None
         propagate_parent = False
         with self._acquire_task_locks(task_id):
+            self._require_control_authorization_locked(
+                self._task_dir(task_id), actor_id, "escalate"
+            )
             loaded = self._load_locked(task_id)
-            loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
+            loaded = self._reconcile_if_parent_locked(
+                task_id, loaded, now_str, actor_id=actor_id
+            )
             old_state = loaded["state"]
             if old_state["state"] in TERMINAL_STATES:
                 raise InvalidTransition(
@@ -1221,11 +1676,17 @@ class Board:
             result_state = new_state
             propagate_parent = old_state.get("parent_task_id") is not None
         if propagate_parent:
-            self.reconcile_parent(task_id, now=now_str)
+            self.reconcile_parent(task_id, now=now_str, actor_id=actor_id)
         assert result_state is not None
         return copy.deepcopy(result_state)
 
-    def reconcile_parent(self, task_id: str, *, now: str | None = None) -> dict:
+    def reconcile_parent(
+        self,
+        task_id: str,
+        *,
+        now: str | None = None,
+        actor_id: str | None = None,
+    ) -> dict:
         now_str = self._now(now)
         validate_id(task_id, "task_id")
         parent_id: str | None = None
@@ -1236,18 +1697,31 @@ class Board:
             )
         target = parent_id if parent_id and parent_id != task_id else task_id
         with self._acquire_task_locks(target):
+            self._check_cancel_fence_locked(self._task_dir(target))
             loaded = self._load_locked(target)
             if loaded["state"]["child_task_ids"]:
-                loaded = self._reconcile_parent_locked(target, loaded, now_str)
+                loaded = self._reconcile_parent_locked(
+                    target, loaded, now_str, actor_id=actor_id
+                )
             return copy.deepcopy(loaded["state"])
 
-    def mark_notified(self, task_id: str, event_id: str, *, now: str | None = None) -> dict:
+    def mark_notified(
+        self,
+        task_id: str,
+        event_id: str,
+        *,
+        now: str | None = None,
+        actor_id: str | None = None,
+    ) -> dict:
         now_str = self._now(now)
         validate_id(task_id, "task_id")
         if not isinstance(event_id, str) or not event_id:
             raise ValidationError("event_id must be a non-empty string")
         result_state: dict | None = None
         with self._acquire_task_locks(task_id):
+            self._require_control_authorization_locked(
+                self._task_dir(task_id), actor_id, "mark_notified"
+            )
             loaded = self._load_locked(task_id)
             state = loaded["state"]
             if state["state"] not in TERMINAL_STATES:
@@ -1273,7 +1747,9 @@ class Board:
         now_str = self._now(None)
         with self._acquire_task_locks(task_id):
             loaded = self._load_locked(task_id)
-            loaded = self._reconcile_if_parent_locked(task_id, loaded, now_str)
+            loaded = self._reconcile_if_parent_locked(
+                task_id, loaded, now_str, read_only=True
+            )
             return copy.deepcopy(loaded["state"])
 
     def get_spec(self, task_id: str) -> dict:

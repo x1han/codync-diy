@@ -2,6 +2,123 @@
 
 All notable changes to agent-blackboard are documented here.
 
+## [v0.4.0] - 2026-12-19
+
+### Added
+
+- `core/team_bindings.py`: read-only loader for `$CODYNC_HOME/blackboard/team_bindings.json`
+  (schema `codync-diy/blackboard-bindings/v1`) projected by root `codync-diy sync`;
+  exposes `load_team_bindings`, `member_entry`, `members_for_blackboard_role`, and
+  `lens_bindings`. Missing file returns `None`; malformed content raises
+  `TeamBindingsError`. Standard library only, no cross-extension imports.
+- `tests/test_team_bindings.py` covering missing/valid/malformed bindings and queries.
+- `core/team_profile.py` consuming the repository-root shared
+  `schemas/team-profile.schema.json` and shared examples
+  (`schemas/examples/team_profile.example.json`,
+  `schemas/examples/team_profile.legacy.example.json`): strict validation of the
+  single `bpc.manage/v1` profile (organization/company/companies/members or
+  legacy admin/lead/workers/lenses, `blackboard` block, governance admin/lead,
+  workers, lenses, transport booleans must be false, globally unique
+  role/member identifiers, strict JSON duplicate-key rejection), default
+  profile path `~/.codync/diy/team_profile.json`, runtime normalization
+  (`codync.blackboard/team-profile-runtime/v1`), identity validation, role
+  lookup, and commander-first action authorization (every task-level
+  `LEAD_ACTIONS` including `terminal_brief` hard-checks
+  `actor_id == control["commander_id"]` when `control` is supplied; only
+  admin emergency control-plane actions `force_cancel` /
+  `emergency_supersede` are exempt).
+- `gate_git_metadata` optional Spec boolean (default `false`): default gate
+  sandbox stays `.git`-free; when true `GateRunner` initializes only a fresh
+  single-commit synthetic `.git` for the full snapshot tree (including files
+  matched by `.gitignore`), with no host history,
+  remotes, or blackboard paths and never mounting the host repository `.git`.
+- `core/task_control.py`: per-task `collab/marker.json` + `control.json` with
+  hash-chained `control-history.jsonl`; lifecycle operations, commander
+  handoff, supersede/cancel coordination, cancellation fence helpers,
+  board/control reconciliation and terminal mirroring, POSIX process-tree
+  tracking/termination with start-time/token identity checks.
+- `core/lenses.py`: strict lens/defect/output/bundle validation, deterministic
+  patch path derivation and boundary/frozen checks, deterministic git worktree
+  patch application with commit identity and cleanup, parallel `LensRunner`
+  with fresh `git archive` sandboxes, per-lens output reuse, and review bundle
+  persistence. Runtime self-review guards reject lens output whose
+  `session_id` equals the producer session or whose lens bot equals the
+  artifact producer, and synthetic error sessions never collide with
+  `producer_session_id`. Added explicit `merge_patch_back` (clean target
+  worktree check, branch/commit validation, fast-forward only, idempotent
+  already-merged result, never `reset --hard`) and `gc_patch_branches`;
+  `core/patch_maintenance.py` exposes `merge-back` / `gc-branches` CLI.
+- `core/collaboration.py`: `HighSpeedRunner` / `run_high_speed_task` with
+  commander enforcement, developer feedback from prior bundles, gate/review
+  cycling, direct-patch artifact revision, phase-based crash recovery,
+  single-pass lens execution per artifact, and at-most-once terminal brief
+  delivery. `DONE` results carry `final_artifact`
+  (`artifact_id`/`commit_sha`/`branch`/`repo_root`); auto merge-back is opt-in
+  via `auto_merge_back=True` + `merge_back_target` and no longer resets or
+  cleans any worktree implicitly.
+- `AuthorizationError` in `core/errors.py`; optional `actor_id` propagation
+  through Board mutations and `GateRunner`.
+- `ARTIFACT_REVISED` history event and `history-event.schema.json` 1.1.0;
+  `Board.revise_artifact` in `VERIFYING`, cancellation fence checks on Board
+  mutations, and fail-closed control authorization for controlled tasks.
+- `format_brief(..., max_chars=...)` support for profile-configured terminal
+  brief limits up to 150 code points (default output unchanged).
+- CLI adapter `lens_cmd`, `process_tracker`, subprocess token environment,
+  timeout process-tree cleanup, and durable outbox/command notification dedupe.
+- Collaboration test suite (`tests/test_collaboration.py`) and additional
+  mutation cases.
+
+### Changed
+
+- `core/board-state-machine-spec.md` documents the generalized collaboration
+  layer, collaboration files, revised artifact transition, and recovery rules.
+- Existing legacy tasks without collaboration marker/control keep their
+  previous behavior; controlled tasks fail closed on missing or corrupt
+  control state.
+
+### Fixed
+
+- Collab marker/control `task_id` must match the task directory; cross-task
+  copies fail closed instead of authorizing dispatch.
+- Control updates persist `control.json` before appending `control-history.jsonl`;
+  crash gaps/fences reconcile in load/get without bricking recoverable tasks.
+- Supersede retries initialize/link the new task control idempotently, parent
+  reconciliation requires explicit authorization on controlled tasks, and
+  `create_task` checks parent cancellation fences.
+- Team-profile schema/runtime validation rejects dot segments, path escapes,
+  and identifier whitespace/control characters; lens review status prioritizes
+  exit2 over exit1; process-tree termination verifies pgrp/start-time before
+  `killpg`.
+- CLI `notify_cmd` is tracked/tokenized and records the ledger only after
+  success; Board commit failures roll back task files; lens patch paths/branches
+  fail closed on invalid UTF-8/branch names; quiet mode still delivers the
+  terminal brief.
+- Multi-task lock ordering is a global parent-first lexicographic topological
+  order, preventing concurrent supersede deadlocks; commander authorization is
+  uniform: when a control document is supplied every task-level lead action
+  (including `terminal_brief`) requires the actor to equal the current
+  `commander_id`, closing both stale-lead double command after handoff and the
+  admin `terminal_brief` bypass before any handoff. Only admin emergency
+  control-plane actions (`force_cancel` / `emergency_supersede`) are exempt.
+- Controlled-task board read methods and `load_control_optional` are pure (no
+  control/history writes, no process kills); legacy tasks without control keep
+  their previous compatibility behavior. Explicit control get/mutations
+  reconcile history, fences, and tracked processes. Terminal `mark_notified`
+  falls back to the current commander when `terminal_commander_id` is null.
+- Quiet mode (`boss_active=false` / `quiet_when_human_away=true`) suppresses
+  process/progress messages but still delivers exactly one terminal brief for
+  `DONE` / `BLOCKED_FOR_HUMAN` within the configured <=150-char limit.
+- Review bundles validate task-directory/round identity, profile lens ids/modes,
+  artifact/commit/snapshot identity, and `phase.bundle_path` candidates load
+  exactly the verified file; revised artifact re-gates require a passing bundle.
+- Supersede rejects conflicting CANCELLED fences, orphan control history fails
+  closed, lens identifiers reject whitespace/control characters, and a public
+  admin-authorized idempotent `cancel_task` API now coordinates fence,
+  termination, control status, and history.
+- Rework feedback validates the previous round bundle against its artifact
+  (artifact id, commit sha, snapshot sha), and phase bundle loading requires a
+  matching `bundle_sha256` binding.
+
 ## [v0.1.0] - 2026-12-18
 
 ### Added

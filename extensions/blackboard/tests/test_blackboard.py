@@ -37,6 +37,7 @@ from core.errors import (
 from core.gate_runner import GateRunner, parse_name_status_z
 from core.validation import (
     glob_match,
+    normalize_spec,
     validate_artifact,
     validate_glob_pattern,
     validate_repo_path,
@@ -202,6 +203,7 @@ def make_spec(
     title: str = "Test task",
     objective: str = "Do the test task",
     verification: dict | None = None,
+    gate_git_metadata: bool | None = None,
 ) -> dict:
     spec = {
         "schema_version": "1.1.0",
@@ -222,6 +224,8 @@ def make_spec(
         spec["child_task_ids"] = list(children)
     if verification is not None:
         spec["verification"] = verification
+    if gate_git_metadata is not None:
+        spec["gate_git_metadata"] = gate_git_metadata
     return spec
 
 
@@ -1643,6 +1647,95 @@ class BoardTestCase(unittest.TestCase):
         self.board.submit_artifact(task_id, artifact)
         state = GateRunner(self.board).run(task_id)
         self.assertEqual(state["state"], "VERIFYING")
+
+    def test_gate_git_metadata_default_off_and_opt_in_synthetic_git(self):
+        # schema/validation opt-in boolean, default false.
+        plain_spec = make_spec("task-git-default", self.repo, self.base)
+        validate_spec(plain_spec)
+        self.assertIs(normalize_spec(plain_spec)["gate_git_metadata"], False)
+        enabled_spec = make_spec(
+            "task-git-enabled", self.repo, self.base, gate_git_metadata=True
+        )
+        validate_spec(enabled_spec)
+        bad_spec = make_spec("task-git-bad", self.repo, self.base)
+        bad_spec["gate_git_metadata"] = "true"
+        with self.assertRaises(ValidationError):
+            validate_spec(bad_spec)
+
+        # Host repo has a remote and a second branch commit.
+        run_git(
+            self.repo,
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/repo.git",
+        )
+
+        # Default: clean archive has no .git at all.
+        task_default = "task-git-default-run"
+        self.create_task(
+            task_default,
+            commands=[{"id": "no-git", "command": "test ! -e .git"}],
+        )
+        self.board.dispatch(task_default)
+        artifact = self.artifact_for(task_default, {"out.txt": "ok\n"})
+        self.board.submit_artifact(task_default, artifact)
+        state = GateRunner(self.board).run(task_default)
+        self.assertEqual(state["state"], "VERIFYING")
+
+        # Opt-in: fresh single-commit synthetic .git for the snapshot tree only.
+        task_enabled = "task-git-enabled-run"
+        self.create_task(
+            task_enabled,
+            gate_git_metadata=True,
+            commands=[
+                {
+                    "id": "synthetic-git",
+                    "command": (
+                        'test -d .git && '
+                        'test "$(git rev-list --all --count)" = "1" && '
+                        'test "$(git rev-list --count HEAD)" = "1" && '
+                        'test -z "$(git remote)" && '
+                        'test "$(git log -1 --format=%s)" = "synthetic snapshot" && '
+                        'test "$(git rev-parse HEAD^{tree})" = "$(git write-tree)" && '
+                        'test "$(git status --porcelain)" = "" && '
+                        'test ! -e .git/objects/info/alternates && '
+                        'test ! -e history.jsonl && test ! -e state.json'
+                    ),
+                }
+            ],
+        )
+        self.board.dispatch(task_enabled)
+        artifact2 = self.artifact_for(task_enabled, {"out.txt": "ok\n"})
+        self.board.submit_artifact(task_enabled, artifact2)
+        state2 = GateRunner(self.board).run(task_enabled)
+        self.assertEqual(state2["state"], "VERIFYING")
+
+        # Snapshot files matched by the snapshot's own .gitignore must still be
+        # represented in the synthetic single commit.
+        task_ignored = "task-git-enabled-ignored"
+        self.create_task(
+            task_ignored,
+            gate_git_metadata=True,
+            commands=[
+                {
+                    "id": "ignored-file-committed",
+                    "command": (
+                        'test -f ignored.txt && '
+                        'git ls-files --error-unmatch ignored.txt && '
+                        'test "$(git show HEAD:ignored.txt)" = "kept"'
+                    ),
+                }
+            ],
+        )
+        self.board.dispatch(task_ignored)
+        artifact3 = self.artifact_for(
+            task_ignored,
+            {".gitignore": "ignored.txt\n", "ignored.txt": "kept\n"},
+        )
+        self.board.submit_artifact(task_ignored, artifact3)
+        state3 = GateRunner(self.board).run(task_ignored)
+        self.assertEqual(state3["state"], "VERIFYING")
 
     def test_task_locks_cover_parent_and_existing_children(self):
         parent_id = "task-lock-parent"

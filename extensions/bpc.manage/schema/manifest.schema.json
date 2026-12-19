@@ -1,0 +1,252 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bpc.manage:schema:manifest:v1",
+  "title": "bpc.manage per-bot manifest",
+  "description": "Minimal per-bot manifest for bpc.manage. Binds one bot to the team profile and declares role, interaction-mode defaults, included fragments, on-demand pointers, optional locked policy replacement, optional install root, declared overrides, budget, and deploy target. The document schema identifier is 'bpc.manage/v1'.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "company",
+    "role",
+    "includes",
+    "deploy"
+  ],
+  "properties": {
+    "schema": {
+      "const": "bpc.manage/v1",
+      "description": "Schema identifier. Every bpc.manage/v1 document uses this exact string."
+    },
+    "id": {
+      "$ref": "#/$defs/slug",
+      "description": "Stable bot key. For role 'worker' it must match a key in team_profile.workers (or a member with a worker:* capability); for role 'lens' a key in team_profile.lenses (or a member with a lens:* capability); for role 'member' a key in team_profile.members; for role 'admin' or 'lead' a legacy singleton slot or a matching member entry."
+    },
+    "company": {
+      "$ref": "#/$defs/slug",
+      "description": "Company profile key. Must equal team_profile.company.id; binds this manifest to a team_profile.json."
+    },
+    "role": {
+      "type": "string",
+      "enum": [
+        "admin",
+        "lead",
+        "worker",
+        "lens",
+        "member"
+      ],
+      "description": "Role kind. Legacy kinds select team_profile.admin, team_profile.lead (optional), team_profile.workers[id], or team_profile.lenses[id]. The new 'member' kind selects team_profile.members[id] and auto-selects the role template from governance_role and capabilities unless an explicit builtin role template is included."
+    },
+    "interaction_mode": {
+      "$ref": "#/$defs/interactionMode",
+      "description": "Explicit interaction-mode defaults for this bot (manifest > role entry > schema default). Defaults: x-as-a-service; mix 80/15/5."
+    },
+    "includes": {
+      "type": "array",
+      "minItems": 0,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/fragmentRef"
+      },
+      "description": "Ordered md fragment references. Earlier entries are higher layers; later entries are lower layers and must not silently replace an earlier addressable id. For legacy roles at least one include is required and a typical manifest lists one built-in role template. For role 'member', includes may be empty: the compiler selects builtin:templates/roles/<role>.md from governance_role and capabilities when no built-in role template is listed."
+    },
+    "on_demand": {
+      "type": "array",
+      "uniqueItems": true,
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/onDemandEntry"
+      },
+      "description": "Progressive-disclosure pointers to deeper md/skill files. Entries are referenced by trigger words and are not inlined into standing instructions. Sources are copied read-only by install-on-demand to <install-root>/bpc.manage/on_demand/<id>.md and compiled pointers print that real readable path, never a local:/builtin: symbol. They must not duplicate MCP Tool Schema parameters."
+    },
+    "overrides": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/overrideEntry"
+      },
+      "description": "Explicitly declared overrides for non-locked fragment or section targets. Any conflicting duplicate id without a matching declared override fails compilation with exit 1; any override targeting a locked: true fragment or section fails with exit 1."
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {
+        "warn_chars": 2600,
+        "max_chars": 3800
+      },
+      "properties": {
+        "warn_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3800,
+          "default": 2600,
+          "description": "Warn threshold for compiled standing-instruction length in characters. Recommended compiled range is 1500-2600 characters; crossing warn_chars emits a warning but does not fail."
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3800,
+          "default": 3800,
+          "description": "Hard maximum in characters for compiled standing instructions. 3800 leaves margin under the host updateBot limit of 4000 characters. Exceeding max_chars fails with exit 1. warn_chars must not exceed max_chars."
+        }
+      }
+    },
+    "deploy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target"
+      ],
+      "properties": {
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Target bot handle accepted by the host updateBot tool. Real deployment targets belong only in private deployment configuration and are never committed to the public repository; examples use placeholders."
+        },
+        "via": {
+          "const": "updateBot",
+          "default": "updateBot",
+          "description": "The only supported deployment path. Calling private host APIs directly is forbidden."
+        }
+      },
+      "description": "Deployment binding. apply may only write through host updateBot."
+    },
+    "on_demand_install_root": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "description": "Optional deterministic install root for read-only on_demand documents when --install-root is not passed. Relative paths resolve against --local-root. Must be outside the public repository."
+    },
+    "policy": {
+      "$ref": "#/$defs/fragmentRef",
+      "description": "Optional fragment reference (whole fragment) to a locked policy document that replaces the built-in hard-red-lines section of the selected role template. The referenced fragment must be locked: true."
+    }
+  },
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,47}$",
+      "description": "Lowercase ASCII identifier: letters, digits, and hyphens; starts with a letter or digit; 2-48 characters."
+    },
+    "address": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,47}(#[a-z0-9][a-z0-9-]{0,47})?$",
+      "description": "Addressable fragment id, or fragment-id#section-id for a single marked section."
+    },
+    "fragmentRef": {
+      "type": "string",
+      "pattern": "^(builtin|local):(?!.*\\.\\.)(?!.*//)[A-Za-z0-9][A-Za-z0-9._/-]*(#[a-z0-9][a-z0-9-]{0,47})?$",
+      "description": "Fragment reference. 'builtin:<path>' resolves under extensions/bpc.manage/ (shipped public templates); 'local:<path>' resolves under the private deployment config directory. Paths are relative, contain no '..' or empty segments, and may end with #<section-id> to select one marked section. Compiled on_demand output never contains these symbolic prefixes; it prints the installed readable path instead."
+    },
+    "onDemandEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "ref",
+        "triggers"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug",
+          "description": "Stable pointer id used by checklists in compiled standing instructions."
+        },
+        "ref": {
+          "$ref": "#/$defs/fragmentRef",
+          "description": "Deeper md/skill document to load only when a trigger matches."
+        },
+        "triggers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "description": "Short trigger words or phrases shown in the standing checklist. No inline content."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "Optional one-line purpose of the pointer."
+        }
+      }
+    },
+    "overrideEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "with",
+        "reason"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/address",
+          "description": "Non-locked fragment id ('fragment-id') or section address ('fragment-id#section-id') being intentionally replaced."
+        },
+        "with": {
+          "$ref": "#/$defs/fragmentRef",
+          "description": "Replacement fragment or section reference. Must not itself target or redefine a locked id."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Why this override is declared. Required so overrides are explicit, reviewable, and never silent."
+        }
+      }
+    },
+    "interactionMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Explicit interaction-mode configuration. Mode names are 'x-as-a-service', 'collaboration' (time-boxed), and 'facilitating'. The mix percentages must sum to 100; the compiler checks this and fails with exit 1 when it does not.",
+      "properties": {
+        "default": {
+          "type": "string",
+          "enum": [
+            "x-as-a-service",
+            "collaboration",
+            "facilitating"
+          ],
+          "default": "x-as-a-service",
+          "description": "Default interaction mode for most turns. Schema default is x-as-a-service (about 80% baseline)."
+        },
+        "mix": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {
+            "x_as_a_service": 80,
+            "collaboration": 15,
+            "facilitating": 5
+          },
+          "properties": {
+            "x_as_a_service": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 80
+            },
+            "collaboration": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 15
+            },
+            "facilitating": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 5
+            }
+          },
+          "description": "Target mode mix in percent: x-as-a-service default about 80%, time-boxed collaboration about 15%, facilitating about 5%. Sum must be 100."
+        }
+      }
+    }
+  }
+}

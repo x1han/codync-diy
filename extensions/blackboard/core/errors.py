@@ -19,3 +19,7 @@ class IntegrityError(BoardError):
 
 class LockTimeout(BoardError, TimeoutError):
     """Could not acquire a board lock within the configured timeout."""
+
+
+class AuthorizationError(BoardError):
+    """Actor is not authorized for the requested collaboration action."""

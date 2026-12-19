@@ -1,0 +1,115 @@
+{
+  "schema": "bpc.manage/v1",
+  "organization": {
+    "id": "example-org",
+    "name": "Example Organization"
+  },
+  "company": {
+    "id": "example-org",
+    "name": "Example Organization"
+  },
+  "companies": [
+    {
+      "id": "example-org",
+      "name": "Example Organization"
+    },
+    {
+      "id": "example-org-labs",
+      "name": "Example Organization Labs"
+    }
+  ],
+  "members": {
+    "example-admin": {
+      "name": "Example Admin",
+      "title": "Team Administrator",
+      "governance_role": "admin",
+      "capabilities": [],
+      "identity_anchor": "Maintain team configuration and deployment hygiene for Example Organization.",
+      "interaction_mode": {
+        "default": "x-as-a-service"
+      }
+    },
+    "example-lead": {
+      "name": "Example Lead",
+      "title": "Team Lead",
+      "governance_role": "lead",
+      "capabilities": [],
+      "identity_anchor": "Coordinate bounded work, keep acceptance criteria explicit, and surface unresolved conflicts."
+    },
+    "example-worker-code": {
+      "name": "Example Worker Code",
+      "title": "Implementation Worker",
+      "governance_role": "member",
+      "capabilities": [
+        "worker:code"
+      ],
+      "identity_anchor": "Execute assigned work directly and report observed evidence.",
+      "interaction_mode": {
+        "default": "x-as-a-service",
+        "mix": {
+          "x_as_a_service": 80,
+          "collaboration": 15,
+          "facilitating": 5
+        }
+      }
+    },
+    "example-lens-verdict": {
+      "name": "Example Lens Verdict",
+      "title": "Independent Reviewer",
+      "governance_role": "member",
+      "capabilities": [
+        "lens:verdict_only"
+      ],
+      "identity_anchor": "Check claims against external criteria and state verdicts without deferring to the proposer.",
+      "interaction_mode": {
+        "default": "x-as-a-service"
+      }
+    },
+    "example-worker-design": {
+      "name": "Example Worker Design",
+      "title": "Design Worker",
+      "governance_role": "member",
+      "capabilities": [
+        "worker:design",
+        "lens:direct_patch"
+      ],
+      "identity_anchor": "Design small, verifiable changes and apply direct patches only when asked."
+    }
+  },
+  "outreach": {
+    "briefing_mode": "dri",
+    "allow_cross_group_reach": false,
+    "brief_quota_without_boss": 3,
+    "strict_workorder": false
+  },
+  "blackboard": {
+    "primary_group": "example-team",
+    "quiet_when_human_away": true,
+    "terminal_brief_max_chars": 150,
+    "lenses": {
+      "example-lens-verdict": {
+        "bot": "example-lens-verdict",
+        "scope_globs": [
+          "**"
+        ],
+        "allowed_patch_globs": [],
+        "mode": "VERDICT_ONLY"
+      },
+      "example-lens-direct-patch": {
+        "bot": "example-worker-design",
+        "scope_globs": [
+          "src/**"
+        ],
+        "allowed_patch_globs": [
+          "src/**"
+        ],
+        "rubric_path": "docs/lens-rubric.md",
+        "mode": "DIRECT_PATCH"
+      }
+    },
+    "transport": {
+      "allow_message_bot_for_formal_deliverables": false,
+      "allow_brief_in_pair_groups": false
+    }
+  }
+}
