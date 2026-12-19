@@ -108,35 +108,35 @@ python3 extensions/bpc.manage/scripts/bpc_manage.py rollback \
 3. 宿主数据库 `$CODYNC_HOME/codync.db` 中匹配 `deploy.target` 的 bot 的 `config.cwd`；
 4. `$CODYNC_HOME/bots/<bot-id>/workspace`。
 
-无法确定安装根、宿主数据库缺失或目标不可解析时返回 exit 2。安装根必须位于公开仓目录树之外（否则 exit 2）。`on_demand` 文档安装到 `<install-root>/bpc.manage/on_demand/<id>.md`，写入为原子写入 + 权限 `0444`；同一 manifest 的 `on_demand` id 不可重复（exit 1）。安装/校验拒绝任一符号链接组件、逃逸安装根或符号链接循环（exit 2）。`install-on-demand` 编译后只做安装和状态汇报；`validate` / `build` / `diff --against` / `diff --live` / `check-live` / `apply` 都会校验已安装目标存在、为普通可读文件、只读且内容 SHA-256 与源文档一致：缺失/可写/hash 漂移 exit 1，符号链接/不可读 exit 2。编译产物中的 `## On-demand pointers` 行输出真实可读路径，不含 `local:` 或 `builtin:` 符号引用。
+无法确定安装根、宿主数据库缺失或目标不可解析时返回 exit 2。未提供 `--install-root` 或 `manifest.on_demand_install_root` 时，含 `on_demand` 的命令会读取 `$CODYNC_HOME/codync.db`（缺失即 exit 2）或落入 `$CODYNC_HOME/bots/<bot-id>/workspace`。安装根必须位于公开仓目录树之外（否则 exit 2）。`on_demand` 文档安装到 `<install-root>/bpc.manage/on_demand/<id>.md`，写入为原子写入 + 权限 `0444`；同一 manifest 的 `on_demand` id 不可重复（exit 1）。安装/校验拒绝任一符号链接组件、逃逸安装根或符号链接循环（exit 2）。`install-on-demand` 编译后只做安装和状态汇报；`validate` / `build` / `diff --against` / `diff --live` / `check-live` / `apply` 都会校验已安装目标存在、为普通可读文件、只读且内容 SHA-256 与源文档一致：缺失/可写/hash 漂移 exit 1，符号链接/不可读 exit 2。编译产物中的 `## On-demand pointers` 行输出真实可读路径，不含 `local:` 或 `builtin:` 符号引用。
 
 ### `rollback` 语义
 
 - 只接受现有 `bpc.manage/rollback/v1` 快照，读取 `target`、`bot_id`、`previous_description`、`previous_sha256`（以及可选 `previous_chars` 一致性校验）。
-- 快照缺失/不可读/非 UTF-8 exit 2；JSON 非法、schema 不符、必需字段缺失或类型错误、`previous_sha256`/`previous_chars` 与 `previous_description` 不一致 exit 1。
+- 快照缺失/不可读/非 UTF-8 exit 2；JSON 非法、schema 不符、必需字段缺失或类型错误、字段字符串含 lone surrogate、`previous_sha256`/`previous_chars` 与 `previous_description` 不一致 exit 1；所有校验在任何状态目录创建或写盘之前完成。回滚按 `bot_id` 定位，若 `target` 在宿主数据库中唯一匹配到另一个活动 bot 则 exit 1 拒绝。
 - 通过宿主数据库只读解析 `bot_id` 当前描述；当前描述已等于快照 `previous_description` 时返回 0 且不发请求、不写新快照。
-- `--dry-run` 只校验并展示当前/恢复 hash 与字符数，不发请求、不写新快照。
+- `--dry-run` 只校验并展示当前/恢复 hash 与字符数，不发请求、不写新快照；与 `apply --dry-run` 一样，仍需可读 token、合法 `CODYNC_PORT`、可读宿主数据库与目标 bot。
 - 实际写入前先在状态目录（默认 `$CODYNC_HOME/bpc.manage/state`，可用 `--state-dir` 覆盖）原子写入一份新的 `bpc.manage/rollback/v1` 快照（记录当前描述，便于再次回滚），随后仅调用 `POST http://127.0.0.1:$CODYNC_PORT/api/updateBot`，再从宿主数据库回读校验 hash。
 - `updateBot` 失败返回 exit 2 并提示新快照路径；回读不一致返回 exit 1 并提示新快照路径；不会部分写入宿主描述。输出不泄漏 token，错误中的 token 统一替换为 `[REDACTED]`。
 
 ### 其他命令要点
 
 - `validate-profile` 只校验 `team_profile.json`，输出 `validate-profile: ok profile_sha256=<sha>`。
-- `build` 输出 `chars`、`estimated_tokens`（`ceil(chars / 4)`）、`bundle_sha256`（UTF-8 编译文本的 SHA-256）与 `budget`（`ok` / `warn`）。`chars` 是实际写入的编译文本字符数（含末尾单个 LF）。同输入同字节、同 hash。超过 `max_chars` 返回 exit 1 且不写产物；超过 `warn_chars` 仅告警并返回 0。随仓示例 `examples/manifest.example.json` 配示例 `on_demand` 与中文 `shared/policy.md` 编译为 2116 字符，属 `budget=ok`。
+- `build` 输出 `chars`、`estimated_tokens`（`ceil(chars / 4)`）、`bundle_sha256`（UTF-8 编译文本的 SHA-256）与 `budget`（`ok` / `warn`）。`chars` 是实际写入的编译文本字符数（含末尾单个 LF）。同输入同字节、同 hash。超过 `max_chars` 返回 exit 1 且不写产物；超过 `warn_chars` 仅告警并返回 0。随仓示例 `examples/manifest.example.json` 配示例 `on_demand` 与中文 `shared/policy.md` 编译时，字符数随 `--install-root` 绝对路径长度线性变化（路径每增加 1 字符，结果增加 1 字符）：例如安装根路径为 25/27/108 字符时分别得到 2114/2116/2197 字符（均属 `budget=ok`）；2116 对应 27 字符安装根路径，不是固定值。
 - `diff`：一致返回 0；有差异返回 1（打印 unified diff 与增删行数摘要）；文件不可读或参数不合法返回 2。三种只读模式：`--against FILE` 对比编译结果与本地快照；`--live` 对比编译结果与线上 Bot；`--left FILE --right FILE` 对比任意两份文件。
 - `check-live`：一致返回 0；漂移返回 1；无法判定（缺 token、数据库不可读、目标不存在/歧义/已删除等）返回 2。输出 `target`、`bot_id`、长度与 SHA-256（match 行含 `chars` 与 `sha256`；drift 行含 `expected_*` 与 `live_*`），不打印 token 或凭据。
 - `apply`：先执行完整校验与预算检查（硬上限 3800 字符）；目标与线上一致时返回 0 且不发请求。
 - `apply --dry-run`：不发请求、不写快照，但仍需可读 token、合法 `CODYNC_PORT` 与可解析的线上目标（先解析线上状态才能判断是否一致或展示计划变更）。
 - `apply` 实际写入前把 `previous_description` 与前后 hash 以临时文件 + `fsync` + `os.replace` 原子写入状态目录（文件权限 `0600`，默认 `$CODYNC_HOME/bpc.manage/state`，可用 `--state-dir` 覆盖），随后只调用 `POST http://127.0.0.1:$CODYNC_PORT/api/updateBot`（默认端口 19222，禁用环境代理与重定向），写后从宿主数据库回读校验 hash：不一致返回 1，数据库不可读/记录缺失/配置畸形返回 2（不回退信任 API 响应）。
-- `--codync-home` 可在 `install-on-demand`、`validate`、`build`、`check-live`、`apply`、`rollback` 中覆盖 `$CODYNC_HOME`；宿主环境变量 `CODYNC_HOME`（默认 `~/.codync`）、`CODYNC_PORT`（默认 `19222`，取值 1–65535）。
+- `--codync-home` 可在 `validate`、`build`、`install-on-demand`、`diff`、`check-live`、`apply`、`rollback` 中覆盖 `$CODYNC_HOME`（`validate-profile` 仅接受 `--profile`，不支持 `--codync-home`）；宿主环境变量 `CODYNC_HOME`（默认 `~/.codync`）、`CODYNC_PORT`（默认 `19222`，取值 1–65535）。各命令实际支持的选项：`validate-profile` 仅 `--profile`；`validate`/`build`/`install-on-demand`/`diff`/`check-live`/`apply` 共用 `--profile`、`--manifest`、`--local-root`、`--builtin-root`、`--install-root`、`--codync-home`（`diff` 的 `--profile`/`--manifest` 仅在编译模式必需）；`build` 另需 `--out`，`install-on-demand` 另支持 `--dry-run`，`diff` 另支持 `--against`/`--live`/`--left`/`--right`，`apply` 另支持 `--state-dir` 与 `--dry-run`；`rollback` 支持必需 `--snapshot` 及 `--codync-home`、`--state-dir`、`--dry-run`。
 
 ### 退出码
 
 | 退出码 | 含义 |
 |---|---|
 | `0` | 成功（允许 `warn_chars` 告警） |
-| `1` | 确定性校验失败或冲突：Schema 不合法、未知/缺值变量、输入字符串含不可编码的 lone surrogate、缺少 front matter 必需 `id`、缺少角色绑定或 lead 未配置、占比之和不为 100、`warn_chars` 大于 `max_chars`、未声明 override 的重复地址、override 指向锁定目标或包含锁定内容、悬空引用、`policy` 片段未锁定或引用节、`on_demand` id 重复、已安装 `on_demand` 目标缺失/可写/hash 漂移、超过 `max_chars`、`diff` 发现差异、`check-live` 漂移、`apply`/`rollback` 回读不一致、`rollback` 快照 schema/字段/hash 不合法 |
-| `2` | 不可判定或用法/状态错误：front matter/节标记语法畸形、非法 `locked` 值、同片段重复节 id、冲突 override 声明、锁定元数据互相矛盾、路径解析失败（如 symlink loop）或 `on_demand` 安装根/目标含符号链接或逃逸/位于公开仓内、无法确定安装根、输出/状态目录不可写、无法读取输入文件或线上状态/宿主 token/数据库、宿主 API 失败、`rollback` 快照不可读/非 UTF-8、用法错误 |
+| `1` | 确定性校验失败或冲突：Schema 不合法、未知/缺值变量、输入字符串含不可编码的 lone surrogate；team_profile/manifest 缺失、不可读、非 UTF-8 或不是合法 JSON 对象；普通片段（includes/override/policy）缺失、不是普通文件或越出根（悬空引用）；缺少 front matter 必需 `id`、缺少角色绑定或 lead 未配置、占比之和不为 100、`warn_chars` 大于 `max_chars`、未声明 override 的重复地址、override 指向锁定目标或包含锁定内容、`policy` 片段未锁定或引用节、`on_demand` id 重复、`on_demand` 源文档编码非法（非法 UTF-8）或源引用越出 `local:`/`builtin:` 根、已安装 `on_demand` 目标缺失/可写/hash 漂移、超过 `max_chars`、`diff` 发现差异、`check-live` 漂移、`apply`/`rollback` 回读不一致、`rollback` 快照 schema/字段/hash/lone surrogate 不合法或 `target` 与 `bot_id` 交叉校验冲突 |
+| `2` | 不可判定或用法/状态错误：front matter/节标记语法畸形、非法 `locked` 值、同片段重复节 id、冲突 override 声明、锁定元数据互相矛盾、路径解析失败（如 symlink loop）、普通片段不可读（IO 错误）或非 UTF-8、`on_demand` 安装根/目标含符号链接或逃逸/位于公开仓内、无法确定安装根、`on_demand` 源文档缺失/不是普通文件/不可读、`diff` 输入文件缺失/不可读/非 UTF-8、输出/状态目录不可写、无法读取线上状态/宿主 token/数据库、宿主 API 失败、`rollback` 快照不可读/非 UTF-8、用法错误 |
 
 ### 实现补充约定（与 SPEC 一致）
 
@@ -146,9 +146,9 @@ python3 extensions/bpc.manage/scripts/bpc_manage.py rollback \
 - `interaction_mode` 按字段逐级取值（`manifest` > 角色条目 > Schema 默认 `x-as-a-service` / `80/15/5`）；`mix` 的三个占比键也按键逐级覆盖，解析后的三档占比总和必须为 100（否则 exit 1）。
 - override 内容替换目标地址在编译输出中的首次出现（重复定义的后续出现被抑制），不作为新地址加入地址空间；替换片段自身声明的地址不得与已包含地址（目标本身除外）或其他替换片段冲突，也不得重定义任何锁定 id，否则 exit 1。`target` 为整片段时，若该片段含任何锁定节则拒绝（exit 1），避免整片段替换删除锁定红线。
 - 代码块（fenced code）内的 `#` 标题与节标记按正文处理，不参与节边界与元数据解析。
-- `on_demand` 引用的文件在 `install-on-demand` 与编译类命令中读取并计算 SHA-256；缺失/不可读 exit 2，重复 id exit 1。`validate` 不再允许缺失深层文档。
+- `on_demand` 引用的文件在 `install-on-demand` 与编译类命令中读取并计算 SHA-256；源文档缺失/不是普通文件/不可读 exit 2，源文档非法 UTF-8 exit 1，源引用越出 `local:`/`builtin:` 根 exit 1，重复 id exit 1。`validate` 不再允许缺失深层文档（已安装目标缺失 exit 1）。
 - 路径解析失败（例如 symlink loop 的片段引用、`--local-root`、`--builtin-root`、`--out`、`--state-dir`、`--install-root`）按 exit 2 受控拒绝：打印 `bpc.manage: error:`，不打印 traceback、不写盘。
-- JSON 输入字符串必须可编码为 UTF-8；lone surrogate（如 `\ud800`）在 `validate` 与 `build` 阶段一致以 exit 1 受控拒绝，不打印 traceback、不写产物。
+- JSON 输入字符串必须可编码为 UTF-8；lone surrogate（如 `\ud800`）在 `validate`、`build` 与 `rollback` 快照校验阶段一致以 exit 1 受控拒绝，不打印 traceback、不写产物；`rollback` 在任何状态目录创建或写盘之前完成校验。
 - 退出码 1 或 2 时不写出编译产物、不回读部署、不覆盖已有产物。
 - 角色条目与 manifest 的 `company`（可选字段）填写时必须与 `manifest.company` 一致，否则 exit 1；`governance_role` 必须为 `admin` / `lead` / `member`；`capabilities` 元素必须匹配 `^(worker|lens):[a-z0-9][a-z0-9_-]{0,47}$`（违例 exit 1）。`member` 清单必须能在 `members[manifest.id]` 找到条目；若 `governance_role` 为 `member`，至少有一个 `worker:*` 或 `lens:*` 能力标签才能选出模板。
 - `policy` 引用的片段必须 `locked: true`、只能整片段引用（不能带 `#section`）、片段 `role`（如有）必须在允许模板集合内；命中后编译器跳过内置模板的 `hard-red-lines` 节并在原位置输出该锁定片段。

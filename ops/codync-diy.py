@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -103,10 +104,16 @@ def redact(text: str, codync_home: Path) -> str:
 
 
 def atomic_write_bytes(path: Path, data: bytes, mode: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent)
-    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise CliError(2, f"cannot create output directory {path.parent}: {error}")
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent)
+        )
+    except OSError as error:
+        raise CliError(2, f"cannot create temporary file in {path.parent}: {error}")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -114,23 +121,112 @@ def atomic_write_bytes(path: Path, data: bytes, mode: int) -> None:
             os.fsync(handle.fileno())
         os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
-    except BaseException:
+    except BaseException as error:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
+        if isinstance(error, OSError):
+            raise CliError(2, f"cannot write {path}: {error}")
         raise
 
 
-def backup_existing(path: Path, stamp: str | None = None) -> Path:
+def next_backup_path(path: Path, stamp: str | None = None) -> Path:
     stamp = stamp or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     candidate = path.with_name(f"{path.name}.bak.{stamp}")
     counter = 1
     while candidate.exists():
         candidate = path.with_name(f"{path.name}.bak.{stamp}-{counter}")
         counter += 1
-    shutil.copy2(path, candidate)
     return candidate
+
+
+def backup_existing(path: Path, stamp: str | None = None) -> Path:
+    candidate = next_backup_path(path, stamp)
+    try:
+        shutil.copy2(path, candidate)
+    except OSError as error:
+        try:
+            os.unlink(candidate)
+        except OSError:
+            pass
+        raise CliError(2, f"cannot back up {path}: {error}")
+    return candidate
+
+
+def _nearest_existing_path(path: Path) -> Path | None:
+    current = path
+    while True:
+        if current.exists() or current.is_symlink():
+            return current
+        if current.parent == current:
+            return None
+        current = current.parent
+
+
+def preflight_projection_target(path: Path, label: str, require_writable: bool) -> None:
+    """Validate a projection target path type and permissions before any write."""
+    if path.is_symlink():
+        raise CliError(2, f"{label} target must not be a symlink: {path}")
+    if path.exists() and not path.is_file():
+        raise CliError(2, f"{label} target is not a regular file: {path}")
+    ancestor = _nearest_existing_path(path.parent)
+    if ancestor is None:
+        raise CliError(2, f"{label} has no accessible parent directory: {path.parent}")
+    if ancestor.is_symlink() and not ancestor.exists():
+        raise CliError(2, f"{label} parent path is a broken symlink: {ancestor}")
+    if not ancestor.is_dir():
+        raise CliError(2, f"{label} parent path is not a directory: {ancestor}")
+    if require_writable and not os.access(ancestor, os.W_OK | os.X_OK):
+        raise CliError(2, f"{label} parent directory is not writable: {ancestor}")
+
+
+def apply_projection_transaction(
+    backups: list[tuple[Path, Path]],
+    writes: list[tuple[Path, bytes, int]],
+) -> None:
+    """Create backups and write all projection files, rolling back on failure."""
+    undo: list[tuple] = []
+    try:
+        for source, backup in backups:
+            try:
+                shutil.copy2(source, backup)
+            except OSError as error:
+                try:
+                    os.unlink(backup)
+                except OSError:
+                    pass
+                raise CliError(2, f"cannot back up {source}: {error}")
+            undo.append(("unlink", backup))
+        for path, data, mode in writes:
+            existed = path.exists()
+            old = path.read_bytes() if existed else None
+            old_mode = stat.S_IMODE(path.stat().st_mode) if existed else None
+            atomic_write_bytes(path, data, mode)
+            undo.append(("restore", path, old, old_mode))
+    except BaseException as error:
+        for item in reversed(undo):
+            try:
+                if item[0] == "unlink":
+                    os.unlink(item[1])
+                else:
+                    _, path, old, old_mode = item
+                    if old is None:
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+                    else:
+                        atomic_write_bytes(
+                            path, old, old_mode if old_mode is not None else 0o644
+                        )
+            except Exception:
+                pass
+        if isinstance(error, CliError):
+            raise
+        if isinstance(error, OSError):
+            raise CliError(2, f"cannot write projections: {error}")
+        raise
 
 
 def run_bpc(args: list[str], codync_home: Path) -> tuple[int, str, str]:
@@ -196,24 +292,51 @@ def load_manifests(manifests_dir: Path) -> list[tuple[Path, dict, str]]:
     return result
 
 
-def lookup_bot_cwd(codync_home: Path, target: str) -> tuple[str | None, Path | None]:
-    """Read-only lookup of a live bot's config.cwd from the host database."""
+def lookup_bot_cwd(
+    codync_home: Path, target: str
+) -> tuple[str, str | None, Path | None, str | None]:
+    """Read-only lookup of a live bot's config.cwd from the host database.
+
+    Returns ``(status, bot_id, cwd, detail)`` where status is ``ok``,
+    ``missing_db``, or ``unreadable_db``.  A missing or unreadable host
+    database is distinguishable from a readable database whose target does
+    not resolve, so on_demand manifests can fail undecidable (exit 2).
+    """
     db_path = codync_home / "codync.db"
-    if not db_path.is_file() or not target:
-        return None, None
+    if not db_path.exists():
+        return "missing_db", None, None, f"host database not found: {db_path}"
+    if not db_path.is_file():
+        return (
+            "unreadable_db",
+            None,
+            None,
+            f"host database is not a regular file: {db_path}",
+        )
     try:
         connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return None, None
+    except sqlite3.Error as error:
+        return (
+            "unreadable_db",
+            None,
+            None,
+            f"cannot open host database read-only: {error}",
+        )
     try:
         try:
             rows = connection.execute(
                 "select id, deleted, config from bots"
             ).fetchall()
-        except sqlite3.Error:
-            return None, None
+        except sqlite3.Error as error:
+            return (
+                "unreadable_db",
+                None,
+                None,
+                f"cannot read bots table from host database: {error}",
+            )
     finally:
         connection.close()
+    if not target:
+        return "ok", None, None, None
     parsed = []
     for bot_id, deleted, config in rows:
         if not isinstance(bot_id, str) or bot_id.startswith("thread-"):
@@ -261,12 +384,12 @@ def lookup_bot_cwd(codync_home: Path, target: str) -> tuple[str | None, Path | N
             if isinstance(name, str) and wanted in name.lower().split():
                 matches.append(row)
     if len(matches) != 1:
-        return None, None
+        return "ok", None, None, None
     row = matches[0]
     cwd = row["config"].get("cwd")
     if isinstance(cwd, str) and cwd.strip():
-        return row["id"], Path(cwd)
-    return row["id"], None
+        return "ok", row["id"], Path(cwd), None
+    return "ok", row["id"], None, None
 
 
 def resolve_install_root(
@@ -279,12 +402,24 @@ def resolve_install_root(
     """
     if manifest.get("on_demand_install_root"):
         return None
+    has_on_demand = bool(manifest.get("on_demand"))
     target = manifest.get("deploy", {}).get("target", "")
     if not isinstance(target, str):
         target = ""
-    bot_id, cwd = lookup_bot_cwd(codync_home, target)
+    status, bot_id, cwd, detail = lookup_bot_cwd(codync_home, target)
     if cwd is not None:
         return cwd
+    if has_on_demand and status != "ok":
+        raise CliError(
+            2,
+            f"cannot determine on_demand install root: {detail}",
+        )
+    if has_on_demand and bot_id is None:
+        raise CliError(
+            2,
+            f"cannot determine on_demand install root: deploy.target '{target}' "
+            "does not resolve to a single live bot in the host database",
+        )
     directory = bot_id or manifest.get("id")
     if not isinstance(directory, str) or not SAFE_COMPONENT_RE.match(directory):
         raise CliError(
@@ -515,6 +650,44 @@ def command_sync(args) -> int:
     profile, profile_sha = load_profile(profile_path)
     manifest_entries = load_manifests(manifests_dir)
 
+    # Preflight every projection target and compute the full projection
+    # content before writing anything, so a bad path/type/permission or a
+    # malformed existing projection fails controlled with no partial writes.
+    managed = expected_outreach_managed(profile)
+    outreach_path = codync_home / "outreach" / "group_policy.json"
+    blackboard_path = codync_home / "blackboard" / "team_bindings.json"
+    state_path = codync_home / "diy" / "projections.json"
+    require_writable = not args.dry_run
+    preflight_projection_target(
+        outreach_path, "outreach group_policy.json", require_writable
+    )
+    preflight_projection_target(
+        blackboard_path, "blackboard team_bindings.json", require_writable
+    )
+    preflight_projection_target(state_path, "projection state", require_writable)
+    existing_doc = None
+    old_bytes = None
+    if outreach_path.exists():
+        existing_doc, old_bytes = parse_json_object(
+            outreach_path, "existing group_policy.json", missing_code=1
+        )
+    new_doc, effective = project_outreach_bytes(existing_doc, managed)
+    new_bytes = pretty_json_bytes(new_doc)
+    managed_sha = sha256_bytes(canonical_json(effective))
+    outreach_file_sha = sha256_bytes(new_bytes)
+    outreach_changed = old_bytes is None or old_bytes != new_bytes
+    old_file_sha = sha256_bytes(old_bytes) if old_bytes is not None else None
+    blackboard_doc = build_blackboard_doc(profile, profile_sha)
+    blackboard_bytes = pretty_json_bytes(blackboard_doc)
+    blackboard_sha = sha256_bytes(blackboard_bytes)
+    bb_old_bytes = None
+    if blackboard_path.exists():
+        try:
+            bb_old_bytes = blackboard_path.read_bytes()
+        except OSError as error:
+            raise CliError(2, f"cannot read existing blackboard bindings: {error}")
+    bb_changed = bb_old_bytes is None or bb_old_bytes != blackboard_bytes
+
     # 2. Drive bpc.manage compile / read-only on_demand install per manifest.
     manifest_state = {}
     for manifest_path, manifest, manifest_sha in manifest_entries:
@@ -542,8 +715,10 @@ def command_sync(args) -> int:
             return code
         installed = 0
         for line in out.splitlines():
-            match = re.search(r"installed=(\d+)", line)
-            if match and line.startswith("install-on-demand: ok"):
+            if not line.startswith("install-on-demand:"):
+                continue
+            match = re.search(r"(?:would_install|installed)=(\d+)", line)
+            if match:
                 installed = int(match.group(1))
         if args.dry_run:
             print(
@@ -595,77 +770,37 @@ def command_sync(args) -> int:
             + (f" installed_on_demand={installed}" if installed else "")
         )
 
-    # 3. Project outreach group_policy.json.
-    managed = expected_outreach_managed(profile)
-    outreach_path = codync_home / "outreach" / "group_policy.json"
-    existing_doc = None
-    old_bytes = None
-    if outreach_path.exists():
-        existing_doc, old_bytes = parse_json_object(
-            outreach_path, "existing group_policy.json", missing_code=1
-        )
-    else:
-        old_bytes = None
-    new_doc, effective = project_outreach_bytes(existing_doc, managed)
-    new_bytes = pretty_json_bytes(new_doc)
-    managed_sha = sha256_bytes(canonical_json(effective))
-    outreach_file_sha = sha256_bytes(new_bytes)
-    outreach_changed = old_bytes is None or old_bytes != new_bytes
-    old_file_sha = sha256_bytes(old_bytes) if old_bytes is not None else None
-    backup_name = None
     if args.dry_run:
         print(
             f"  [dry-run] outreach: path=outreach/group_policy.json "
             f"changed={'yes' if outreach_changed else 'no'} "
             f"file_sha256={outreach_file_sha} managed_sha256={managed_sha}"
         )
-    else:
-        if outreach_changed and old_bytes is not None:
-            backup = backup_existing(outreach_path)
-            backup_name = backup.name
-        if outreach_changed:
-            atomic_write_bytes(outreach_path, new_bytes, 0o644)
-        print(
-            f"  [ok] outreach: path=outreach/group_policy.json "
-            f"changed={'yes' if outreach_changed else 'no'} "
-            f"file_sha256={outreach_file_sha} managed_sha256={managed_sha}"
-            + (f" backup={backup_name}" if backup_name else "")
-        )
-
-    # 4. Project blackboard team bindings.
-    blackboard_doc = build_blackboard_doc(profile, profile_sha)
-    blackboard_bytes = pretty_json_bytes(blackboard_doc)
-    blackboard_sha = sha256_bytes(blackboard_bytes)
-    blackboard_path = codync_home / "blackboard" / "team_bindings.json"
-    bb_old_bytes = None
-    if blackboard_path.exists():
-        try:
-            bb_old_bytes = blackboard_path.read_bytes()
-        except OSError as error:
-            raise CliError(2, f"cannot read existing blackboard bindings: {error}")
-    bb_changed = bb_old_bytes is None or bb_old_bytes != blackboard_bytes
-    bb_backup = None
-    if args.dry_run:
         print(
             f"  [dry-run] blackboard: path=blackboard/team_bindings.json "
             f"changed={'yes' if bb_changed else 'no'} file_sha256={blackboard_sha}"
         )
-    else:
-        if bb_changed and bb_old_bytes is not None:
-            bb_backup = backup_existing(blackboard_path).name
-        if bb_changed:
-            atomic_write_bytes(blackboard_path, blackboard_bytes, 0o644)
-        print(
-            f"  [ok] blackboard: path=blackboard/team_bindings.json "
-            f"changed={'yes' if bb_changed else 'no'} file_sha256={blackboard_sha}"
-            + (f" backup={bb_backup}" if bb_backup else "")
-        )
-
-    if args.dry_run:
         print("codync-diy sync: dry-run (no files written)")
         return 0
 
-    # 5. Record projection state.
+    # 3. Project outreach group_policy.json, blackboard team_bindings.json,
+    #    and record the state file as one transaction.
+    backup_name = None
+    bb_backup = None
+    backups: list[tuple[Path, Path]] = []
+    writes: list[tuple[Path, bytes, int]] = []
+    if outreach_changed and old_bytes is not None:
+        outreach_backup = next_backup_path(outreach_path)
+        backup_name = outreach_backup.name
+        backups.append((outreach_path, outreach_backup))
+    if bb_changed and bb_old_bytes is not None:
+        blackboard_backup = next_backup_path(blackboard_path)
+        bb_backup = blackboard_backup.name
+        backups.append((blackboard_path, blackboard_backup))
+    if outreach_changed:
+        writes.append((outreach_path, new_bytes, 0o644))
+    if bb_changed:
+        writes.append((blackboard_path, blackboard_bytes, 0o644))
     state = {
         "schema": PROJECTIONS_SCHEMA,
         "profile_sha256": profile_sha,
@@ -687,8 +822,19 @@ def command_sync(args) -> int:
         },
         "manifests": manifest_state,
     }
-    state_path = codync_home / "diy" / "projections.json"
-    atomic_write_bytes(state_path, pretty_json_bytes(state), 0o600)
+    writes.append((state_path, pretty_json_bytes(state), 0o600))
+    apply_projection_transaction(backups, writes)
+    print(
+        f"  [ok] outreach: path=outreach/group_policy.json "
+        f"changed={'yes' if outreach_changed else 'no'} "
+        f"file_sha256={outreach_file_sha} managed_sha256={managed_sha}"
+        + (f" backup={backup_name}" if backup_name else "")
+    )
+    print(
+        f"  [ok] blackboard: path=blackboard/team_bindings.json "
+        f"changed={'yes' if bb_changed else 'no'} file_sha256={blackboard_sha}"
+        + (f" backup={bb_backup}" if bb_backup else "")
+    )
     print(
         f"  [ok] state: path=diy/projections.json "
         f"profile_sha256={profile_sha}"
@@ -873,14 +1019,6 @@ def command_check(args) -> int:
         state_manifests = {}
     for manifest_path, manifest, manifest_sha in manifest_entries:
         name = manifest_path.name
-        base = bpc_base_args(
-            profile_path,
-            manifest_path,
-            manifest,
-            codync_home,
-            local_root,
-            builtin_root,
-        )
         recorded = state_manifests.get(name)
         if not isinstance(recorded, dict):
             record(1, f"manifest-hash:{name}", "manifest not recorded in state")
@@ -893,6 +1031,20 @@ def command_check(args) -> int:
             )
         else:
             record(0, f"manifest-hash:{name}", f"sha256={manifest_sha}")
+        try:
+            base = bpc_base_args(
+                profile_path,
+                manifest_path,
+                manifest,
+                codync_home,
+                local_root,
+                builtin_root,
+            )
+        except CliError as error:
+            detail = redact(error.message, codync_home)
+            record(2, f"bpc.manage:{name}", detail)
+            record(2, f"check-live:{name}", detail)
+            continue
         val_code, val_out, val_err = run_bpc(["validate"] + base, codync_home)
         compiled_sha = parse_bundle_sha(val_out)
         if val_code == 0 and compiled_sha:
@@ -1033,6 +1185,13 @@ def main(argv=None) -> int:
             file=sys.stderr,
         )
         return error.code
+    except OSError as error:
+        codync_home = resolve_codync_home(getattr(args, "codync_home", None))
+        print(
+            f"codync-diy: error: {redact(str(error), codync_home)}",
+            file=sys.stderr,
+        )
+        return 2
     except KeyboardInterrupt:
         return 2
     return 2

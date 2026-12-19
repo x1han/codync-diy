@@ -293,6 +293,18 @@ class ExampleAndTemplateTests(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
 
+    def test_admin_template_section_reference_and_policy_schema_pattern(self):
+        admin_template = (TEMPLATES_DIR / "admin.md").read_text(encoding="utf-8")
+        self.assertIn("SPEC.md §6.3", admin_template)
+        self.assertNotIn("SPEC.md §6.2", admin_template)
+        schema = json.loads(MANIFEST_SCHEMA.read_text(encoding="utf-8"))
+        pattern = schema["properties"]["policy"]["pattern"]
+        self.assertRegex("local:shared/policy.md", pattern)
+        self.assertRegex("builtin:templates/roles/worker.md", pattern)
+        self.assertNotRegex("local:shared/policy.md#section", pattern)
+        self.assertNotRegex("local:../escape.md", pattern)
+        self.assertNotRegex("local:a//b.md", pattern)
+
     def test_legacy_team_profile_example_still_validates(self):
         profile = EXAMPLES_DIR / "team_profile.legacy.example.json"
         manifest = Path(tempfile.mkdtemp(prefix="bpc-manage-legacy-")) / "manifest.json"
@@ -798,6 +810,96 @@ class ValidateTests(unittest.TestCase):
                 self.assertIn(where, proc.stderr)
                 self.assertIn("unpaired surrogate", proc.stderr)
                 self.assertNotIn("Traceback", proc.stderr)
+
+    def test_input_missing_error_classification_and_option_support(self):
+        ws = Workspace(self)
+        ws.setup_files()
+        missing_profile = run_cli(
+            [
+                "validate",
+                "--profile",
+                str(ws.root / "missing-profile.json"),
+                "--manifest",
+                str(ws.manifest_path),
+                "--local-root",
+                str(ws.deploy_dir),
+                "--builtin-root",
+                str(EXT_DIR),
+                "--install-root",
+                str(ws.install_root),
+            ]
+        )
+        self.assertEqual(missing_profile.returncode, 1)
+        self.assertIn("file not found", missing_profile.stderr)
+        self.assertNotIn("Traceback", missing_profile.stderr)
+
+        ws.write_profile()
+        ws.manifest_path.unlink()
+        missing_manifest = run_cli(ws.compile_args("validate"))
+        self.assertEqual(missing_manifest.returncode, 1)
+        self.assertIn("manifest file not found", missing_manifest.stderr)
+        self.assertNotIn("Traceback", missing_manifest.stderr)
+
+        ws.write_manifest()
+        ws.manifest["includes"] = ["local:missing-fragment.md"]
+        ws.write_manifest()
+        missing_fragment = run_cli(ws.compile_args("validate"))
+        self.assertEqual(missing_fragment.returncode, 1)
+        self.assertIn("dangling fragment reference", missing_fragment.stderr)
+        self.assertNotIn("Traceback", missing_fragment.stderr)
+
+        bad_fragment = ws.deploy_dir / "bad-fragment.md"
+        bad_fragment.write_bytes(
+            b"---\nid: bad-fragment\n---\n\xff\xfe\n"
+        )
+        ws.manifest["includes"] = ["local:bad-fragment.md"]
+        ws.write_manifest()
+        bad_fragment_proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(bad_fragment_proc.returncode, 2)
+        self.assertIn("not valid UTF-8", bad_fragment_proc.stderr)
+        self.assertNotIn("Traceback", bad_fragment_proc.stderr)
+
+        missing_diff = run_cli(
+            [
+                "diff",
+                "--left",
+                str(ws.root / "missing-left"),
+                "--right",
+                str(ws.profile_path),
+            ]
+        )
+        self.assertEqual(missing_diff.returncode, 2)
+        self.assertNotIn("Traceback", missing_diff.stderr)
+
+        ws2 = Workspace(self)
+        ws2.setup_files()
+        rejected = run_cli(
+            [
+                "validate-profile",
+                "--profile",
+                str(ws2.profile_path),
+                "--codync-home",
+                str(ws2.root),
+            ]
+        )
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("unrecognized arguments", rejected.stderr)
+        validate_profile_help = run_cli(["validate-profile", "--help"])
+        self.assertEqual(validate_profile_help.returncode, 0)
+        self.assertNotIn("--codync-home", validate_profile_help.stdout)
+        for command in (
+            "validate",
+            "build",
+            "install-on-demand",
+            "diff",
+            "check-live",
+            "apply",
+            "rollback",
+        ):
+            with self.subTest(command=command):
+                help_proc = run_cli([command, "--help"])
+                self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+                self.assertIn("--codync-home", help_proc.stdout)
 
 
 class LockAndOverrideTests(unittest.TestCase):
@@ -2330,6 +2432,44 @@ class OnDemandTests(unittest.TestCase):
         self.assertEqual(missing_root.returncode, 2)
         self.assertIn("install root", missing_root.stderr)
 
+    def test_on_demand_source_error_classification(self):
+        ws = on_demand_ws(self)
+        source = ws.deploy_dir / "on_demand" / "deep-review.md"
+        source.unlink()
+        missing = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("bpc.manage: error:", missing.stderr)
+        self.assertIn("dangling fragment reference", missing.stderr)
+        self.assertNotIn("Traceback", missing.stderr)
+        self.assertFalse(ws.install_root.exists())
+        missing_validate = run_cli(ws.compile_args("validate"))
+        self.assertEqual(missing_validate.returncode, 2)
+        self.assertIn("bpc.manage: error:", missing_validate.stderr)
+        self.assertNotIn("Traceback", missing_validate.stderr)
+        self.assertFalse(ws.install_root.exists())
+
+        source.mkdir(parents=True)
+        directory = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(directory.returncode, 2)
+        self.assertIn("bpc.manage: error:", directory.stderr)
+        self.assertIn("not a file", directory.stderr)
+        self.assertNotIn("Traceback", directory.stderr)
+        self.assertFalse(ws.install_root.exists())
+        source.rmdir()
+
+        source.write_bytes(b"# T\n\n\xff\xfe bad\n")
+        bad_unicode = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(bad_unicode.returncode, 1)
+        self.assertIn("bpc.manage: error:", bad_unicode.stderr)
+        self.assertIn("on_demand source is not valid UTF-8", bad_unicode.stderr)
+        self.assertNotIn("Traceback", bad_unicode.stderr)
+        self.assertFalse(ws.install_root.exists())
+        bad_validate = run_cli(ws.compile_args("validate"))
+        self.assertEqual(bad_validate.returncode, 1)
+        self.assertIn("bpc.manage: error:", bad_validate.stderr)
+        self.assertNotIn("Traceback", bad_validate.stderr)
+        self.assertFalse(ws.install_root.exists())
+
 
 class RollbackTests(unittest.TestCase):
     def _pair(self, mode="ok"):
@@ -2567,6 +2707,110 @@ class RollbackTests(unittest.TestCase):
         self.assertNotIn("Traceback", loop.stderr)
         self.assertEqual(len(server.requests), before_requests)
         self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
+
+    def test_rollback_snapshot_target_lone_surrogate_controlled_exit1(self):
+        ws, home, db_path, server, token, env, snap1, expected = self._pair()
+        before_requests = len(server.requests)
+        before_snapshots = sorted(ws.state_dir.glob("snapshot-*.json"))
+        good = json.loads(snap1.read_text(encoding="utf-8"))
+        bad = dict(good)
+        bad["target"] = "\ud800"
+        snap_bad = ws.root / "target-surrogate.json"
+        snap_bad.write_text(json.dumps(bad), encoding="utf-8")
+        fresh_state = ws.root / "state-not-created"
+        proc = run_cli(
+            [
+                "rollback",
+                "--snapshot",
+                str(snap_bad),
+                "--state-dir",
+                str(fresh_state),
+            ],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("bpc.manage: error:", proc.stderr)
+        self.assertIn("unpaired surrogate", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertFalse(fresh_state.exists())
+        self.assertEqual(len(server.requests), before_requests)
+        self.assertEqual(sorted(ws.state_dir.glob("snapshot-*.json")), before_snapshots)
+        self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
+        self.assertNotIn(token, proc.stdout + proc.stderr)
+
+    def test_rollback_target_bot_id_cross_check_and_unknown_target(self):
+        ws = make_live_ws(self)
+        token = "secret-crosscheck-token"
+        home = ws.root / "codync-home"
+        db_path = write_fake_host(
+            home,
+            [
+                {
+                    "id": "bot-1",
+                    "config": {
+                        "name": "Example Worker One",
+                        "description": "current",
+                    },
+                },
+                {
+                    "id": "bot-2",
+                    "config": {
+                        "name": "Other Worker",
+                        "description": "other current",
+                    },
+                },
+            ],
+            token=token,
+        )
+        server = FakeHostServer(db_path, "bot-1", token).start()
+        self.addCleanup(server.stop)
+        env = {"CODYNC_HOME": str(home), "CODYNC_PORT": str(server.port)}
+        prev = "original description"
+        snap_data = {
+            "schema": "bpc.manage/rollback/v1",
+            "target": "bot-2",
+            "bot_id": "bot-1",
+            "previous_description": prev,
+            "previous_sha256": hashlib.sha256(prev.encode("utf-8")).hexdigest(),
+            "previous_chars": len(prev),
+            "compiled_chars": len("current"),
+            "compiled_sha256": hashlib.sha256(b"current").hexdigest(),
+        }
+        conflict = ws.root / "conflict.json"
+        conflict.write_text(json.dumps(snap_data), encoding="utf-8")
+        proc = run_cli(
+            [
+                "rollback",
+                "--snapshot",
+                str(conflict),
+                "--state-dir",
+                str(ws.state_dir),
+            ],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("bpc.manage: error:", proc.stderr)
+        self.assertIn("bot_id", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(len(server.requests), 0)
+
+        snap_data["target"] = "some-other-target"
+        unknown = ws.root / "unknown-target.json"
+        unknown.write_text(json.dumps(snap_data), encoding="utf-8")
+        dry = run_cli(
+            [
+                "rollback",
+                "--snapshot",
+                str(unknown),
+                "--state-dir",
+                str(ws.state_dir),
+                "--dry-run",
+            ],
+            env=env,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("rollback: dry-run", dry.stdout)
+        self.assertEqual(len(server.requests), 0)
 
 
 def new_shape_profile():

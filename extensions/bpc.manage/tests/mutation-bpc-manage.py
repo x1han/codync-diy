@@ -19,6 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SCRIPT_REL = Path("extensions") / "bpc.manage" / "scripts" / "bpc_manage.py"
+OPS_REL = Path("ops") / "codync-diy.py"
 
 MUTANTS = [
     (
@@ -286,6 +287,104 @@ MUTANTS = [
         """DEFAULT_WARN_CHARS = 2600""",
         """DEFAULT_WARN_CHARS = 2200""",
     ),
+    (
+        "rollback snapshot lone surrogate validation disabled",
+        "test_rollback_snapshot_target_lone_surrogate_controlled_exit1",
+        (
+            """    for field in ("target", "bot_id", "previous_sha256", "previous_description"):
+        try:
+            data[field].encode("utf-8")
+        except UnicodeEncodeError:
+            raise BpcError(
+                1,
+                f"rollback snapshot.{field}: string contains an unpaired surrogate and is not valid UTF-8",
+            )""",
+            """    except UnicodeEncodeError:
+        raise BpcError(
+            1, "rollback snapshot contains an unpaired surrogate and is not valid UTF-8"
+        )""",
+        ),
+        (
+            """    pass""",
+            """    except LookupError:
+        raise BpcError(
+            1, "rollback snapshot contains an unpaired surrogate and is not valid UTF-8"
+        )""",
+        ),
+    ),
+    (
+        "rollback target bot_id cross-check disabled",
+        "test_rollback_target_bot_id_cross_check_and_unknown_target",
+        """    if matched_target_id is not None and matched_target_id != bot_id:""",
+        """    if False:""",
+    ),
+    (
+        "on_demand missing source classified as dangling fragment exit 1",
+        "test_on_demand_source_error_classification",
+        """    path, section_id = resolve_fragment_path(
+        ref, local_root, builtin_root, missing_code=2, not_file_code=2
+    )""",
+        """    path, section_id = resolve_fragment_path(ref, local_root, builtin_root)""",
+    ),
+    (
+        "on_demand invalid UTF-8 source classified as undecidable exit 2",
+        "test_on_demand_source_error_classification",
+        """    except UnicodeDecodeError as error:
+        raise BpcError(1, f"{ref}: on_demand source is not valid UTF-8: {error}")""",
+        """    except UnicodeDecodeError as error:
+        raise BpcError(2, f"{ref}: on_demand source is not valid UTF-8: {error}")""",
+    ),
+    (
+        "ops missing-db on_demand install root silently falls back",
+        "test_check_undecidable_when_db_missing_after_db_cwd_install",
+        """    status, bot_id, cwd, detail = lookup_bot_cwd(codync_home, target)
+    if cwd is not None:
+        return cwd
+    if has_on_demand and status != "ok":
+        raise CliError(
+            2,
+            f"cannot determine on_demand install root: {detail}",
+        )
+    if has_on_demand and bot_id is None:
+        raise CliError(
+            2,
+            f"cannot determine on_demand install root: deploy.target '{target}' "
+            "does not resolve to a single live bot in the host database",
+        )""",
+        """    status, bot_id, cwd, detail = lookup_bot_cwd(codync_home, target)
+    if cwd is not None:
+        return cwd""",
+        OPS_REL,
+    ),
+    (
+        "ops sync projection preflight disabled",
+        "test_sync_blackboard_parent_file_fails_controlled_without_partial_projection",
+        '''def preflight_projection_target(path: Path, label: str, require_writable: bool) -> None:
+    """Validate a projection target path type and permissions before any write."""
+    if path.is_symlink():''',
+        '''def preflight_projection_target(path: Path, label: str, require_writable: bool) -> None:
+    """Validate a projection target path type and permissions before any write."""
+    return
+    if path.is_symlink():''',
+        OPS_REL,
+    ),
+    (
+        "ops sync dry-run would_install parsing reverted",
+        "test_sync_dry_run_writes_nothing_and_apply_uses_public_update_bot",
+        '''        installed = 0
+        for line in out.splitlines():
+            if not line.startswith("install-on-demand:"):
+                continue
+            match = re.search(r"(?:would_install|installed)=(\\d+)", line)
+            if match:
+                installed = int(match.group(1))''',
+        '''        installed = 0
+        for line in out.splitlines():
+            match = re.search(r"installed=(\\d+)", line)
+            if match and line.startswith("install-on-demand: ok"):
+                installed = int(match.group(1))''',
+        OPS_REL,
+    ),
 ]
 
 
@@ -304,14 +403,17 @@ def _copy_repo(destination: Path) -> None:
     )
 
 
-def _run_tests(repo: Path, pattern: str | None) -> subprocess.CompletedProcess:
+def _run_tests(
+    repo: Path, pattern: str | None, suite: str = "bpc"
+) -> subprocess.CompletedProcess:
+    start = "tests" if suite == "root" else "extensions/bpc.manage/tests"
     command = [
         sys.executable,
         "-m",
         "unittest",
         "discover",
         "-s",
-        "extensions/bpc.manage/tests",
+        start,
     ]
     if pattern:
         command += ["-k", pattern]
@@ -338,11 +440,14 @@ def main() -> int:
 
     caught = 0
     total = len(MUTANTS)
-    for name, pattern, old, new in MUTANTS:
+    for entry in MUTANTS:
+        name, pattern, old, new = entry[:4]
+        target_rel = entry[4] if len(entry) > 4 else SCRIPT_REL
+        suite = "root" if Path(target_rel).as_posix() == OPS_REL.as_posix() else "bpc"
         with tempfile.TemporaryDirectory(prefix="bpc-manage-mutant-") as td:
             repo = Path(td) / "repo"
             _copy_repo(repo)
-            target = repo / SCRIPT_REL
+            target = repo / target_rel
             text = target.read_text(encoding="utf-8")
             if isinstance(old, tuple):
                 pairs = list(zip(old, new))
@@ -362,7 +467,7 @@ def main() -> int:
                 continue
             target.write_text(text, encoding="utf-8")
             try:
-                proc = _run_tests(repo, pattern)
+                proc = _run_tests(repo, pattern, suite)
             except subprocess.TimeoutExpired:
                 print(f"[CAUGHT] {name} (timeout)")
                 caught += 1

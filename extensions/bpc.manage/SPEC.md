@@ -1,6 +1,6 @@
 # bpc.manage Spec v1
 
-**Status: Spec v1 / compiler 0.2.0 implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。Schema 标识保持 `bpc.manage/v1`，本轮团队配置升级为加法式、向后兼容。
+**Status: Spec v1 / compiler 0.2.0 implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。Schema 标识保持 `bpc.manage/v1`，团队配置为加法式升级、向后兼容。
 
 ## 1. 命名与范围
 
@@ -162,7 +162,7 @@ locked: false
 
 ### 5.3 锁定中文红线片段（`manifest.policy`）
 
-- `manifest.policy` 可指向一个 md 片段（`local:` 或 `builtin:`，可带 front matter `id` 与节；不能带 `#section`，必须整片段引用）。
+- `manifest.policy` 可指向一个 md 片段（`local:` 或 `builtin:`，带必需 front matter `id`；不能带 `#section`，必须整片段引用）。
 - 该片段必须声明 `locked: true`（缺少 `locked: true` exit 1）；其片段级地址与全部节地址都按锁定处理，参与第 5.1 的锁定冲突检查。
 - 若该片段带 `role`，必须属于当前清单允许的模板集合；其正文变量仍按第 3 节白名单与 fail-closed 规则校验。
 - 命中 `policy` 时，编译器跳过内置角色模板中 id 为 `hard-red-lines` 的节定义，并在原位置输出 `policy` 片段的全部内容（若内置模板中没有该节，则在编译输出末尾输出）；未声明 `policy` 时使用内置英文硬红线。
@@ -185,9 +185,9 @@ locked: false
 - 安装根解析顺序：`--install-root` 显式参数 > manifest `on_demand_install_root`（相对路径按 `--local-root` 解析）> 宿主数据库 `$CODYNC_HOME/codync.db` 中匹配 `deploy.target` 的 bot 的 `config.cwd` > `$CODYNC_HOME/bots/<bot-id>/workspace`。无法确定安装根、宿主数据库缺失或目标不可解析返回 exit 2。
 - 安装根经符号链接循环检查后必须位于公开仓库目录树之外；位于公开仓内返回 exit 2。
 - 每个 `on_demand` 文档安装到 `<install-root>/bpc.manage/on_demand/<id>.md`，路径逐级拒绝符号链接组件与逃逸安装根的解析结果（exit 2）；写入使用临时文件 + `fsync` + `os.replace` 原子替换，POSIX 权限 `0444`（只读）。
-- 源文档读取字节并校验 UTF-8；源文件缺失/不可读 exit 2，编码非法 exit 1。已安装目标为普通可读文件、POSIX 只读、内容 SHA-256 与源文档一致；缺失/可写/hash 漂移 exit 1，符号链接/不可读 exit 2。
+- 源文档读取字节并校验 UTF-8；源文件缺失/不可读（含不是普通文件）exit 2，编码非法（非法 UTF-8）exit 1；源引用越出 `local:`/`builtin:` 根按 exit 1 拒绝。已安装目标为普通可读文件、POSIX 只读、内容 SHA-256 与源文档一致；缺失/可写/hash 漂移 exit 1，符号链接/不可读 exit 2。
 - `install-on-demand` 编译后执行安装；`validate`、`build`、`diff --against`、`diff --live`、`check-live`、`apply` 均校验已安装目标的存在、可读性、只读权限与内容 hash。`install-on-demand --dry-run` 只展示计划安装/未变状态，不写盘。
-- 编译输出 `## On-demand pointers` 的每行输出 `- {id}: triggers [...] -> {真实安装路径}`；安装路径使用完整可读路径，便于 bot 直接读取。
+- 编译输出 `## On-demand pointers` 的每行输出 `- {id}: triggers [...] -> {真实安装路径}`；条目带 `summary` 时在行末追加 ` - {summary}`。安装路径使用完整可读路径，便于 bot 直接读取。
 
 ### 6.3 命令
 
@@ -202,19 +202,19 @@ CLI 入口（在仓库根目录执行，纯 Python 3.12 标准库）：`python3 
 | `diff` | 只读对比：`--against FILE` 对比编译结果与本地快照；`--live` 对比编译结果与线上 Bot（读 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`）；`--left FILE --right FILE` 对比任意两份文件 | 只读 |
 | `check-live` | 只读漂移检查：编译结果与线上 Bot 是否一致（读 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`） | 只读 |
 | `apply` | 校验与预算通过后，把回滚快照写入状态目录（默认 `$CODYNC_HOME/bpc.manage/state`，可用 `--state-dir` 覆盖），仅通过宿主 `updateBot` 写入 `deploy.target`，并从宿主数据库回读校验 hash；`--dry-run` 不发请求、不写快照，但仍需可读 token 与可解析的线上目标 | 本地回滚快照 + 仅经 `updateBot` |
-| `rollback --snapshot FILE` | 读取 `bpc.manage/rollback/v1` 快照的 `previous_description`，先原子写入记录当前描述的新快照，再仅经 `updateBot` 恢复目标 bot 并从宿主数据库回读校验 hash；`--dry-run` 不发请求、不写新快照 | 新回滚快照 + 仅经 `updateBot` |
+| `rollback --snapshot FILE` | 读取 `bpc.manage/rollback/v1` 快照的 `previous_description`，先原子写入记录当前描述的新快照，再仅经 `updateBot` 恢复目标 bot 并从宿主数据库回读校验 hash；`--dry-run` 不发请求、不写新快照，但仍需可读 token、合法 `CODYNC_PORT`、可读宿主数据库与目标 bot | 新回滚快照 + 仅经 `updateBot` |
 
-`validate-profile`、`validate`、`build`、`install-on-demand`、`diff`、`check-live`、`apply` 均支持 `--codync-home`；`validate`/`build`/`install-on-demand`/`diff`/`check-live`/`apply` 支持 `--install-root`。`apply`/`rollback` 另支持 `--state-dir` 与 `--dry-run`（`rollback` 的 `--snapshot` 必需）。路径解析失败（例如 symlink loop 的片段引用、`--local-root`、`--builtin-root`、`--out`、`--state-dir`、`--install-root`）按 exit 2 受控拒绝：打印 `bpc.manage: error:`，不打印 traceback，不写盘。
+`--codync-home` 仅在 `validate`、`build`、`install-on-demand`、`diff`、`check-live`、`apply`、`rollback` 中受支持（`validate-profile` 只接受 `--profile`，不提供 `--codync-home`）。`--install-root`、`--local-root`、`--builtin-root` 由 `validate`/`build`/`install-on-demand`/`diff`/`check-live`/`apply` 共用。`validate-profile` 仅 `--profile`；`build` 另需 `--out`；`install-on-demand` 另支持 `--dry-run`；`diff` 另支持 `--against`、`--live`、`--left`/`--right`；`apply` 另支持 `--state-dir` 与 `--dry-run`；`rollback` 支持必需的 `--snapshot` 及 `--codync-home`、`--state-dir`、`--dry-run`。路径解析失败（例如 symlink loop 的片段引用、`--local-root`、`--builtin-root`、`--out`、`--state-dir`、`--install-root`）按 exit 2 受控拒绝：打印 `bpc.manage: error:`，不打印 traceback，不写盘。
 
-`rollback` 快照校验：快照缺失/不可读/非 UTF-8 exit 2；JSON 非对象、`schema != "bpc.manage/rollback/v1"`、缺少 `target`/`bot_id`/`previous_description`/`previous_sha256`、字段类型错误、`previous_sha256` 与实际内容不符、`previous_chars` 与实际长度不符 exit 1。当前描述已等于 `previous_description` 时返回 0 且不发请求/不写新快照。实际恢复写入前必须成功原子写入新快照；`updateBot` 失败 exit 2、回读不一致 exit 1，错误消息包含新快照路径；所有错误输出中的 token 替换为 `[REDACTED]`。
+`rollback` 快照校验：快照缺失/不可读/非 UTF-8 exit 2；JSON 非对象、`schema != "bpc.manage/rollback/v1"`、缺少 `target`/`bot_id`/`previous_description`/`previous_sha256`、字段类型错误、字段字符串含不可编码的 lone surrogate、`previous_sha256` 与实际内容不符、`previous_chars` 与实际长度不符 exit 1；任何校验都在创建或修改状态目录之前完成。回滚按 `bot_id` 定位目标；`target` 仅作展示与审计，但若 `target` 在宿主数据库中唯一匹配到另一个活动 bot 则 exit 1 拒绝。当前描述已等于 `previous_description` 时返回 0 且不发请求/不写新快照。实际恢复写入前必须成功原子写入新快照；`updateBot` 失败 exit 2、回读不一致 exit 1，错误消息包含新快照路径；所有错误输出中的 token 替换为 `[REDACTED]`。
 
 ### 6.4 退出码语义
 
 | 退出码 | 含义 | 示例 |
 |---|---|---|
 | `0` | 成功（允许告警） | 编译成功；仅触发 `warn_chars` 告警；`check-live` 一致；`apply`/`rollback` 成功 |
-| `1` | 确定性校验失败或冲突 | Schema 不合法；未知/缺值变量；输入字符串含不可编码的 lone surrogate；缺少 front matter 必需 `id`；缺失必需角色或所选可选角色 lead 未配置；占比之和不为 100；`warn_chars` 大于 `max_chars`；超过 `max_chars`；未声明 override 的冲突；override 指向锁定目标；锁定定义碰撞；悬空引用；`policy` 未锁定或引用节；`on_demand` id 重复、源文档编码非法或已安装目标缺失/可写/hash 漂移；`diff` 发现差异；`check-live` 发现漂移；`apply`/`rollback` 回读不一致；`rollback` 快照不合法 |
-| `2` | 不可判定（编译器不猜测，交人裁定） | front matter/节标记语法畸形或 `locked` 值非法；同一片段内重复节 id；同一 target 的冲突 override 声明；锁定元数据互相矛盾；路径解析失败（如 symlink loop）；`on_demand` 安装根无法确定/位于公开仓内/目标含符号链接或逃逸/源或目标不可读；`diff` 输入文件不可读；无法读取线上状态/宿主 token/数据库；宿主 API 失败；`rollback` 快照不可读/非 UTF-8；命令行用法错误 |
+| `1` | 确定性校验失败或冲突 | Schema 不合法；未知/缺值变量；输入字符串含不可编码的 lone surrogate；team_profile/manifest 缺失、不可读、非 UTF-8 或不是合法 JSON 对象；普通片段（includes/override/policy）缺失、不是普通文件或越出根（悬空引用）；缺少 front matter 必需 `id`；缺失必需角色或所选可选角色 lead 未配置；占比之和不为 100；`warn_chars` 大于 `max_chars`；超过 `max_chars`；未声明 override 的冲突；override 指向锁定目标；锁定定义碰撞；`policy` 未锁定或引用节；`on_demand` id 重复、源文档编码非法（非法 UTF-8）或源引用越出根、已安装目标缺失/可写/hash 漂移；`diff` 发现差异；`check-live` 发现漂移；`apply`/`rollback` 回读不一致；`rollback` 快照不合法（含 `target`/`bot_id` 交叉校验冲突） |
+| `2` | 不可判定（编译器不猜测，交人裁定） | front matter/节标记语法畸形或 `locked` 值非法；同一片段内重复节 id；同一 target 的冲突 override 声明；锁定元数据互相矛盾；路径解析失败（如 symlink loop）；普通片段不可读（IO 错误）或非 UTF-8；`on_demand` 安装根无法确定/位于公开仓内/目标含符号链接或逃逸/源文档缺失或不可读/目标不可读；`diff` 输入文件不可读（含缺失或非 UTF-8）；无法读取线上状态/宿主 token/数据库；宿主 API 失败；`rollback` 快照不可读/非 UTF-8；命令行用法错误 |
 
 退出码 1 或 2 时不得写出产物或执行部署。
 

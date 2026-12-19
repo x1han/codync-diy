@@ -42,8 +42,8 @@
       "path": "extensions/bpc.manage",
       "requirements": [
         "Python 3.12 (stdlib only; no third-party runtime dependencies)",
-        "validate-profile, validate, build, install-on-demand, and offline diff (--against, --left/--right) require no codync-host runtime dependency; tested baseline codync-host 2.64.3",
-        "install-on-demand and compiled commands resolve the on_demand install root via --install-root, manifest on_demand_install_root, the host bot config.cwd read from $CODYNC_HOME/codync.db, or $CODYNC_HOME/bots/<bot-id>/workspace; installed documents are read-only (0444) and hash-verified",
+        "validate-profile and offline diff (--against, --left/--right) require no codync-host runtime dependency; validate, build, install-on-demand, diff, check-live, and apply require no codync-host runtime dependency only when manifests have no on_demand entries or pin --install-root / manifest.on_demand_install_root; tested baseline codync-host 2.64.3",
+        "When a manifest has on_demand entries and neither --install-root nor manifest.on_demand_install_root is provided, validate/build/install-on-demand/diff/check-live/apply resolve the install root through the host bot config.cwd read from $CODYNC_HOME/codync.db (missing or unreadable database exits 2), falling back to $CODYNC_HOME/bots/<bot-id>/workspace when the matched bot has no config.cwd; installed documents are read-only (0444) and hash-verified",
         "check-live and diff --live read $CODYNC_HOME/codync.db read-only and require a readable non-empty $CODYNC_HOME/token",
         "apply and rollback write only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions are hard-capped at 3800 characters (host updateBot limit is 4000); rollback consumes existing bpc.manage/rollback/v1 snapshots and verifies readback hash",
         "team_profile.json schema bpc.manage/v1 supports the new organization/companies/members shape and remains backward compatible with admin/workers/lenses profiles"
@@ -58,7 +58,7 @@
       "Python 3.12 (stdlib only; no third-party runtime dependencies)",
       "Run from the repository checkout (./codync-diy) or symlink the root executable to PATH; wrapper resolves ops/codync-diy.py from the real repository path",
       "Consumes the shared team_profile.json and invokes outreach/bpc.manage as subprocesses only; no cross-extension Python imports",
-      "sync writes projections under $CODYNC_HOME (outreach/group_policy.json, blackboard/team_bindings.json, diy/projections.json) and read-only on_demand documents; check chains outreach --preflight, bpc.manage check-live, and hash consistency checks",
+      "sync writes projections under $CODYNC_HOME (outreach/group_policy.json, blackboard/team_bindings.json, diy/projections.json) and read-only on_demand documents; manifests with on_demand entries and no explicit install root also read $CODYNC_HOME/codync.db (missing or unreadable database exits 2); check chains outreach --preflight, bpc.manage check-live, and hash consistency checks and reads $CODYNC_HOME/codync.db and token",
       "All sync/check tests run offline with a temp CODYNC_HOME, temp SQLite, and mock local HTTP host; no real Bot config, group_policy, or credentials are required"
     ]
   }

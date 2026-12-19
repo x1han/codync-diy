@@ -41,5 +41,6 @@ lenses = lens_bindings(bindings)  # {member_key: ["verdict_only", ...]}
 - `admin` / `lead` → `blackboard_roles` 含 `coordinator`；
 - 含 `worker:*` 能力 → `developer`；
 - 含 `lens:*` 能力 → `verifier`，并在 `lenses` 中列出 lens 名称（`capability` 冒号后部分）。
+- 旧形状兼容：旧 `workers` 条目未声明 `capabilities` 时默认注入 `worker:code`（→ `developer`）；旧 `lenses` 条目默认注入 `lens:verdict_only`（→ `verifier`）；旧 `admin`/`lead` 保留为 `coordinator`。`members` 条目不自动注入能力标签。
 
 加载器只做只读校验与查询：文件缺失返回 `None`；文件不可读、JSON 非法、`schema` 不符或成员条目畸形抛出 `TeamBindingsError`，不会把损坏文件当作“无绑定”。绑定文件由 `codync-diy check` 与投影状态做 hash 一致性校验；`blackboard` 自身不维护第二份配置。

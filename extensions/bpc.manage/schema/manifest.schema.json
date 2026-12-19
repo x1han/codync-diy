@@ -119,8 +119,9 @@
       "description": "Optional deterministic install root for read-only on_demand documents when --install-root is not passed. Relative paths resolve against --local-root. Must be outside the public repository."
     },
     "policy": {
-      "$ref": "#/$defs/fragmentRef",
-      "description": "Optional fragment reference (whole fragment) to a locked policy document that replaces the built-in hard-red-lines section of the selected role template. The referenced fragment must be locked: true."
+      "type": "string",
+      "pattern": "^(builtin|local):(?!.*\\.\\.)(?!.*//)[A-Za-z0-9][A-Za-z0-9._/-]*$",
+      "description": "Optional whole-fragment reference (builtin:/local:, no #section suffix) to a locked policy document that replaces the built-in hard-red-lines section of the selected role template. The referenced fragment must be locked: true."
     }
   },
   "$defs": {

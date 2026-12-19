@@ -26,7 +26,7 @@ Use X-as-a-Service for routine configuration and upkeep. Use time-boxed Collabor
 
 ## Checklist and pointers
 
-- [ ] Config change -> validate, build, diff, then apply (see SPEC.md §6.2).
+- [ ] Config change -> validate, build, diff, then apply (see SPEC.md §6.3).
 - [ ] Deploy request -> confirm deploy.target; apply via updateBot only.
 - [ ] Over budget -> trim prose or pointers; never exceed max_chars.
 - [ ] Locked or undeclared conflict -> stop with exit 1; never edit locked content.

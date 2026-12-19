@@ -2,7 +2,7 @@
 
 All notable changes to agent-blackboard are documented here.
 
-## [v0.2.0] - 2026-12-19
+## Unreleased
 
 ### Added
 

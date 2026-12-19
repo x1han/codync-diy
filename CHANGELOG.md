@@ -17,7 +17,14 @@
   - Added `codync-diy check`: chains outreach `--preflight`, `bpc.manage
     validate`/`check-live`, `validate-profile`, and profile/projection hash and
     managed-field consistency checks; exit codes 0/1/2; output redacts tokens
-    and host absolute paths.
+    and `$CODYNC_HOME`/repo-root paths (caller-supplied external absolute paths
+    may still appear in error messages).
+  - `sync` preflights all projection targets (path type and permissions) and
+    writes outreach/blackboard/state transactionally so failures leave no
+    partial projections; `sync --dry-run` reports `would_install` from the
+    dry-run install output; manifests with `on_demand` entries and no explicit
+    install root fail undecidable (exit 2) in `sync`/`check` when the host
+    database is missing or unreadable.
   - All sync/check paths are thin subprocess calls (no cross-extension Python
     import) and are covered by offline tests with a temp `CODYNC_HOME`, temp
     SQLite, and mock HTTP host.
@@ -27,13 +34,17 @@
     install-root resolution (`--install-root` > manifest
     `on_demand_install_root` > host bot `config.cwd` > `$CODYNC_HOME/bots/<id>/workspace`),
     symlink/escape/public-repo refusals, and source/target hash verification in
-    compiled commands; compiled `on_demand` pointers now print real readable
-    paths instead of dangling `local:`/`builtin:` symbolic pointers.
+    compiled commands; missing/unreadable source documents exit 2 while
+    non-UTF-8 source documents exit 1; compiled `on_demand` pointers now print
+    real readable paths instead of dangling `local:`/`builtin:` symbolic
+    pointers.
   - Added `rollback --snapshot FILE [--dry-run] [--codync-home] [--state-dir]`
-    consuming `bpc.manage/rollback/v1` snapshots: validates snapshot schema and
-    hashes, writes a new pre-restore snapshot, restores only via host
-    `POST /api/updateBot`, and verifies readback hash; failures never partially
-    write the description and errors carry the new snapshot path.
+    consuming `bpc.manage/rollback/v1` snapshots: validates snapshot schema,
+    UTF-8 encodability, hashes, and `target`/`bot_id` consistency before any
+    state directory is created, writes a new pre-restore snapshot, restores
+    only via host `POST /api/updateBot`, and verifies readback hash; failures
+    never partially write the description and errors carry the new snapshot
+    path.
   - Added optional `validate-profile` command and compile option `--install-root`.
   - Team profile Schema upgrade (backward-compatible `bpc.manage/v1` addition):
     optional `organization`, `companies[]` (two-level org model with active
@@ -50,9 +61,11 @@
     `examples/on_demand/deep-review.md`, and
     `examples/team_profile.legacy.example.json`; updated schemas, templates,
     examples, README, and SPEC.
-  - Expanded offline unit tests (72 cases) and mutation harness seeds (30/30
-    caught) for on_demand install/security, rollback, schema upgrade, policy
-    replacement, and budget defaults.
+  - Expanded offline unit tests (77 cases) and mutation harness seeds (37/37
+    caught) for on_demand install/security and source error classification,
+    rollback validation/cross-check, schema upgrade, policy replacement,
+    budget defaults, sync projection preflight/transaction, and dry-run
+    would_install reporting.
 - `blackboard` 0.2.0:
   - Added read-only `core/team_bindings.py` loader for
     `$CODYNC_HOME/blackboard/team_bindings.json` (schema

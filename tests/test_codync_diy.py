@@ -990,6 +990,7 @@ class RootCliTests(unittest.TestCase):
         proc = self.run_cli(self.sync_args("--dry-run"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("dry-run", proc.stdout)
+        self.assertIn("would_install=1", proc.stdout)
         self.assertFalse((self.home / "outreach" / "group_policy.json").exists())
         self.assertFalse((self.home / "blackboard" / "team_bindings.json").exists())
         self.assertFalse((self.home / "diy" / "projections.json").exists())
@@ -1018,6 +1019,10 @@ class RootCliTests(unittest.TestCase):
         self.assertIn("Example Organization", config["description"])
         snapshots = list((self.home / "bpc.manage" / "state").rglob("*.json"))
         self.assertTrue(snapshots)
+
+        dry_after = self.run_cli(self.sync_args("--dry-run"))
+        self.assertEqual(dry_after.returncode, 0, dry_after.stderr)
+        self.assertIn("would_install=0", dry_after.stdout)
 
     def test_check_ok_and_detects_projection_and_install_drift(self):
         mock = MockHostServer(self.db_path)
@@ -1079,3 +1084,116 @@ class RootCliTests(unittest.TestCase):
         self.assertIn("[UNDECIDABLE] state:", proc.stdout)
         self.assertIn("codync-diy check: undecidable", proc.stdout)
         self.assert_no_leak(proc.stdout + proc.stderr)
+
+    def test_check_undecidable_when_db_missing_after_db_cwd_install(self):
+        mock = MockHostServer(self.db_path)
+        self.addCleanup(mock.close)
+        sync = self.run_cli(self.sync_args(), extra_env={"CODYNC_PORT": str(mock.port)})
+        self.assertEqual(sync.returncode, 0, sync.stderr)
+        installed = self.cwd / "bpc.manage" / "on_demand" / "deep-review.md"
+        self.assertTrue(installed.is_file())
+        self.db_path.unlink()
+
+        check = self.run_cli(
+            self.check_args(), extra_env={"CODYNC_PORT": str(mock.port)}
+        )
+        self.assertEqual(check.returncode, 2, check.stdout + check.stderr)
+        self.assertIn("codync-diy check: undecidable", check.stdout)
+        self.assertIn("[UNDECIDABLE] bpc.manage:example-worker.json:", check.stdout)
+        self.assertIn("[UNDECIDABLE] check-live:example-worker.json:", check.stdout)
+        self.assertNotIn("Traceback", check.stdout + check.stderr)
+        self.assert_no_leak(check.stdout + check.stderr)
+
+        resync = self.run_cli(
+            self.sync_args(), extra_env={"CODYNC_PORT": str(mock.port)}
+        )
+        self.assertEqual(resync.returncode, 2, resync.stdout + resync.stderr)
+        self.assertIn("cannot determine on_demand install root", resync.stderr)
+        self.assertNotIn("Traceback", resync.stderr)
+
+    def test_sync_blackboard_parent_file_fails_controlled_without_partial_projection(self):
+        policy_path = self.home / "outreach" / "group_policy.json"
+        policy_path.parent.mkdir(parents=True)
+        old_bytes = b'{"version": 1, "defaults": {"custom_default": "keep"}}\n'
+        policy_path.write_bytes(old_bytes)
+        (self.home / "blackboard").write_text("blocking file\n", encoding="utf-8")
+        proc = self.run_cli(self.sync_args())
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("codync-diy: error:", proc.stderr)
+        self.assertIn("blackboard", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(policy_path.read_bytes(), old_bytes)
+        self.assertEqual(list(policy_path.parent.glob("group_policy.json.bak.*")), [])
+        self.assertFalse((self.home / "diy" / "projections.json").exists())
+        self.assertFalse(
+            (self.cwd / "bpc.manage" / "on_demand" / "deep-review.md").exists()
+        )
+
+    def test_sync_blackboard_target_directory_fails_controlled_without_partial_projection(self):
+        (self.home / "blackboard" / "team_bindings.json").mkdir(parents=True)
+        proc = self.run_cli(self.sync_args())
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("codync-diy: error:", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertFalse((self.home / "outreach" / "group_policy.json").exists())
+        self.assertFalse((self.home / "diy" / "projections.json").exists())
+        self.assertFalse(
+            (self.cwd / "bpc.manage" / "on_demand" / "deep-review.md").exists()
+        )
+
+    def test_sync_state_target_directory_fails_controlled_without_partial_projection(self):
+        (self.home / "diy" / "projections.json").mkdir()
+        proc = self.run_cli(self.sync_args())
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("codync-diy: error:", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertFalse((self.home / "outreach" / "group_policy.json").exists())
+        self.assertFalse((self.home / "blackboard" / "team_bindings.json").exists())
+        self.assertFalse(
+            (self.cwd / "bpc.manage" / "on_demand" / "deep-review.md").exists()
+        )
+
+    def test_sync_projection_permission_preflight_blocks_before_writes(self):
+        if os.geteuid() == 0:
+            self.skipTest("permission preflight cannot be observed as root")
+        blackboard_dir = self.home / "blackboard"
+        blackboard_dir.mkdir()
+        os.chmod(blackboard_dir, 0o555)
+        self.addCleanup(os.chmod, blackboard_dir, 0o755)
+        proc = self.run_cli(self.sync_args())
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("not writable", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertFalse((self.home / "outreach" / "group_policy.json").exists())
+        self.assertFalse((self.home / "diy" / "projections.json").exists())
+        self.assertFalse(
+            (self.cwd / "bpc.manage" / "on_demand" / "deep-review.md").exists()
+        )
+
+    def test_check_classifies_missing_profile_and_corrupt_state_as_fail(self):
+        mock = MockHostServer(self.db_path)
+        self.addCleanup(mock.close)
+        sync = self.run_cli(self.sync_args(), extra_env={"CODYNC_PORT": str(mock.port)})
+        self.assertEqual(sync.returncode, 0, sync.stderr)
+        state_path = self.home / "diy" / "projections.json"
+        good_state = state_path.read_bytes()
+        state_path.write_text("{corrupt", encoding="utf-8")
+        corrupt = self.run_cli(
+            self.check_args(), extra_env={"CODYNC_PORT": str(mock.port)}
+        )
+        self.assertEqual(corrupt.returncode, 1, corrupt.stdout + corrupt.stderr)
+        self.assertIn("[FAIL] state:", corrupt.stdout)
+        self.assertNotIn("Traceback", corrupt.stdout + corrupt.stderr)
+
+        state_path.write_bytes(good_state)
+        profile_bytes = self.profile_path.read_bytes()
+        self.profile_path.unlink()
+        missing_profile = self.run_cli(
+            self.check_args(), extra_env={"CODYNC_PORT": str(mock.port)}
+        )
+        self.assertEqual(
+            missing_profile.returncode, 1, missing_profile.stdout + missing_profile.stderr
+        )
+        self.assertIn("[FAIL] profile:", missing_profile.stdout)
+        self.assertNotIn("Traceback", missing_profile.stdout + missing_profile.stderr)
+        self.profile_path.write_bytes(profile_bytes)

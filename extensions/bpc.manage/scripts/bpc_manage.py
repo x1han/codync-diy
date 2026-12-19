@@ -1107,7 +1107,13 @@ def parse_fragment_ref(ref: str) -> tuple[str, str, str | None]:
     return scheme, rel_path, section_id
 
 
-def resolve_fragment_path(ref: str, local_root: Path, builtin_root: Path) -> tuple[Path, str | None]:
+def resolve_fragment_path(
+    ref: str,
+    local_root: Path,
+    builtin_root: Path,
+    missing_code: int = 1,
+    not_file_code: int = 1,
+) -> tuple[Path, str | None]:
     scheme, rel_path, section_id = parse_fragment_ref(ref)
     root = resolve_path_checked(
         builtin_root if scheme == "builtin" else local_root,
@@ -1119,9 +1125,9 @@ def resolve_fragment_path(ref: str, local_root: Path, builtin_root: Path) -> tup
     except ValueError:
         raise BpcError(1, f"{ref}: fragment reference escapes its root")
     if not candidate.exists():
-        raise BpcError(1, f"{ref}: dangling fragment reference (file not found)")
+        raise BpcError(missing_code, f"{ref}: dangling fragment reference (file not found)")
     if not candidate.is_file():
-        raise BpcError(1, f"{ref}: fragment reference is not a file")
+        raise BpcError(not_file_code, f"{ref}: fragment reference is not a file")
     return candidate, section_id
 
 
@@ -1614,7 +1620,11 @@ def safe_installed_path(install_root: Path, entry_id: str) -> Path:
 def read_on_demand_source(
     ref: str, local_root: Path, builtin_root: Path
 ) -> tuple[Path, str | None, bytes, str]:
-    path, section_id = resolve_fragment_path(ref, local_root, builtin_root)
+    # SPEC 6.2: a missing/unreadable on_demand source is undecidable (exit 2),
+    # while an invalid UTF-8 source document is a deterministic failure (exit 1).
+    path, section_id = resolve_fragment_path(
+        ref, local_root, builtin_root, missing_code=2, not_file_code=2
+    )
     try:
         data = path.read_bytes()
     except OSError as error:
@@ -1622,7 +1632,7 @@ def read_on_demand_source(
     try:
         data.decode("utf-8")
     except UnicodeDecodeError as error:
-        raise BpcError(2, f"{ref}: on_demand source is not valid UTF-8: {error}")
+        raise BpcError(1, f"{ref}: on_demand source is not valid UTF-8: {error}")
     return path, section_id, data, sha256_bytes(data)
 
 
@@ -2014,6 +2024,40 @@ def resolve_live_bot_by_id(db_path: Path, bot_id: str, label: str) -> tuple[str,
     return _row_to_live(matches[0], bot_id, label)
 
 
+def resolve_unique_target_id(db_path: Path, target: str) -> str | None:
+    """Best-effort identity lookup for rollback snapshot cross-validation.
+
+    Returns the bot id only when ``target`` unambiguously matches exactly one
+    active bot by id, full name, or name token. Unknown or ambiguous targets
+    return None so rollback remains keyed by the snapshot's ``bot_id``.
+    """
+    wanted = (target or "").strip().lower()
+    if not wanted:
+        return None
+    rows = load_bot_rows(db_path)
+    exact_id = [row for row in rows if row["id"].lower() == wanted]
+    if exact_id:
+        return exact_id[0]["id"] if len(exact_id) == 1 else None
+    candidates = []
+    for row in rows:
+        if row["deleted"] or row["malformed"]:
+            continue
+        config = row["config"]
+        if config.get("kind") == "group" or config.get("hidden"):
+            continue
+        name = config.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        candidates.append((row, name))
+    by_name = [(row, name) for row, name in candidates if name.lower() == wanted]
+    matches = by_name or [
+        (row, name) for row, name in candidates if wanted in name.lower().split()
+    ]
+    if len(matches) == 1:
+        return matches[0][0]["id"]
+    return None
+
+
 def readback_description(db_path: Path, bot_id: str, label: str = "apply") -> str:
     config = fetch_bot_config(db_path, bot_id)
     if config is None:
@@ -2151,12 +2195,9 @@ def write_snapshot_values(
     next_chars: int | None = None,
     next_sha256: str | None = None,
 ) -> Path:
-    ensure_outside_repo(state_dir, "rollback state")
-    try:
-        state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(state_dir, 0o700)
-    except OSError as error:
-        raise BpcError(2, f"cannot prepare state directory {state_dir}: {error}")
+    # Validate and encode the full snapshot before touching the state directory:
+    # an unencodable lone surrogate must fail controlled (exit 1) without
+    # creating or chmod-ing any state directory.
     payload = {
         "schema": "bpc.manage/rollback/v1",
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -2168,9 +2209,20 @@ def write_snapshot_values(
         "compiled_chars": next_chars if next_chars is not None else len(next_text),
         "compiled_sha256": next_sha256 if next_sha256 is not None else sha256_text(next_text),
     }
-    data = (
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    ).encode("utf-8")
+    try:
+        data = (
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        raise BpcError(
+            1, "rollback snapshot contains an unpaired surrogate and is not valid UTF-8"
+        )
+    ensure_outside_repo(state_dir, "rollback state")
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(state_dir, 0o700)
+    except OSError as error:
+        raise BpcError(2, f"cannot prepare state directory {state_dir}: {error}")
     try:
         fd, temp_name = tempfile.mkstemp(
             prefix=".snapshot-", suffix=".tmp", dir=str(state_dir)
@@ -2518,6 +2570,14 @@ def load_rollback_snapshot(path: str) -> dict:
             raise BpcError(1, f"rollback snapshot.{field}: expected non-empty string")
     if not isinstance(data["previous_description"], str):
         raise BpcError(1, "rollback snapshot.previous_description: expected string")
+    for field in ("target", "bot_id", "previous_sha256", "previous_description"):
+        try:
+            data[field].encode("utf-8")
+        except UnicodeEncodeError:
+            raise BpcError(
+                1,
+                f"rollback snapshot.{field}: string contains an unpaired surrogate and is not valid UTF-8",
+            )
     computed_sha = sha256_text(data["previous_description"])
     if data["previous_sha256"] != computed_sha:
         raise BpcError(
@@ -2544,6 +2604,12 @@ def cmd_rollback(args) -> int:
     target = snapshot["target"]
     bot_id = snapshot["bot_id"]
     resolve_live_bot_by_id(db_path, bot_id, "rollback")
+    matched_target_id = resolve_unique_target_id(db_path, target)
+    if matched_target_id is not None and matched_target_id != bot_id:
+        raise BpcError(
+            1,
+            f"rollback snapshot target '{target}' resolves to bot '{matched_target_id}' but bot_id is '{bot_id}'",
+        )
     current = readback_description(db_path, bot_id, "rollback")
     restore = snapshot["previous_description"]
     restore_sha = sha256_text(restore)
