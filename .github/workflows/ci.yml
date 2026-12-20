@@ -235,7 +235,7 @@ jobs:
           cd "$smoke"
           cli="$target/bin/codync-diy"
           version="$("$cli" --version)"
-          test "$version" = "codync-diy 0.5.1"
+          test "$version" = "codync-diy 0.5.2"
           "$cli" init --codync-home "$home"
           test -f "$home/diy/team_profile.json"
           "$cli" run --help >/dev/null

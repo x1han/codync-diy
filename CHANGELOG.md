@@ -5,6 +5,29 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.5.2 — 2026-12-20
+
+- Blackboard P1-B retry feedback: round-2 developer prompts carry structured
+  feedback (previous artifact commit, review bundle/verdict, defects, and
+  bounded failed-check log tails) and continue incrementally from the previous
+  artifact commit instead of the spec base.
+- Default lens worker: `benchmarks/claude_worker.py` now implements
+  `lens_prompt`/`handle_lens` for VERDICT_ONLY lenses with an explicit
+  no-full-rerun rule (the mechanical gate already ran the full acceptance
+  suite on the exact commit; lenses use targeted lightweight commands and
+  diff/semantics/boundary review), CLI-metadata session IDs, strict exit-code
+  validation, bounded defect normalization/fallbacks, and empty `patch_diff`.
+  `board_arm.py` and `medium_board_arm.py` wire `lens_cmd=worker`.
+- Developer retry prompt path wording now labels bundle/feedback/log paths as
+  task-dir-relative (not repo-cwd paths; key contents and log tails are
+  inlined) so developer sessions do not try to open them from the repo root.
+- Tests: `test_claude_worker.py` covers the lens prompt, pass/block/undecidable
+  normalization, invalid exit codes, DIRECT_PATCH rejection, `is_error`,
+  missing CLI session IDs, role-id mismatch, the CLIAdapter lens payload path
+  validated by `validate_lens_output`, and the path-wording assertions.
+- Root version 0.5.2; modules unchanged (blackboard 0.5.0, bpc.manage 0.3.0,
+  outreach 1.0.0).
+
 ## 0.5.1 — 2026-12-20
 
 - Packaging: `pip install .` is self-contained. `extensions/` and `schemas/`
