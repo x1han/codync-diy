@@ -173,6 +173,25 @@ def _checkout_target(repo: Path, target_branch: str) -> str | None:
     return None
 
 
+def _restore_target_clean(repo: Path, target_branch: str) -> str | None:
+    """Restore the preflight-clean target worktree after a failed/blocked run.
+
+    Preflight guarantees the repo started clean and all changes since then were
+    made by this run's workers. Discarding uncommitted tracked/untracked worker
+    output keeps committed audit branches intact and lets the next run pass
+    preflight.
+    """
+    reset = _git(repo, ["reset", "--hard", "HEAD"])
+    if reset.returncode != 0:
+        detail = (reset.stderr or reset.stdout or "").strip()
+        return detail or "git reset --hard HEAD failed"
+    clean = _git(repo, ["clean", "-fd"])
+    if clean.returncode != 0:
+        detail = (clean.stderr or clean.stdout or "").strip()
+        return detail or "git clean -fd failed"
+    return _checkout_target(repo, target_branch)
+
+
 def _repo_after(repo: Path) -> tuple[str | None, str | None, list[str]]:
     branch = _git(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"])
     branch_after = branch.stdout.strip() if branch.returncode == 0 else None
@@ -382,7 +401,7 @@ def execute(args: argparse.Namespace) -> int:
             ):
                 status = "ERROR"
                 error = "DONE result is missing final_artifact branch or commit_sha"
-                checkout_error = _checkout_target(repo_path, target_branch)
+                checkout_error = _restore_target_clean(repo_path, target_branch)
                 if checkout_error:
                     error += f"; restore target branch failed: {checkout_error}"
             else:
@@ -407,13 +426,13 @@ def execute(args: argparse.Namespace) -> int:
         elif isinstance(state, dict):
             status = str(state.get("state") or "ERROR")
             exit_code = 1
-            checkout_error = _checkout_target(repo_path, target_branch)
+            checkout_error = _restore_target_clean(repo_path, target_branch)
             if checkout_error:
                 error = f"restore target branch failed: {checkout_error}"
         else:
             status = "ERROR"
             error = "runner returned a non-object state"
-            checkout_error = _checkout_target(repo_path, target_branch)
+            checkout_error = _restore_target_clean(repo_path, target_branch)
             if checkout_error:
                 error += f"; restore target branch failed: {checkout_error}"
     except Exception as exc:
@@ -424,7 +443,7 @@ def execute(args: argparse.Namespace) -> int:
             state = board.get_task(task_id)
         except Exception:
             pass
-        checkout_error = _checkout_target(repo_path, target_branch)
+        checkout_error = _restore_target_clean(repo_path, target_branch)
         if checkout_error:
             error += f"; restore target branch failed: {checkout_error}"
 

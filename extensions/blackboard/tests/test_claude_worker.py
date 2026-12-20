@@ -799,6 +799,7 @@ class ClaudeWorkerLensTests(unittest.TestCase):
 
     def test_direct_patch_returns_worktree_diff_and_drops_harness_and_caches(self):
         sandbox, payload = self.make_direct_patch_sandbox()
+        payload["state"]["lens"]["rubric_path"] = "rubrics/patch.md"
         seen_cwd: list[Path] = []
 
         def edit(work: Path, prompt: str):
@@ -806,6 +807,8 @@ class ClaudeWorkerLensTests(unittest.TestCase):
             self.assertNotEqual(work.resolve(), sandbox.resolve())
             self.assertIn("Allowed patch globs", prompt)
             self.assertIn("README.md", prompt)
+            self.assertIn("Rubric path (relative to the snapshot): rubrics/patch.md", prompt)
+            self.assertIn("Read `lens.json`", prompt)
             (work / "README.md").write_text("# New\n", encoding="utf-8")
             (work / "docs" / "guide.md").write_text("new guide\n", encoding="utf-8")
             cache = work / "__pycache__"

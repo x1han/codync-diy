@@ -173,6 +173,20 @@ def main():
     mode = os.environ.get("FAKE_CLAUDE_MODE", "pass")
     cwd = Path.cwd()
     if "You are the developer subagent" in prompt:
+        if mode == "error_after_edit":
+            (cwd / "app.txt").write_text("partial\n", encoding="utf-8")
+            (cwd / "README.md").write_text("# Dirty partial\n", encoding="utf-8")
+            log_event({"kind": "developer_error", "cwd": str(cwd)})
+            print(
+                json.dumps(
+                    {
+                        "is_error": True,
+                        "error": "deliberate developer failure after partial edit",
+                        "session_id": "fake-dev-error-" + str(os.getpid()),
+                    }
+                )
+            )
+            return 0
         (cwd / "app.txt").write_text("hello\n", encoding="utf-8")
         log_event({"kind": "developer", "cwd": str(cwd)})
         print(
@@ -425,6 +439,38 @@ class CollabRunnerTests(unittest.TestCase):
         self.assertFalse((self.repo / "app.txt").exists())
         self.assertEqual((self.repo / "README.md").read_text(encoding="utf-8"), "# Base\n")
         self.assertEqual(run_git(self.repo, "status", "--porcelain").stdout, "")
+
+    def test_collab_run_developer_error_restores_clean_target_worktree(self):
+        spec = make_spec("task-collab-error", self.repo, self.base, max_failed_rounds=1)
+        proc, task_dir = self.run_collab(spec, fake_mode="error_after_edit")
+        self.assertEqual(proc.returncode, 1, proc.stderr + "\n" + proc.stdout)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        report = json.loads(lines[0])
+        self.assertEqual(report["status"], "ERROR")
+        self.assertEqual(report["state"], "IN_PROGRESS")
+        self.assertEqual(report["task_id"], "task-collab-error")
+        self.assertEqual(report["branch_after"], "main")
+        self.assertEqual(report["head_after"], self.base)
+        self.assertTrue(report["repo_clean_after"])
+        self.assertEqual(report["repo_status_after"], [])
+        self.assertIsNone(report["merge_back"])
+        self.assertIsNone(report["final_artifact"])
+        self.assertIn("deliberate developer failure after partial edit", report["error"])
+        saved = json.loads((task_dir / "terminal_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["status"], "ERROR")
+        self.assertEqual(saved["task_id"], "task-collab-error")
+        self.assertEqual(saved["repo_status_after"], [])
+
+        self.assertEqual(run_git(self.repo, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip(), "main")
+        self.assertEqual(run_git(self.repo, "rev-parse", "HEAD").stdout.strip(), self.base)
+        self.assertEqual(run_git(self.repo, "status", "--porcelain").stdout, "")
+        self.assertFalse((self.repo / "app.txt").exists())
+        self.assertEqual((self.repo / "README.md").read_text(encoding="utf-8"), "# Base\n")
+        self.assertEqual((self.repo / "docs" / "guide.md").read_text(encoding="utf-8"), "base guide\n")
+        events = self.read_events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["kind"], "developer_error")
 
     def test_collab_run_preflight_rejects_dirty_repo_without_creating_task(self):
         (self.repo / "README.md").write_text("# Dirty\n", encoding="utf-8")

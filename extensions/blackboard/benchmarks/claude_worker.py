@@ -463,6 +463,10 @@ def direct_patch_prompt(payload: dict) -> str:
     role_id = lens.get("role_id", "")
     scope = ", ".join(lens.get("scope_globs") or []) or "(all)"
     allowed = ", ".join(lens.get("allowed_patch_globs") or []) or "(none)"
+    rubric = lens.get("rubric_path")
+    rubric_line = (
+        f"Rubric path (relative to the snapshot): {rubric}\n" if rubric else ""
+    )
     frozen = (spec.get("frozen_boundaries") or {}).get("paths") or []
     frozen_text = ", ".join(frozen) if frozen else "(none)"
     workspace = artifact.get("workspace") or {}
@@ -472,10 +476,12 @@ def direct_patch_prompt(payload: dict) -> str:
         "You are an independent DIRECT_PATCH lens worker for a coding task.\n"
         "The current directory is an isolated writable snapshot of the submitted commit "
         "with no original .git metadata. It contains `spec.json`, `diff.patch`, `lens.json`, "
-        "and the snapshot files.\n"
+        "and the snapshot files. Read `lens.json` for lens metadata and read the rubric "
+        "file if a rubric path is provided.\n"
         f"Lens role_id: {role_id}\n"
         "Lens mode: DIRECT_PATCH\n"
         f"Scope globs: {scope}\n"
+        f"{rubric_line}"
         f"Allowed patch globs (you may edit ONLY files matching these): {allowed}\n"
         f"Frozen paths you MUST NOT modify: {frozen_text}\n"
         f"Objective: {objective}\n"
