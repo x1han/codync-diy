@@ -200,6 +200,8 @@ jobs:
               "extensions/outreach/codync-outreach-room.py",
               "extensions/outreach/codync-outreach-state.py",
               "extensions/outreach/codync-outreach-workorder.py",
+              "extensions/blackboard/collab_runner.py",
+              "extensions/blackboard/benchmarks/claude_worker.py",
               "extensions/blackboard/core/board.py",
               "extensions/blackboard/core/lenses.py",
               "extensions/blackboard/core/protocol.py",

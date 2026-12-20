@@ -12,7 +12,7 @@ codync-diy 是 Codync 的外部增强扩展集合，所有能力都运行在宿�
 | [`blackboard`](extensions/blackboard/README.md) | 0.5.0 | 基于共享黑板的开发协作状态机与高速协作层：确定性门禁、独立复验、lens 审阅/直接补丁与多点协作治理 | 中大型、高可靠要求的开发任务需要可验证交付流程时 |
 | [`bpc.manage`](extensions/bpc.manage/README.md) | 0.3.0 | 常驻指令与规则编译器：配置/清单校验、确定性编译、`on_demand` 只读安装、漂移检查、`updateBot` 下发与 `rollback` | 需要按统一配置生成、校验并发布/回滚 bot 常驻指令时 |
 
-仓库根入口 `codync-diy`（`tools/cli.py` + 可执行包装，`ops/codync-diy.py` 保留兼容转发）为 L2/L4/L7 的统一集成层：共享 `core/` 提供语义校验、存储/路径安全、宿主只读访问与协议 helper；根入口消费同一份 `team_profile.json`，提供 `init`、`doctor`、`sync`、`check`、`status`、`run`、`rollback`、`gc` 子命令。
+仓库根入口 `codync-diy`（`tools/cli.py` + 可执行包装，`ops/codync-diy.py` 保留兼容转发）为 L2/L4/L7 的统一集成层：共享 `core/` 提供语义校验、存储/路径安全、宿主只读访问与协议 helper；根入口消费同一份 `team_profile.json`，提供 `init`、`doctor`、`sync`、`check`、`status`、`run`、`rollback`、`gc`、`collab` 子命令。
 
 ## 分层关系
 
@@ -77,6 +77,8 @@ $CODYNC_HOME/
 ./codync-diy init --codync-home "$CODYNC_HOME"
 ./codync-diy status --codync-home "$CODYNC_HOME"
 ./codync-diy run validate-profile --profile "$CODYNC_HOME/diy/team_profile.json"
+# 黑板多角色协作：干净工作树 + Spec JSON，驱动真实 claude CLI 并显式 ff-only 合回
+./codync-diy collab run --repo /abs/path/to/clean/repo --spec /abs/path/to/spec.json --codync-home "$CODYNC_HOME"
 # 回滚与清理旧快照
 ./codync-diy rollback --snapshot /path/outside/repo/snapshot.json --dry-run
 ./codync-diy gc --state-dir "$CODYNC_HOME/bpc.manage/state" --keep 20 --dry-run
@@ -94,6 +96,7 @@ $CODYNC_HOME/
 - `check` 细节：串联 outreach `--preflight`、每个 manifest 的 `bpc.manage validate`/`check-live`、`validate-profile`，并校验 `team_profile.json` 与三端投影（group_policy、team_bindings、bpc 编译/安装）的 hash/托管字段一致性；支持 `--require-blackboard`；未配置 blackboard 时输出 `[skipped] blackboard (not configured)`，并兼容 `{"skipped": true}` 与 v0.5.0 的已配置状态形状。输出可读步骤摘要；退出码 `0` 全部通过，`1` 漂移/校验失败，`2` 不可判定（如缺少投影状态、宿主数据库/配置不可读）。输出与摘要不会泄露 token 或宿主机绝对路径（替换为 `[REDACTED]` / `$CODYNC_HOME` / `$REPO`）。
 - `doctor` 细节：通过 outreach `--preflight` 检查宿主连通性，只读检查 `codync.db` 的 `bots`/`entries`/`kv` 必要列，校验 profile 与 `projections.json` 的 profile/outreach/blackboard hash（未配置 blackboard 时输出相同 `[skipped] blackboard (not configured)` 且不要求该文件/状态），逐个 manifest 运行 `bpc.manage validate` 并检查 `on_demand` 可读性/编译 hash 与安装状态，最后检查 `codync-outreach-deliver.timer`。尚未首次 `sync` 的新 manifest 报告为 `[untracked]`（不判失败），已记录 manifest 字节变化才是 `[FAIL]` 漂移。
 - `init` 创建 `$CODYNC_HOME` 下的 profile/manifests/outreach/blackboard/bpc.manage/state 目录并写入示例 profile（0600）；`status` 展示投影状态摘要；`run` 透传参数给 `bpc.manage`；`rollback` 透传快照回滚；`gc` 清理旧 `snapshot-*.json`（拒绝在公开仓内执行）。
+- `collab run` 细节：先校验 Spec、team profile、干净 git 工作树（`HEAD` 必须等于 `spec.workspace.base_commit` 且非 detached）与 `claude` 可执行文件，全部通过后才创建黑板任务；以真实 `claude` CLI 驱动 developer 与并行 lens（支持 `VERDICT_ONLY` 与 `DIRECT_PATCH`），`DONE` 后显式 checkout 目标分支并调用 `merge_patch_back`（ff-only），失败不改动目标分支并恢复目标分支；stdout 输出单行 JSON，同时写入 `$CODYNC_HOME/blackboard/tasks/<task_id>/terminal_report.json`；退出码 `0` 表示 DONE 且已合回，`1` 表示 `BLOCKED_FOR_HUMAN`/`MERGE_FAILED`/`ERROR`，`2` 表示 preflight 或用法错误。
 - `check-live` 与 `apply` 默认校验所有 `deleted=0` 的活跃群聊镜像行与主 bot 配置一致（忽略宿主侧镜像字段）；脏镜像会阻止 `apply` 在发送任何 `updateBot` 前失败。
 - `--profile`、`--manifests-dir`、`--local-root`、`--builtin-root`、`--codync-home` 可用于 `sync`、`check`、`doctor`，`init` 也接受 `--profile`/`--manifests-dir`/`--codync-home`；`sync` 与 `check` 另接受 `--require-blackboard`。
 
@@ -109,6 +112,7 @@ $CODYNC_HOME/
 - 运行时：Linux + systemd `--user`，Python 3.12（仅标准库），已测试 `codync-host 2.64.3`；详见 `compatibility.json`。
 - `outreach` 只读访问本地 SQLite，并调用 `127.0.0.1:19222` 本地 API。
 - `blackboard` 不依赖宿主运行时，需要 Python 标准库与 Git；新增团队绑定加载器只读消费 `$CODYNC_HOME/blackboard/team_bindings.json`。
+- `codync-diy collab run` 需要可用 `claude` CLI（可用 `COLLAB_CLAUDE_BIN` 或 `BENCH_CLAUDE_BIN` 覆盖，单 worker 超时默认 2400 秒，可用 `--timeout` 或 `COLLAB_CLAUDE_TIMEOUT` 覆盖）；启动子进程时会剥离嵌套 Claude 会话标记环境变量 `CLAUDECODE`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_SSE_PORT`，保留认证变量。
 - `bpc.manage` 的 `validate-profile`/`validate`/`build`/`install-on-demand` 与离线 `diff`（`--against`/`--left`/`--right`）只依赖 Python 3.12 标准库；`check-live`/`diff --live`/`apply`/`rollback` 只读访问 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`；`apply`/`rollback` 仅通过宿主本地 `updateBot` API 下发，编译产物硬上限 3800 字符。
 - 根入口 `codync-diy` 与共享 `core/` 只依赖 Python 3.12 标准库；路径解析使用 `os.path.realpath(..., strict=True)` 受控处理符号链接循环（兼容 Python 3.14 `Path.resolve()` 行为变化）；`sync`/`check`/`doctor`/`rollback` 的离线测试使用临时 `CODYNC_HOME`、临时 SQLite、模拟 HTTP 宿主，不触碰真实 Bot 配置、真实 `group_policy` 或凭据。
 - `pyproject.toml` 声明包名 `codync-diy` 0.5.2、Python `>=3.12`、零第三方依赖，并注册 `codync-diy = tools.cli:main` 入口；wheel 以 package data 包含 `extensions/` 与 `schemas/`（排除 `__pycache__`/字节码）。

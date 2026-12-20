@@ -21,7 +21,7 @@ from adapters.cli_adapter import CLIAdapter
 from benchmarks import claude_worker as CW
 from core.board import Board, sha256_hex
 from core.collaboration import HighSpeedRunner
-from core.lenses import validate_lens_output
+from core.lenses import validate_lens_output, validate_patch
 
 FIXED_TS = "2026-12-19T12:00:00Z"
 
@@ -745,14 +745,237 @@ class ClaudeWorkerLensTests(unittest.TestCase):
                     self.invoke_lens({"role_id": "lens-1", "exit_code": bad_code})
                 self.assertIn("invalid exit_code", str(ctx.exception))
 
-    def test_lens_direct_patch_mode_rejected(self):
+    def test_lens_unknown_mode_rejected(self):
         payload = copy.deepcopy(self.payload)
-        payload["state"]["lens"]["mode"] = "DIRECT_PATCH"
-        payload["state"]["lens"]["allowed_patch_globs"] = ["src/**"]
+        payload["state"]["lens"]["mode"] = "UNSUPPORTED_MODE"
         with self.assertRaises(RuntimeError) as ctx:
             self.invoke_lens({"exit_code": 0}, payload=payload)
-        self.assertIn("VERDICT_ONLY", str(ctx.exception))
         self.assertIn("unsupported", str(ctx.exception))
+        self.assertIn("VERDICT_ONLY", str(ctx.exception))
+        self.assertIn("DIRECT_PATCH", str(ctx.exception))
+
+    def make_direct_patch_sandbox(self) -> tuple[Path, dict]:
+        sandbox = self.tmp / "direct-patch-sandbox"
+        sandbox.mkdir()
+        (sandbox / "spec.json").write_text('{"schema_version": "1.1.0"}\n', encoding="utf-8")
+        (sandbox / "diff.patch").write_text(
+            "diff --git a/base.txt b/base.txt\n", encoding="utf-8"
+        )
+        (sandbox / "lens.json").write_text(
+            '{"role_id": "lens-1", "mode": "DIRECT_PATCH"}\n', encoding="utf-8"
+        )
+        (sandbox / "README.md").write_text("# Old\n", encoding="utf-8")
+        (sandbox / "docs").mkdir()
+        (sandbox / "docs" / "guide.md").write_text("old guide\n", encoding="utf-8")
+        (sandbox / "src").mkdir()
+        (sandbox / "src" / "app.py").write_text("value = 1\n", encoding="utf-8")
+        payload = copy.deepcopy(self.payload)
+        payload["state"]["lens"]["mode"] = "DIRECT_PATCH"
+        payload["state"]["lens"]["allowed_patch_globs"] = ["README.md", "docs/**"]
+        return sandbox, payload
+
+    def invoke_direct_patch(self, sandbox: Path, payload: dict, side_effect):
+        parsed = {"is_error": False, "session_id": "cli-direct-session", "result": ""}
+
+        def wrapped(role, task_id, attempt_id, prompt, cwd, **kwargs):
+            updated = dict(parsed)
+            result = side_effect(Path(cwd), prompt)
+            if isinstance(result, str):
+                updated["result"] = result
+            elif result is not None:
+                updated["result"] = json.dumps(result)
+            return updated
+
+        old_cwd = os.getcwd()
+        os.chdir(sandbox)
+        try:
+            with mock.patch.object(
+                CW, "run_claude", side_effect=wrapped
+            ) as run_claude:
+                output = CW.handle_lens(payload)
+        finally:
+            os.chdir(old_cwd)
+        return output, run_claude
+
+    def test_direct_patch_returns_worktree_diff_and_drops_harness_and_caches(self):
+        sandbox, payload = self.make_direct_patch_sandbox()
+        seen_cwd: list[Path] = []
+
+        def edit(work: Path, prompt: str):
+            seen_cwd.append(work)
+            self.assertNotEqual(work.resolve(), sandbox.resolve())
+            self.assertIn("Allowed patch globs", prompt)
+            self.assertIn("README.md", prompt)
+            (work / "README.md").write_text("# New\n", encoding="utf-8")
+            (work / "docs" / "guide.md").write_text("new guide\n", encoding="utf-8")
+            cache = work / "__pycache__"
+            cache.mkdir()
+            (cache / "ignored.pyc").write_bytes(b"cache")
+            return {
+                "role_id": "lens-1",
+                "exit_code": 0,
+                "defects": [],
+                "patch_diff": "model-proposed-diff-must-not-be-used",
+                "session_id": "placeholder",
+            }
+
+        output, run_claude = self.invoke_direct_patch(sandbox, payload, edit)
+        self.assertEqual(run_claude.call_count, 1)
+        self.assertEqual(output["role_id"], "lens-1")
+        self.assertEqual(output["exit_code"], 0)
+        self.assertEqual(output["defects"], [])
+        self.assertEqual(output["session_id"], "cli-direct-session")
+        patch = output["patch_diff"]
+        self.assertIn("diff --git a/README.md b/README.md", patch)
+        self.assertIn("diff --git a/docs/guide.md b/docs/guide.md", patch)
+        self.assertNotIn("spec.json", patch)
+        self.assertNotIn("diff.patch", patch)
+        self.assertNotIn("lens.json", patch)
+        self.assertNotIn("__pycache__", patch)
+        self.assertNotIn("model-proposed-diff-must-not-be-used", patch)
+        check = validate_patch(
+            patch,
+            allowed_patch_globs=["README.md", "docs/**"],
+            frozen_globs=["frozen/**"],
+        )
+        self.assertEqual(check["errors"], [])
+        self.assertEqual(set(check["paths"]), {"README.md", "docs/guide.md"})
+        validate_lens_output(
+            output,
+            lens={
+                "id": "lens-1",
+                "bot": "lens-1",
+                "mode": "DIRECT_PATCH",
+                "scope_globs": ["**"],
+                "allowed_patch_globs": ["README.md", "docs/**"],
+            },
+        )
+        self.assertEqual((sandbox / "README.md").read_text(encoding="utf-8"), "# Old\n")
+        self.assertEqual(
+            (sandbox / "docs" / "guide.md").read_text(encoding="utf-8"), "old guide\n"
+        )
+
+    def test_direct_patch_out_of_scope_and_frozen_paths_are_caught_by_validation(self):
+        sandbox, payload = self.make_direct_patch_sandbox()
+        payload["spec"]["frozen_boundaries"]["paths"] = ["docs/**"]
+
+        def edit(work: Path, prompt: str):
+            (work / "src" / "app.py").write_text("value = 2\n", encoding="utf-8")
+            (work / "docs" / "guide.md").write_text("frozen change\n", encoding="utf-8")
+            return {"role_id": "lens-1", "exit_code": 0, "defects": []}
+
+        output, _ = self.invoke_direct_patch(sandbox, payload, edit)
+        self.assertEqual(output["exit_code"], 0)
+        check = validate_patch(
+            output["patch_diff"],
+            allowed_patch_globs=["README.md", "docs/**"],
+            frozen_globs=["docs/**"],
+        )
+        self.assertTrue(
+            any("not allowed by allowed_patch_globs: src/app.py" in error for error in check["errors"])
+        )
+        self.assertTrue(
+            any("frozen boundary docs/**" in error for error in check["errors"])
+        )
+
+    def test_direct_patch_harness_input_modification_is_blocked(self):
+        sandbox, payload = self.make_direct_patch_sandbox()
+
+        def tamper(work: Path, prompt: str):
+            (work / "lens.json").write_text('{"tampered": true}\n', encoding="utf-8")
+            (work / "README.md").write_text("# Tampered\n", encoding="utf-8")
+            return {"role_id": "lens-1", "exit_code": 0, "defects": []}
+
+        output, _ = self.invoke_direct_patch(sandbox, payload, tamper)
+        self.assertEqual(output["exit_code"], 1)
+        self.assertEqual(output["patch_diff"], "")
+        self.assertEqual(output["session_id"], "cli-direct-session")
+        self.assertEqual(output["defects"][0]["rule_id"], "lens-input-modified")
+        self.assertIn("lens.json", output["defects"][0]["summary"])
+        self.assertEqual((sandbox / "lens.json").read_text(encoding="utf-8"), '{"role_id": "lens-1", "mode": "DIRECT_PATCH"}\n')
+
+    def test_direct_patch_nonzero_exit_drops_edits(self):
+        sandbox, payload = self.make_direct_patch_sandbox()
+
+        def edit_then_block(work: Path, prompt: str):
+            (work / "README.md").write_text("# New\n", encoding="utf-8")
+            return {
+                "role_id": "lens-1",
+                "exit_code": 1,
+                "defects": [],
+                "reason": "cannot patch safely",
+            }
+
+        output, _ = self.invoke_direct_patch(sandbox, payload, edit_then_block)
+        self.assertEqual(output["exit_code"], 1)
+        self.assertEqual(output["patch_diff"], "")
+        self.assertEqual(output["defects"][0]["summary"], "cannot patch safely")
+
+    def test_direct_patch_empty_edit_returns_pass_with_empty_patch(self):
+        sandbox, payload = self.make_direct_patch_sandbox()
+        output, run_claude = self.invoke_direct_patch(
+            sandbox,
+            payload,
+            lambda work, prompt: {"role_id": "lens-1", "exit_code": 0, "defects": []},
+        )
+        self.assertEqual(run_claude.call_count, 1)
+        self.assertEqual(output["exit_code"], 0)
+        self.assertEqual(output["patch_diff"], "")
+        self.assertEqual(output["defects"], [])
+
+    def test_claude_child_env_strips_only_nested_session_markers(self):
+        env = {
+            "CLAUDECODE": "1",
+            "CLAUDE_CODE_ENTRYPOINT": "cli",
+            "CLAUDE_CODE_SESSION_ID": "nested-session",
+            "CLAUDE_CODE_SSE_PORT": "12345",
+            "CLAUDE_CODE_OAUTH_TOKEN": "keep-token",
+            "PATH": "/usr/bin",
+        }
+        child = CW.claude_child_env(env)
+        self.assertEqual(
+            child,
+            {"CLAUDE_CODE_OAUTH_TOKEN": "keep-token", "PATH": "/usr/bin"},
+        )
+
+    def test_run_claude_passes_scrubbed_env_to_child_process(self):
+        fake_proc = mock.Mock()
+        fake_proc.pid = 99999999
+        fake_proc.returncode = 0
+        fake_proc.communicate.return_value = (
+            json.dumps(
+                {
+                    "is_error": False,
+                    "result": "ok",
+                    "session_id": "scrubbed-session",
+                }
+            ),
+            "",
+        )
+        env_patch = {
+            "CLAUDECODE": "1",
+            "CLAUDE_CODE_ENTRYPOINT": "cli",
+            "CLAUDE_CODE_SESSION_ID": "nested-session",
+            "CLAUDE_CODE_SSE_PORT": "12345",
+            "CLAUDE_CODE_OAUTH_TOKEN": "keep-token",
+        }
+        with mock.patch.dict(os.environ, env_patch):
+            with mock.patch.object(
+                CW.subprocess, "Popen", return_value=fake_proc
+            ) as popen:
+                parsed = CW.run_claude(
+                    "developer", "task-env", "attempt-env", "prompt", self.tmp
+                )
+        child_env = popen.call_args.kwargs["env"]
+        for key in (
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_SSE_PORT",
+        ):
+            self.assertNotIn(key, child_env)
+        self.assertEqual(child_env.get("CLAUDE_CODE_OAUTH_TOKEN"), "keep-token")
+        self.assertEqual(parsed["session_id"], "scrubbed-session")
 
     def test_lens_is_error_fails(self):
         with self.assertRaises(RuntimeError) as ctx:

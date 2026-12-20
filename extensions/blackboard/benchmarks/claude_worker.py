@@ -10,12 +10,15 @@ Artifact, Verifier Verdict, or LensOutput JSON on stdout.
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import os
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -23,10 +26,28 @@ from pathlib import Path
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _DEFAULT_DEFECT_RULE_ID = "lens-finding"
 _FALLBACK_DEFECT_FILE = "spec.json"
+_NESTED_CLAUDE_ENV_KEYS = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SSE_PORT",
+)
+_HARNESS_INPUT_FILES = ("spec.json", "diff.patch", "lens.json")
+_DIRECT_PATCH_CACHE_DIRS = frozenset(
+    {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
 
 
 def env_timeout() -> int:
     return int(os.environ.get("BENCH_CLAUDE_TIMEOUT", "300"))
+
+
+def claude_child_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a child environment without nested Claude session markers."""
+    child = dict(os.environ if env is None else env)
+    for key in _NESTED_CLAUDE_ENV_KEYS:
+        child.pop(key, None)
+    return child
 
 
 def utc_now() -> str:
@@ -115,6 +136,7 @@ def run_claude(
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
+            env=claude_child_env(),
         )
         try:
             stdout, stderr = proc.communicate(timeout=timeout_seconds)
@@ -395,30 +417,98 @@ def lens_prompt(payload: dict) -> str:
     )
 
 
-def handle_lens(payload: dict) -> dict:
-    task_id = payload["task_id"]
-    state = payload.get("state") or {}
-    lens = state.get("lens")
-    if not isinstance(lens, dict):
-        raise RuntimeError("lens worker requires state.lens")
-    mode = lens.get("mode")
-    if mode != "VERDICT_ONLY":
-        raise RuntimeError(
-            f"lens mode {mode!r} is unsupported; only VERDICT_ONLY is supported"
-        )
-    role_id = lens.get("role_id")
-    if not isinstance(role_id, str) or not role_id.strip():
-        raise RuntimeError("state.lens.role_id is required")
-    role_id = role_id.strip()
-    attempt_id = payload.get("attempt_id", "")
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    parsed = run_claude(
-        "lens",
-        task_id,
-        attempt_id,
-        lens_prompt(payload),
-        Path.cwd(),
+
+def _harness_input_hashes(cwd: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for name in _HARNESS_INPUT_FILES:
+        path = cwd / name
+        if not path.is_file():
+            raise RuntimeError(f"direct patch sandbox is missing {name}")
+        hashes[name] = _file_sha256(path)
+    return hashes
+
+
+def _clean_generated_caches(work: Path) -> None:
+    for path in sorted(work.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+        try:
+            rel_parts = path.relative_to(work).parts
+        except ValueError:
+            continue
+        if ".git" in rel_parts:
+            continue
+        if path.is_dir() and path.name in _DIRECT_PATCH_CACHE_DIRS:
+            shutil.rmtree(path, ignore_errors=True)
+        elif path.is_file() and path.suffix in (".pyc", ".pyo"):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def direct_patch_prompt(payload: dict) -> str:
+    spec = payload.get("spec") or {}
+    state = payload.get("state") or {}
+    artifact = payload.get("artifact") or {}
+    lens = state.get("lens") or {}
+    objective = spec.get("objective", "")
+    commands = spec.get("acceptance_commands", [])
+    command_lines = "\n".join(
+        f"- {item.get('id')}: `{item.get('command')}`"
+        for item in commands
+        if isinstance(item, dict)
+    ) or "- (none)"
+    role_id = lens.get("role_id", "")
+    scope = ", ".join(lens.get("scope_globs") or []) or "(all)"
+    allowed = ", ".join(lens.get("allowed_patch_globs") or []) or "(none)"
+    frozen = (spec.get("frozen_boundaries") or {}).get("paths") or []
+    frozen_text = ", ".join(frozen) if frozen else "(none)"
+    workspace = artifact.get("workspace") or {}
+    commit_sha = workspace.get("commit_sha", "unknown")
+    base_commit = workspace.get("base_commit", "unknown")
+    return (
+        "You are an independent DIRECT_PATCH lens worker for a coding task.\n"
+        "The current directory is an isolated writable snapshot of the submitted commit "
+        "with no original .git metadata. It contains `spec.json`, `diff.patch`, `lens.json`, "
+        "and the snapshot files.\n"
+        f"Lens role_id: {role_id}\n"
+        "Lens mode: DIRECT_PATCH\n"
+        f"Scope globs: {scope}\n"
+        f"Allowed patch globs (you may edit ONLY files matching these): {allowed}\n"
+        f"Frozen paths you MUST NOT modify: {frozen_text}\n"
+        f"Objective: {objective}\n"
+        f"Base commit: {base_commit}\n"
+        f"Submitted commit: {commit_sha}\n"
+        "Acceptance commands (listed for reference only):\n"
+        f"{command_lines}\n"
+        "IMPORTANT no-full-rerun rule: the mechanical gate already executed the full "
+        "acceptance suite on this exact commit, so do NOT re-run the full acceptance "
+        "suite or long self-test commands (they are listed for reference only). "
+        "Use only targeted lightweight commands (grep/sed, focused unit tests, "
+        "tiny temporary repro) and focus on making minimal, scoped edits.\n"
+        "Harness files `spec.json`, `diff.patch`, and `lens.json` are immutable: "
+        "do not modify, delete, rename, or replace them.\n"
+        "Edit the snapshot files directly with your file-editing tools in this "
+        "directory. Do not create or switch git branches and do not run git commit; "
+        "the harness computes the final git diff from your edits.\n"
+        "Decide the verdict: exit_code 0 = complete (your edits are returned as a "
+        "patch), 1 = BLOCK (cannot fix or unsafe), 2 = UNDECIDABLE. For exit_code 0 "
+        "leave `defects` empty; for exit_code 1 or 2 include at least one defect.\n"
+        "Return ONLY a JSON object with no markdown fences and no surrounding prose, "
+        "shaped exactly like:\n"
+        '{"role_id": "lens-role-id", "exit_code": 0, "defects": [], '
+        '"patch_diff": "", "session_id": "lens-session-id"}\n'
+        "The `role_id` must match the lens role_id above. `exit_code` must be 0, 1, "
+        "or 2. For DIRECT_PATCH, set `patch_diff` to an empty string; the harness "
+        "computes the actual patch from your working-tree edits. Each defect must "
+        "include file (safe relative POSIX path), line (>= 1), rule_id, summary, "
+        "and repro_cmd."
     )
+
+
+def _lens_session_id(parsed: dict) -> str:
     if parsed.get("is_error"):
         raise RuntimeError(
             f"claude lens reported an error: {parsed.get('error') or parsed.get('result')}"
@@ -426,7 +516,10 @@ def handle_lens(payload: dict) -> dict:
     session_id = str(parsed.get("session_id") or "").strip()
     if not session_id:
         raise RuntimeError("claude lens returned no session_id")
-    session_id = session_id[:200]
+    return session_id[:200]
+
+
+def _parse_lens_decision(parsed: dict, role_id: str) -> tuple[int, list[dict]]:
     try:
         decision = extract_json_object(str(parsed.get("result") or ""))
     except Exception as exc:
@@ -434,7 +527,6 @@ def handle_lens(payload: dict) -> dict:
             f"could not parse lens JSON from claude result: {exc}; "
             f"result={str(parsed.get('result'))[:500]!r}"
         ) from exc
-
     if "role_id" in decision and decision.get("role_id") != role_id:
         raise RuntimeError(
             f"lens returned role_id {decision.get('role_id')!r}, expected {role_id!r}"
@@ -446,35 +538,172 @@ def handle_lens(payload: dict) -> dict:
         or exit_code not in (0, 1, 2)
     ):
         raise RuntimeError(f"lens returned invalid exit_code: {exit_code!r}")
-
     if exit_code == 0:
-        defects: list[dict] = []
-    else:
-        raw_defects = decision.get("defects")
-        if not isinstance(raw_defects, list):
-            raw_defects = []
+        return exit_code, []
+    raw_defects = decision.get("defects")
+    if not isinstance(raw_defects, list):
+        raw_defects = []
+    defects = [
+        _normalize_lens_defect(item, index)
+        for index, item in enumerate(raw_defects[:1000])
+    ]
+    if not defects:
+        reason = _bounded_text(
+            decision.get("reason"),
+            2000,
+            "lens blocked the artifact"
+            if exit_code == 1
+            else "lens could not decide",
+        )
         defects = [
-            _normalize_lens_defect(item, index)
-            for index, item in enumerate(raw_defects[:1000])
+            {
+                "file": _FALLBACK_DEFECT_FILE,
+                "line": 1,
+                "rule_id": "lens-verdict",
+                "summary": reason,
+                "repro_cmd": "",
+            }
         ]
-        if not defects:
-            reason = _bounded_text(
-                decision.get("reason"),
-                2000,
-                "lens blocked the artifact"
-                if exit_code == 1
-                else "lens could not decide",
-            )
-            defects = [
-                {
-                    "file": _FALLBACK_DEFECT_FILE,
-                    "line": 1,
-                    "rule_id": "lens-verdict",
-                    "summary": reason,
-                    "repro_cmd": "",
-                }
-            ]
+    return exit_code, defects
 
+
+def _handle_direct_patch(payload: dict, lens: dict) -> dict:
+    task_id = payload["task_id"]
+    role_id = lens.get("role_id")
+    if not isinstance(role_id, str) or not role_id.strip():
+        raise RuntimeError("state.lens.role_id is required")
+    role_id = role_id.strip()
+    attempt_id = payload.get("attempt_id", "")
+    source_sandbox = Path.cwd().resolve()
+    temp_root = Path(tempfile.mkdtemp(prefix="agent-blackboard-direct-patch-"))
+    try:
+        work = temp_root / "repo"
+        shutil.copytree(
+            source_sandbox,
+            work,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".git"),
+        )
+        before_hashes = _harness_input_hashes(work)
+        run_git(work, ["init", "-q"])
+        run_git(work, ["add", "-A", "-f"])
+        run_git(
+            work,
+            [
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                "lens snapshot",
+            ],
+        )
+        baseline = run_git(work, ["rev-parse", "HEAD"]).stdout.decode().strip()
+        parsed = run_claude(
+            "lens",
+            task_id,
+            attempt_id,
+            direct_patch_prompt(payload),
+            work,
+        )
+        session_id = _lens_session_id(parsed)
+        _clean_generated_caches(work)
+        try:
+            after_hashes = _harness_input_hashes(work)
+        except RuntimeError:
+            after_hashes = {}
+        modified = [
+            name
+            for name in _HARNESS_INPUT_FILES
+            if after_hashes.get(name) != before_hashes.get(name)
+        ]
+        if modified:
+            summary = (
+                "direct patch lens modified harness input file(s): "
+                + ", ".join(modified)
+            )
+            return {
+                "role_id": role_id,
+                "exit_code": 1,
+                "defects": [
+                    {
+                        "file": _FALLBACK_DEFECT_FILE,
+                        "line": 1,
+                        "rule_id": "lens-input-modified",
+                        "summary": _bounded_text(summary, 2000, summary),
+                        "repro_cmd": "",
+                    }
+                ],
+                "patch_diff": "",
+                "session_id": session_id,
+            }
+        exit_code, defects = _parse_lens_decision(parsed, role_id)
+        patch_diff = ""
+        if exit_code == 0:
+            run_git(work, ["add", "-A", "-f"])
+            run_git(
+                work,
+                ["reset", "-q", baseline, "--", *_HARNESS_INPUT_FILES],
+            )
+            diff_proc = run_git(
+                work,
+                [
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--cached",
+                    "--no-color",
+                    baseline,
+                ],
+            )
+            try:
+                patch_diff = diff_proc.stdout.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise RuntimeError(
+                    f"direct patch diff is not valid UTF-8: {exc}"
+                ) from exc
+            if not patch_diff.strip():
+                patch_diff = ""
+        return {
+            "role_id": role_id,
+            "exit_code": exit_code,
+            "defects": defects,
+            "patch_diff": patch_diff,
+            "session_id": session_id,
+        }
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
+def handle_lens(payload: dict) -> dict:
+    task_id = payload["task_id"]
+    state = payload.get("state") or {}
+    lens = state.get("lens")
+    if not isinstance(lens, dict):
+        raise RuntimeError("lens worker requires state.lens")
+    mode = lens.get("mode")
+    role_id = lens.get("role_id")
+    if not isinstance(role_id, str) or not role_id.strip():
+        raise RuntimeError("state.lens.role_id is required")
+    role_id = role_id.strip()
+    if mode == "DIRECT_PATCH":
+        return _handle_direct_patch(payload, lens)
+    if mode != "VERDICT_ONLY":
+        raise RuntimeError(
+            f"lens mode {mode!r} is unsupported; expected VERDICT_ONLY or DIRECT_PATCH"
+        )
+    attempt_id = payload.get("attempt_id", "")
+
+    parsed = run_claude(
+        "lens",
+        task_id,
+        attempt_id,
+        lens_prompt(payload),
+        Path.cwd(),
+    )
+    session_id = _lens_session_id(parsed)
+    exit_code, defects = _parse_lens_decision(parsed, role_id)
     return {
         "role_id": role_id,
         "exit_code": exit_code,

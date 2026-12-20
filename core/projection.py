@@ -1392,6 +1392,68 @@ def command_run(args) -> int:
     return proc.returncode
 
 
+def command_collab(args) -> int:
+    codync_home = resolve_codync_home(args.codync_home)
+    subcommand = getattr(args, "collab_command", None)
+    if subcommand != "run":
+        print("codync-diy collab: error: expected subcommand 'run'", file=sys.stderr)
+        return 2
+    repo = getattr(args, "repo", None)
+    spec = getattr(args, "spec", None)
+    if not repo or not spec:
+        print("codync-diy collab: error: --repo and --spec are required", file=sys.stderr)
+        return 2
+    worker_args = [
+        "run",
+        "--repo",
+        str(repo),
+        "--spec",
+        str(spec),
+        "--codync-home",
+        str(codync_home),
+    ]
+    if getattr(args, "board_root", None):
+        worker_args += ["--board-root", str(args.board_root)]
+    if getattr(args, "profile", None):
+        worker_args += ["--profile", str(args.profile)]
+    if getattr(args, "timeout", None) is not None:
+        worker_args += ["--timeout", str(args.timeout)]
+    env = dict(os.environ)
+    env["CODYNC_HOME"] = str(codync_home)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    with package_root_path() as root:
+        script = root / "extensions" / "blackboard" / "collab_runner.py"
+        if not script.is_file():
+            print(
+                "codync-diy collab: error: collab_runner.py is missing from the package",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(script), *worker_args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+        except OSError as error:
+            print(
+                redact(
+                    f"codync-diy collab: error: failed to launch runner: {error}",
+                    codync_home,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+    if proc.stdout:
+        sys.stdout.write(redact(proc.stdout, codync_home))
+    if proc.stderr:
+        sys.stderr.write(redact(proc.stderr, codync_home))
+    return proc.returncode
+
+
 def command_gc(args) -> int:
     codync_home = resolve_codync_home(args.codync_home)
     state_dir = (

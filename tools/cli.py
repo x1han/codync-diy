@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified codync-diy CLI (stdlib only, Python 3.12+).
 
-Verbs: init, doctor, sync, check, status, run, rollback, gc.
+Verbs: init, doctor, sync, check, status, run, rollback, gc, collab.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from core import projection  # noqa: E402
 from core.projection import (  # noqa: E402
     CliError,
     command_check,
+    command_collab,
     command_doctor,
     command_gc,
     command_init,
@@ -61,7 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="store_true", help="print version and exit")
     sub = parser.add_subparsers(
         dest="command",
-        metavar="{init,doctor,sync,check,status,run,rollback,gc}",
+        metavar="{init,doctor,sync,check,status,run,rollback,gc,collab}",
     )
 
     init_parser = sub.add_parser(
@@ -123,6 +124,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="arguments passed to extensions/bpc.manage/scripts/bpc_manage.py",
     )
 
+    collab_parser = sub.add_parser(
+        "collab", help="run multi-role blackboard collaboration"
+    )
+    collab_sub = collab_parser.add_subparsers(dest="collab_command", required=True)
+    collab_run = collab_sub.add_parser(
+        "run",
+        help="run HighSpeedRunner with parallel lenses and explicit fast-forward merge-back",
+    )
+    collab_run.add_argument("--repo", required=True, help="target git worktree root")
+    collab_run.add_argument("--spec", required=True, help="blackboard Spec JSON path")
+    collab_run.add_argument(
+        "--codync-home",
+        help="Codync home directory (default: CODYNC_HOME or ~/.codync)",
+    )
+    collab_run.add_argument(
+        "--board-root",
+        help="blackboard task store (default: $CODYNC_HOME/blackboard)",
+    )
+    collab_run.add_argument(
+        "--profile",
+        help="team_profile.json path (default: $CODYNC_HOME/diy/team_profile.json)",
+    )
+    collab_run.add_argument(
+        "--timeout",
+        type=int,
+        help="per-Claude-worker timeout in seconds (default: COLLAB_CLAUDE_TIMEOUT or 2400)",
+    )
+
     rollback_parser = sub.add_parser(
         "rollback", help="rollback a bpc.manage snapshot through the host updateBot API"
     )
@@ -169,6 +198,7 @@ def main(argv=None) -> int:
         "check": command_check,
         "status": command_status,
         "run": command_run,
+        "collab": command_collab,
         "rollback": command_rollback,
         "gc": command_gc,
     }
