@@ -462,10 +462,8 @@ MUTANTS = [
     (
         "feedback skips previous artifact bundle validation",
         "core/collaboration.py",
-        "        self._validate_bundle_artifact(task_id, bundle, prev_artifact_id)\n"
-        "        return {",
-        "        pass\n"
-        "        return {",
+        "            self._validate_bundle_artifact(task_id, bundle, bundle_artifact_id)\n",
+        "            pass\n",
     ),
     (
         "phase bundle missing checksum accepted",

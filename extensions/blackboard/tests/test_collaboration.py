@@ -3643,10 +3643,17 @@ class HighSpeedRunnerTests(unittest.TestCase):
             self.board.task_dir(task_id) / "reviews" / "round-001" / "bundle.json"
         )
         bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+        original_bundle = copy.deepcopy(bundle)
         bundle["artifact_id"] = "art-tampered-feedback"
         atomic_write_bytes(bundle_path, canonical_bytes(bundle))
         with self.assertRaises(IntegrityError):
             runner._load_feedback(task_id, {"round": 2})
+        tampered_commit = copy.deepcopy(original_bundle)
+        tampered_commit["commit_sha"] = "0" * 40
+        atomic_write_bytes(bundle_path, canonical_bytes(tampered_commit))
+        with self.assertRaises(IntegrityError) as ctx:
+            runner._load_feedback(task_id, {"round": 2})
+        self.assertIn("commit_sha", str(ctx.exception))
 
     def test_high_speed_direct_patch_and_revised_artifact(self):
         task_id = "task-hs-patch"
