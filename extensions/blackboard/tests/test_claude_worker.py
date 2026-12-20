@@ -17,9 +17,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from adapters.base import BaseAdapter
+from adapters.cli_adapter import CLIAdapter
 from benchmarks import claude_worker as CW
 from core.board import Board, sha256_hex
 from core.collaboration import HighSpeedRunner
+from core.lenses import validate_lens_output
 
 FIXED_TS = "2026-12-19T12:00:00Z"
 
@@ -499,6 +501,425 @@ class ClaudeWorkerRetryTests(unittest.TestCase):
         )
         self.assertNotIn("Feedback from the previous round", old_prompt)
         self.assertNotIn("Retry feedback", old_prompt)
+
+
+def make_lens_state(role_id: str = "lens-1") -> dict:
+    return {
+        "state": "VERIFYING",
+        "round": 1,
+        "lens": {
+            "role_id": role_id,
+            "bot": role_id,
+            "mode": "VERDICT_ONLY",
+            "scope_globs": ["**"],
+            "allowed_patch_globs": [],
+            "rubric_path": None,
+        },
+    }
+
+
+def make_lens_payload(repo: Path, base: str, task_id: str = "task-lens") -> dict:
+    return {
+        "role": "lens",
+        "task_id": task_id,
+        "attempt_id": f"att-{task_id}-r001-lens",
+        "state": make_lens_state(),
+        "spec": make_spec(task_id, repo, base),
+        "artifact": {
+            "schema_version": "1.0.0",
+            "artifact_id": f"art-{task_id}-r001",
+            "task_id": task_id,
+            "round": 1,
+            "producer": "claude-cli-developer",
+            "workspace": {
+                "repo_root": str(repo),
+                "base_commit": base,
+                "branch": f"dev-{task_id}-r001",
+                "commit_sha": base,
+            },
+            "changed_files": [],
+            "artifacts": [],
+            "created_at": FIXED_TS,
+        },
+    }
+
+
+VALID_LENS_CONFIG = {
+    "id": "lens-1",
+    "bot": "lens-1",
+    "mode": "VERDICT_ONLY",
+    "scope_globs": ["**"],
+    "allowed_patch_globs": [],
+}
+
+
+class ClaudeWorkerLensTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="ab-cw-lens-test-")
+        self.tmp = Path(self._tmp.name)
+        self.repo = self.tmp / "repo"
+        self.base = init_repo(self.repo)
+        self.payload = make_lens_payload(self.repo, self.base)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def invoke_lens(
+        self,
+        decision,
+        *,
+        session_id="cli-lens-session",
+        is_error=False,
+        payload=None,
+        cwd=None,
+    ):
+        parsed = {
+            "is_error": is_error,
+            "result": decision if isinstance(decision, str) else json.dumps(decision),
+        }
+        if session_id is not None:
+            parsed["session_id"] = session_id
+        old_cwd = os.getcwd()
+        if cwd is not None:
+            os.chdir(cwd)
+        try:
+            with mock.patch.object(CW, "run_claude", return_value=parsed) as run_claude:
+                output = CW.handle_lens(payload or self.payload)
+        finally:
+            if cwd is not None:
+                os.chdir(old_cwd)
+        return output, run_claude
+
+    def test_lens_prompt_includes_no_full_rerun_rule_and_context(self):
+        prompt = CW.lens_prompt(self.payload)
+        self.assertIn(
+            "mechanical gate already executed the full acceptance suite on this exact commit",
+            prompt,
+        )
+        self.assertIn(
+            "do NOT re-run the full acceptance suite or long self-test commands",
+            prompt,
+        )
+        self.assertIn("listed for reference only", prompt)
+        self.assertIn("targeted lightweight commands", prompt)
+        self.assertIn("grep/sed", prompt)
+        self.assertIn("diff/semantics/boundary review", prompt)
+        self.assertIn("Lens role_id: lens-1", prompt)
+        self.assertIn("Scope globs: **", prompt)
+        self.assertIn(self.payload["spec"]["objective"], prompt)
+        self.assertIn(
+            self.payload["spec"]["acceptance_commands"][0]["command"], prompt
+        )
+        for token in (
+            '"role_id"',
+            '"exit_code"',
+            '"defects"',
+            '"file"',
+            '"line"',
+            '"rule_id"',
+            '"summary"',
+            '"repro_cmd"',
+            '"patch_diff"',
+            '"session_id"',
+        ):
+            self.assertIn(token, prompt)
+        self.assertIn("patch_diff` MUST be an empty string", prompt)
+
+    def test_lens_runs_in_sandbox_cwd_and_uses_cli_session(self):
+        sandbox = self.tmp / "lens-sandbox"
+        sandbox.mkdir()
+        decision = {
+            "role_id": "lens-1",
+            "exit_code": 0,
+            "defects": [
+                {
+                    "file": "ignored.txt",
+                    "line": 1,
+                    "rule_id": "ignored",
+                    "summary": "ignored on pass",
+                    "repro_cmd": "",
+                }
+            ],
+            "patch_diff": "diff --git a/app.txt b/app.txt\n",
+            "session_id": "model-supplied-placeholder",
+        }
+        output, run_claude = self.invoke_lens(
+            decision, session_id="cli-session-123", cwd=sandbox
+        )
+        args = run_claude.call_args.args
+        self.assertEqual(args[0], "lens")
+        self.assertEqual(args[1], self.payload["task_id"])
+        self.assertEqual(args[2], self.payload["attempt_id"])
+        self.assertEqual(args[3], CW.lens_prompt(self.payload))
+        self.assertEqual(Path(args[4]).resolve(), sandbox.resolve())
+        self.assertNotEqual(sandbox.resolve(), self.repo.resolve())
+        self.assertEqual(
+            output,
+            {
+                "role_id": "lens-1",
+                "exit_code": 0,
+                "defects": [],
+                "patch_diff": "",
+                "session_id": "cli-session-123",
+            },
+        )
+        validate_lens_output(output, lens=VALID_LENS_CONFIG)
+
+    def test_lens_block_and_undecidable_normalization(self):
+        block_decision = {
+            "role_id": "lens-1",
+            "exit_code": 1,
+            "defects": [
+                "not-a-dict",
+                {
+                    "file": "../escape.txt",
+                    "line": 0,
+                    "rule_id": "",
+                    "summary": "S" * 3000,
+                    "repro_cmd": "R" * 3000,
+                },
+                {
+                    "file": "ok/file.py",
+                    "line": 2,
+                    "rule_id": "r1",
+                    "summary": "valid defect",
+                    "repro_cmd": "grep valid ok/file.py",
+                },
+            ],
+            "patch_diff": "should be dropped",
+        }
+        output, _ = self.invoke_lens(block_decision)
+        validate_lens_output(output, lens=VALID_LENS_CONFIG)
+        self.assertEqual(output["exit_code"], 1)
+        self.assertEqual(output["role_id"], "lens-1")
+        self.assertEqual(output["patch_diff"], "")
+        self.assertEqual(len(output["defects"]), 3)
+        fallback = output["defects"][0]
+        self.assertEqual(fallback["file"], "spec.json")
+        self.assertEqual(fallback["line"], 1)
+        self.assertTrue(fallback["rule_id"])
+        self.assertLessEqual(len(fallback["summary"]), 2000)
+        self.assertEqual(fallback["repro_cmd"], "")
+        bounded = output["defects"][1]
+        self.assertEqual(bounded["file"], "spec.json")
+        self.assertEqual(bounded["line"], 1)
+        self.assertTrue(bounded["rule_id"])
+        self.assertLessEqual(len(bounded["summary"]), 2000)
+        self.assertLessEqual(len(bounded["repro_cmd"]), 2000)
+        self.assertEqual(output["defects"][2]["file"], "ok/file.py")
+        self.assertEqual(output["defects"][2]["rule_id"], "r1")
+
+        # exit 1 with no defects synthesizes a fallback from reason.
+        empty_block, _ = self.invoke_lens(
+            {"role_id": "lens-1", "exit_code": 1, "defects": [], "reason": "missing edge"}
+        )
+        validate_lens_output(empty_block, lens=VALID_LENS_CONFIG)
+        self.assertEqual(len(empty_block["defects"]), 1)
+        self.assertIn("missing edge", empty_block["defects"][0]["summary"])
+        self.assertEqual(empty_block["defects"][0]["file"], "spec.json")
+
+        # Undecidable normalizes missing fields and synthesizes when empty.
+        undecidable, _ = self.invoke_lens(
+            {
+                "exit_code": 2,
+                "defects": [{"file": "/abs/path.py", "line": -3}],
+                "reason": "ambiguous spec",
+            }
+        )
+        validate_lens_output(undecidable, lens=VALID_LENS_CONFIG)
+        self.assertEqual(undecidable["exit_code"], 2)
+        self.assertEqual(undecidable["role_id"], "lens-1")
+        self.assertEqual(undecidable["defects"][0]["file"], "spec.json")
+        self.assertEqual(undecidable["defects"][0]["line"], 1)
+
+        empty_undecidable, _ = self.invoke_lens(
+            {"exit_code": 2, "defects": [], "reason": "cannot determine"}
+        )
+        validate_lens_output(empty_undecidable, lens=VALID_LENS_CONFIG)
+        self.assertIn("cannot determine", empty_undecidable["defects"][0]["summary"])
+
+    def test_lens_invalid_exit_code_fails(self):
+        for bad_code in (3, -1, True, "1", None):
+            with self.subTest(exit_code=bad_code):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.invoke_lens({"role_id": "lens-1", "exit_code": bad_code})
+                self.assertIn("invalid exit_code", str(ctx.exception))
+
+    def test_lens_direct_patch_mode_rejected(self):
+        payload = copy.deepcopy(self.payload)
+        payload["state"]["lens"]["mode"] = "DIRECT_PATCH"
+        payload["state"]["lens"]["allowed_patch_globs"] = ["src/**"]
+        with self.assertRaises(RuntimeError) as ctx:
+            self.invoke_lens({"exit_code": 0}, payload=payload)
+        self.assertIn("VERDICT_ONLY", str(ctx.exception))
+        self.assertIn("unsupported", str(ctx.exception))
+
+    def test_lens_is_error_fails(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.invoke_lens(
+                {"exit_code": 0},
+                is_error=True,
+            )
+        self.assertIn("reported an error", str(ctx.exception))
+
+    def test_lens_missing_cli_session_id_fails(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.invoke_lens(
+                {
+                    "role_id": "lens-1",
+                    "exit_code": 0,
+                    "session_id": "model-supplied-placeholder",
+                },
+                session_id=None,
+            )
+        self.assertIn("no session_id", str(ctx.exception))
+
+    def test_lens_role_id_mismatch_fails(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.invoke_lens({"role_id": "other-lens", "exit_code": 0})
+        self.assertIn("role_id", str(ctx.exception))
+        self.assertIn("other-lens", str(ctx.exception))
+        # Absent role_id is allowed and emitted from the lens config.
+        output, _ = self.invoke_lens({"exit_code": 0})
+        self.assertEqual(output["role_id"], "lens-1")
+        validate_lens_output(output, lens=VALID_LENS_CONFIG)
+
+    def test_cli_adapter_lens_payload_path_validates_output(self):
+        adapter = CLIAdapter(
+            developer_cmd=["dev-worker"],
+            verifier_cmd=["verify-worker"],
+            lens_cmd=["lens-worker"],
+        )
+        sandbox = self.tmp / "adapter-sandbox"
+        sandbox.mkdir()
+        captured: dict = {}
+        decision = {
+            "role_id": "lens-1",
+            "exit_code": 1,
+            "defects": [
+                {
+                    "file": "../bad/path.py",
+                    "line": -2,
+                    "rule_id": "rule-1",
+                    "summary": "bad boundary",
+                    "repro_cmd": "grep bad app.txt",
+                }
+            ],
+            "patch_diff": "",
+            "session_id": "ignored-model-session",
+        }
+        parsed = {
+            "session_id": "cli-lens-9",
+            "is_error": False,
+            "result": json.dumps(decision),
+        }
+
+        def fake_run_json(command, payload, cwd=None):
+            captured["command"] = command
+            captured["payload"] = copy.deepcopy(payload)
+            captured["cwd"] = cwd
+            old_cwd = os.getcwd()
+            if cwd is not None:
+                os.chdir(cwd)
+            try:
+                with mock.patch.object(CW, "run_claude", return_value=parsed):
+                    return CW.handle_lens(payload)
+            finally:
+                os.chdir(old_cwd)
+
+        with mock.patch.object(
+            adapter, "_run_json_command", side_effect=fake_run_json
+        ):
+            output = adapter.spawn_subagent(
+                "lens",
+                task=self.payload["task_id"],
+                state=self.payload["state"],
+                attempt_id=self.payload["attempt_id"],
+                sandbox_dir=str(sandbox),
+                spec=self.payload["spec"],
+                artifact=self.payload["artifact"],
+            )
+        self.assertEqual(captured["command"], ["lens-worker"])
+        self.assertEqual(captured["payload"]["role"], "lens")
+        self.assertEqual(captured["payload"]["task_id"], self.payload["task_id"])
+        self.assertEqual(
+            captured["payload"]["state"]["lens"]["role_id"], "lens-1"
+        )
+        self.assertEqual(Path(captured["cwd"]).resolve(), sandbox.resolve())
+        validate_lens_output(output, lens=VALID_LENS_CONFIG)
+        self.assertEqual(output["session_id"], "cli-lens-9")
+        self.assertEqual(output["defects"][0]["file"], "spec.json")
+
+    def test_developer_prompt_labels_task_dir_relative_paths(self):
+        state = {
+            "round": 2,
+            "feedback": {
+                "previous_artifact": {
+                    "artifact_id": "art-task-x-r001",
+                    "branch": "dev-task-x-r001",
+                    "commit_sha": self.base,
+                    "base_commit": self.base,
+                    "repo_root": str(self.repo),
+                },
+                "bundle_path": "reviews/round-001/lens-1.json",
+                "bundle_sha256": "a" * 64,
+                "feedback_path": "feedback/round-001.json",
+                "feedback_bundle_sha256": "b" * 64,
+                "verdict": {
+                    "stage": "lens",
+                    "exit_code": 1,
+                    "result": "BLOCK",
+                    "reason": "lens lens-1 blocked",
+                    "checks": [
+                        {
+                            "id": "lens-1",
+                            "exit_code": 1,
+                            "reason": "blocked",
+                            "log": {
+                                "path": "logs/round-001/lens-1.log",
+                                "sha256": "c" * 64,
+                            },
+                        }
+                    ],
+                },
+                "defects": [
+                    {
+                        "rule_id": "r1",
+                        "file": "app.txt",
+                        "line": 2,
+                        "summary": "defect summary text",
+                        "repro_cmd": "grep -n x app.txt",
+                    }
+                ],
+                "gate_logs": [
+                    {
+                        "check_id": "unit-tests",
+                        "exit_code": 1,
+                        "path": "logs/gate.txt",
+                        "sha256": "d" * 64,
+                        "tail": "line one\nTAIL_MARKER",
+                    }
+                ],
+            },
+        }
+        prompt = CW.developer_prompt(
+            {
+                "task_id": "task-x",
+                "spec": make_spec("task-x", self.repo, self.base),
+                "state": state,
+            }
+        )
+        self.assertIn("paths are task-dir-relative", prompt)
+        self.assertIn("task-dir-relative, not a repo-cwd path", prompt)
+        self.assertIn("not directly openable from the repo cwd", prompt)
+        self.assertIn("key defect details and log tails are inlined", prompt)
+        self.assertIn("reviews/round-001/lens-1.json", prompt)
+        self.assertIn("feedback/round-001.json", prompt)
+        self.assertIn("logs/round-001/lens-1.log", prompt)
+        self.assertIn("logs/gate.txt", prompt)
+        self.assertIn("TAIL_MARKER", prompt)
+        self.assertIn("defect summary text", prompt)
+        self.assertIn("grep -n x app.txt", prompt)
 
 
 if __name__ == "__main__":

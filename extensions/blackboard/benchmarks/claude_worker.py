@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""CLIAdapter worker that backs developer/verifier roles with the Claude CLI.
+"""CLIAdapter worker that backs developer/verifier/lens roles with the Claude CLI.
 
 The worker receives the agent-blackboard JSON payload on stdin, invokes
 ``claude -p --output-format json --permission-mode bypassPermissions``, records
 the Claude session metadata for benchmark aggregation, and prints the required
-Artifact or Verifier Verdict JSON on stdout.
+Artifact, Verifier Verdict, or LensOutput JSON on stdout.
 """
 
 from __future__ import annotations
@@ -12,11 +12,18 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import posixpath
+import re
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
+
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_DEFAULT_DEFECT_RULE_ID = "lens-finding"
+_FALLBACK_DEFECT_FILE = "spec.json"
+
 
 def env_timeout() -> int:
     return int(os.environ.get("BENCH_CLAUDE_TIMEOUT", "300"))
@@ -278,6 +285,205 @@ def parse_changed_files(cwd: Path, base_commit: str, head_commit: str) -> list[d
     return changed
 
 
+def _safe_relative_file(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if "\x00" in value or value.startswith("/") or "\\" in value:
+        return None
+    if _DRIVE_RE.match(value):
+        return None
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    if posixpath.normpath(value) != value:
+        return None
+    return value
+
+
+def _bounded_text(value: object, limit: int, fallback: str) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        text = fallback
+    if len(text) > limit:
+        if limit <= 1:
+            return text[:limit]
+        return text[: limit - 1] + "…"
+    return text
+
+
+def _normalize_lens_defect(defect: object, index: int) -> dict:
+    item = defect if isinstance(defect, dict) else {}
+    file_value = _safe_relative_file(item.get("file")) or _FALLBACK_DEFECT_FILE
+    line = item.get("line")
+    if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+        line = 1
+    rule_id = _bounded_text(
+        item.get("rule_id"), 200, f"{_DEFAULT_DEFECT_RULE_ID}-{index + 1}"
+    )
+    summary = _bounded_text(
+        item.get("summary"), 2000, f"lens reported defect {index + 1}"
+    )
+    repro_cmd = item.get("repro_cmd")
+    if not isinstance(repro_cmd, str):
+        repro_cmd = ""
+    repro_cmd = repro_cmd[:2000]
+    return {
+        "file": file_value,
+        "line": line,
+        "rule_id": rule_id,
+        "summary": summary,
+        "repro_cmd": repro_cmd,
+    }
+
+
+def lens_prompt(payload: dict) -> str:
+    spec = payload.get("spec") or {}
+    state = payload.get("state") or {}
+    artifact = payload.get("artifact") or {}
+    lens = state.get("lens") or {}
+    objective = spec.get("objective", "")
+    commands = spec.get("acceptance_commands", [])
+    command_lines = "\n".join(
+        f"- {item.get('id')}: `{item.get('command')}`"
+        for item in commands
+        if isinstance(item, dict)
+    ) or "- (none)"
+    role_id = lens.get("role_id", "")
+    scope = ", ".join(lens.get("scope_globs") or []) or "(all)"
+    rubric = lens.get("rubric_path")
+    rubric_line = (
+        f"Rubric path (relative to the snapshot): {rubric}\n" if rubric else ""
+    )
+    workspace = artifact.get("workspace") or {}
+    commit_sha = workspace.get("commit_sha", "unknown")
+    base_commit = workspace.get("base_commit", "unknown")
+    return (
+        "You are an independent VERDICT_ONLY lens reviewer for a coding task.\n"
+        "The current directory is an isolated sandbox snapshot of the submitted commit "
+        "with no .git metadata. It contains `spec.json`, `diff.patch`, `lens.json`, "
+        "and the snapshot files. Read `spec.json`, `diff.patch`, and `lens.json`, "
+        "and inspect the snapshot files in scope.\n"
+        f"Lens role_id: {role_id}\n"
+        "Lens mode: VERDICT_ONLY\n"
+        f"Scope globs: {scope}\n"
+        f"{rubric_line}"
+        f"Objective: {objective}\n"
+        f"Base commit: {base_commit}\n"
+        f"Submitted commit: {commit_sha}\n"
+        "Acceptance commands (listed for reference only):\n"
+        f"{command_lines}\n"
+        "IMPORTANT no-full-rerun rule: the mechanical gate already executed the full "
+        "acceptance suite on this exact commit, so do NOT re-run the full acceptance "
+        "suite or long self-test commands (they are listed for reference only). "
+        "Use only targeted lightweight commands (grep/sed, focused unit tests, "
+        "tiny temporary repro) and focus on diff/semantics/boundary review.\n"
+        "Do not modify repository files.\n"
+        "Decide the verdict: exit_code 0 = PASS (objective satisfied and no "
+        "blocking defects), 1 = BLOCK (concrete retryable defect), "
+        "2 = UNDECIDABLE (cannot determine).\n"
+        "Return ONLY a JSON object with no markdown fences and no surrounding prose, "
+        "shaped exactly like:\n"
+        '{"role_id": "lens-role-id", "exit_code": 0, "defects": '
+        '[{"file": "path/to/file", "line": 1, "rule_id": "rule-id", '
+        '"summary": "one sentence", "repro_cmd": "targeted command"}], '
+        '"patch_diff": "", "session_id": "lens-session-id"}\n'
+        "The `role_id` must match the lens role_id above. `exit_code` must be 0, 1, "
+        "or 2. Each defect must include file (safe relative POSIX path), line (>= 1), "
+        "rule_id, summary, and repro_cmd. For VERDICT_ONLY, `patch_diff` MUST be an "
+        "empty string. When exit_code is 0, `defects` MUST be an empty array. "
+        "For exit_code 1 or 2, include at least one defect explaining the verdict."
+    )
+
+
+def handle_lens(payload: dict) -> dict:
+    task_id = payload["task_id"]
+    state = payload.get("state") or {}
+    lens = state.get("lens")
+    if not isinstance(lens, dict):
+        raise RuntimeError("lens worker requires state.lens")
+    mode = lens.get("mode")
+    if mode != "VERDICT_ONLY":
+        raise RuntimeError(
+            f"lens mode {mode!r} is unsupported; only VERDICT_ONLY is supported"
+        )
+    role_id = lens.get("role_id")
+    if not isinstance(role_id, str) or not role_id.strip():
+        raise RuntimeError("state.lens.role_id is required")
+    role_id = role_id.strip()
+    attempt_id = payload.get("attempt_id", "")
+
+    parsed = run_claude(
+        "lens",
+        task_id,
+        attempt_id,
+        lens_prompt(payload),
+        Path.cwd(),
+    )
+    if parsed.get("is_error"):
+        raise RuntimeError(
+            f"claude lens reported an error: {parsed.get('error') or parsed.get('result')}"
+        )
+    session_id = str(parsed.get("session_id") or "").strip()
+    if not session_id:
+        raise RuntimeError("claude lens returned no session_id")
+    session_id = session_id[:200]
+    try:
+        decision = extract_json_object(str(parsed.get("result") or ""))
+    except Exception as exc:
+        raise RuntimeError(
+            f"could not parse lens JSON from claude result: {exc}; "
+            f"result={str(parsed.get('result'))[:500]!r}"
+        ) from exc
+
+    if "role_id" in decision and decision.get("role_id") != role_id:
+        raise RuntimeError(
+            f"lens returned role_id {decision.get('role_id')!r}, expected {role_id!r}"
+        )
+    exit_code = decision.get("exit_code")
+    if (
+        isinstance(exit_code, bool)
+        or not isinstance(exit_code, int)
+        or exit_code not in (0, 1, 2)
+    ):
+        raise RuntimeError(f"lens returned invalid exit_code: {exit_code!r}")
+
+    if exit_code == 0:
+        defects: list[dict] = []
+    else:
+        raw_defects = decision.get("defects")
+        if not isinstance(raw_defects, list):
+            raw_defects = []
+        defects = [
+            _normalize_lens_defect(item, index)
+            for index, item in enumerate(raw_defects[:1000])
+        ]
+        if not defects:
+            reason = _bounded_text(
+                decision.get("reason"),
+                2000,
+                "lens blocked the artifact"
+                if exit_code == 1
+                else "lens could not decide",
+            )
+            defects = [
+                {
+                    "file": _FALLBACK_DEFECT_FILE,
+                    "line": 1,
+                    "rule_id": "lens-verdict",
+                    "summary": reason,
+                    "repro_cmd": "",
+                }
+            ]
+
+    return {
+        "role_id": role_id,
+        "exit_code": exit_code,
+        "defects": defects,
+        "patch_diff": "",
+        "session_id": session_id,
+    }
+
+
 def _feedback_prompt_section(state: dict) -> str | None:
     round_num = state.get("round")
     feedback = state.get("feedback")
@@ -301,10 +507,12 @@ def _feedback_prompt_section(state: dict) -> str | None:
         )
     lines.append(
         f"- Bundle: path={feedback.get('bundle_path')} "
+        f"(task-dir-relative, not a repo-cwd path; contents inlined below) "
         f"sha256={feedback.get('bundle_sha256')}"
     )
     lines.append(
         f"- Feedback JSON: path={feedback.get('feedback_path')} "
+        f"(task-dir-relative, not a repo-cwd path; contents inlined below) "
         f"sha256={feedback.get('feedback_bundle_sha256')}"
     )
     verdict = feedback.get("verdict")
@@ -324,7 +532,7 @@ def _feedback_prompt_section(state: dict) -> str | None:
                 lines.append(
                     f"  - check {check.get('id')}: exit_code={check.get('exit_code')} "
                     f"reason={check.get('reason')} log_path={log.get('path')} "
-                    f"log_sha256={log.get('sha256')}"
+                    f"(task-dir-relative) log_sha256={log.get('sha256')}"
                 )
     defects = feedback.get("defects")
     if isinstance(defects, list) and defects:
@@ -349,7 +557,8 @@ def _feedback_prompt_section(state: dict) -> str | None:
             lines.append(
                 f"  - check_id={entry.get('check_id')} "
                 f"exit_code={entry.get('exit_code')} "
-                f"path={entry.get('path')} sha256={entry.get('sha256')}"
+                f"path={entry.get('path')} (task-dir-relative) "
+                f"sha256={entry.get('sha256')}"
             )
             tail = str(entry.get("tail") or "")
             lines.append("    tail:")
@@ -359,7 +568,10 @@ def _feedback_prompt_section(state: dict) -> str | None:
         "Instructions: Your round branch starts at the previous artifact commit "
         "above. Fix the reported issues incrementally on top of that commit and "
         "preserve prior valid changes from earlier rounds; do not revert or "
-        "discard working fixes. Re-run targeted checks to verify the fixes."
+        "discard working fixes. Re-run targeted checks to verify the fixes. "
+        "Bundle, feedback, and log paths above are relative to the task directory, "
+        "not the repository working directory, and are not directly openable from "
+        "the repo cwd; the key defect details and log tails are inlined above."
     )
     return "\n".join(lines)
 
@@ -385,7 +597,11 @@ def developer_prompt(payload: dict) -> str:
     )
     feedback_section = _feedback_prompt_section(payload.get("state") or {})
     if feedback_section:
-        prompt = prompt + "\n\n--- Retry feedback (bounded) ---\n" + feedback_section
+        prompt = (
+            prompt
+            + "\n\n--- Retry feedback (bounded; paths are task-dir-relative) ---\n"
+            + feedback_section
+        )
     return prompt
 
 
@@ -599,6 +815,8 @@ def main() -> int:
             output = handle_developer(payload)
         elif role == "verifier":
             output = handle_verifier(payload)
+        elif role == "lens":
+            output = handle_lens(payload)
         else:
             raise RuntimeError(f"unsupported role: {role!r}")
         sys.stdout.write(json.dumps(output, ensure_ascii=False) + "\n")

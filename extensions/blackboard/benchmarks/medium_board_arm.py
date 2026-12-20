@@ -145,6 +145,7 @@ def main(argv=None) -> int:
         adapter = CLIAdapter(
             developer_cmd=worker,
             verifier_cmd=worker,
+            lens_cmd=worker,
             timeout=args.per_session_timeout + 30,
             outbox_path=outbox_dir / f"{task_id}.jsonl",
             env=env,
