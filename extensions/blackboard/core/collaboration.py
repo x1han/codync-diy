@@ -50,6 +50,7 @@ from .validation import (
     sha256_hex,
     validate_artifact,
     validate_id,
+    validate_sha256,
     validate_timestamp,
 )
 
@@ -139,11 +140,10 @@ class HighSpeedRunner:
             return None
         prev_round = round_num - 1
         task_dir = Path(self.board.task_dir(task_id))
-        bundle_path = review_bundle_path(task_dir, prev_round)
-        if not bundle_path.is_file():
-            return None
-        bundle = load_review_bundle(task_dir, prev_round, verify_files=True)
-        self._validate_profile_bundle(task_id, prev_round, bundle)
+        task_root = task_dir.resolve()
+
+        # Final artifact of the previous round: last SUBMIT_ARTIFACT or
+        # ARTIFACT_REVISED history event that recorded an artifact_id.
         prev_artifact_id = None
         for record in self.board.get_history(task_id):
             if record.get("event") not in ("SUBMIT_ARTIFACT", "ARTIFACT_REVISED"):
@@ -157,11 +157,119 @@ class HighSpeedRunner:
             raise IntegrityError(
                 f"previous round {prev_round} artifact is missing for feedback"
             )
-        self._validate_bundle_artifact(task_id, bundle, prev_artifact_id)
-        return {
-            "defects": copy.deepcopy(bundle["defects"]),
-            "bundle_path": f"reviews/round-{prev_round:03d}/bundle.json",
+        prev_artifact = self.board.get_artifact(task_id, prev_artifact_id)
+        workspace = prev_artifact["workspace"]
+        previous_artifact = {
+            "artifact_id": prev_artifact_id,
+            "branch": workspace["branch"],
+            "commit_sha": workspace["commit_sha"],
+            "repo_root": workspace["repo_root"],
+            "base_commit": workspace["base_commit"],
         }
+
+        # Last verdict of the previous round (gate failure or lens/verify block).
+        verdict = None
+        gate_logs: list[dict] = []
+        last_verdict_id = state.get("last_verdict_id")
+        if isinstance(last_verdict_id, str) and last_verdict_id:
+            raw_verdict = self.board.get_verdict(task_id, last_verdict_id)
+            verdict = {
+                "verdict_id": raw_verdict["verdict_id"],
+                "stage": raw_verdict["stage"],
+                "exit_code": raw_verdict["exit_code"],
+                "result": raw_verdict["result"],
+                "reason": raw_verdict["reason"],
+                "checks": copy.deepcopy(raw_verdict["checks"]),
+            }
+            for check in raw_verdict.get("checks") or []:
+                if len(gate_logs) >= 3:
+                    break
+                if check.get("exit_code") == 0:
+                    continue
+                handle = check.get("log")
+                if not isinstance(handle, dict):
+                    continue
+                rel_path = handle.get("path")
+                if not isinstance(rel_path, str) or not rel_path:
+                    continue
+                target = (task_dir / rel_path).resolve()
+                if target == task_root or not target.is_relative_to(task_root):
+                    continue
+                if not target.is_file():
+                    continue
+                data = target.read_bytes()
+                actual_sha = sha256_hex(data)
+                recorded_sha = handle.get("sha256")
+                if isinstance(recorded_sha, str) and recorded_sha:
+                    try:
+                        validate_sha256(recorded_sha, "log.sha256")
+                    except ValidationError as exc:
+                        raise IntegrityError(str(exc)) from exc
+                    if recorded_sha != actual_sha:
+                        raise IntegrityError(
+                            f"failed check log hash mismatch for {rel_path}"
+                        )
+                    log_sha = recorded_sha
+                else:
+                    log_sha = actual_sha
+                tail = data.decode("utf-8", errors="replace")
+                if len(tail) > 4000:
+                    tail = tail[-4000:]
+                gate_logs.append(
+                    {
+                        "check_id": str(check.get("id") or ""),
+                        "exit_code": check.get("exit_code"),
+                        "path": rel_path,
+                        "sha256": log_sha,
+                        "tail": tail,
+                    }
+                )
+
+        # Review bundle for the previous round, validated against the artifact it
+        # actually reviewed (not blindly the final artifact). A stale bundle from
+        # an older original artifact after a revised artifact + gate failure is
+        # not attached as defects.
+        defects: list[dict] = []
+        bundle_rel = None
+        bundle_sha = None
+        bundle_path = review_bundle_path(task_dir, prev_round)
+        if bundle_path.is_file():
+            bundle = load_review_bundle(task_dir, prev_round, verify_files=True)
+            self._validate_profile_bundle(task_id, prev_round, bundle)
+            bundle_artifact_id = bundle.get("artifact_id")
+            if not isinstance(bundle_artifact_id, str):
+                raise IntegrityError("review bundle artifact_id is missing")
+            try:
+                bundle_artifact = self.board.get_artifact(task_id, bundle_artifact_id)
+            except Exception as exc:
+                raise IntegrityError(
+                    f"review bundle artifact_id is invalid: {exc}"
+                ) from exc
+            self._validate_bundle_artifact(task_id, bundle, bundle_artifact_id)
+            if (
+                bundle_artifact_id == previous_artifact["artifact_id"]
+                and bundle.get("commit_sha") == previous_artifact["commit_sha"]
+                and bundle_artifact["workspace"]["commit_sha"]
+                == previous_artifact["commit_sha"]
+            ):
+                defects = copy.deepcopy(bundle["defects"])
+                bundle_rel = bundle_path.resolve().relative_to(task_root).as_posix()
+                bundle_sha = sha256_hex(bundle_path.read_bytes())
+
+        feedback_rel = f"collab/round-{round_num:03d}/feedback.json"
+        feedback = {
+            "defects": defects,
+            "bundle_path": bundle_rel,
+            "bundle_sha256": bundle_sha,
+            "verdict": verdict,
+            "gate_logs": gate_logs,
+            "previous_artifact": previous_artifact,
+            "feedback_path": feedback_rel,
+        }
+        feedback_file = task_dir / feedback_rel
+        atomic_write_bytes(feedback_file, canonical_bytes(feedback))
+        feedback["feedback_bundle_sha256"] = sha256_hex(feedback_file.read_bytes())
+        return feedback
 
     # ------------------------------------------------------------------ gate helper
 
@@ -328,7 +436,14 @@ class HighSpeedRunner:
                     state = self.board.get_task(task_id)
                     continue
                 state = self.board.submit_artifact(
-                    task_id, artifact, actor_id=actor
+                    task_id,
+                    artifact,
+                    actor_id=actor,
+                    feedback_bundle_sha256=(
+                        feedback.get("feedback_bundle_sha256")
+                        if feedback is not None
+                        else None
+                    ),
                 )
                 continue
             if current == "GATE_CHECKING":

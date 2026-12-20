@@ -278,6 +278,92 @@ def parse_changed_files(cwd: Path, base_commit: str, head_commit: str) -> list[d
     return changed
 
 
+def _feedback_prompt_section(state: dict) -> str | None:
+    round_num = state.get("round")
+    feedback = state.get("feedback")
+    if (
+        not isinstance(round_num, int)
+        or isinstance(round_num, bool)
+        or round_num <= 1
+        or not isinstance(feedback, dict)
+    ):
+        return None
+    lines = [f"Feedback from the previous round (round {round_num - 1}):"]
+    previous = feedback.get("previous_artifact")
+    if isinstance(previous, dict):
+        lines.append(
+            "- Previous artifact: "
+            f"artifact_id={previous.get('artifact_id')} "
+            f"branch={previous.get('branch')} "
+            f"commit_sha={previous.get('commit_sha')} "
+            f"base_commit={previous.get('base_commit')} "
+            f"repo_root={previous.get('repo_root')}"
+        )
+    lines.append(
+        f"- Bundle: path={feedback.get('bundle_path')} "
+        f"sha256={feedback.get('bundle_sha256')}"
+    )
+    lines.append(
+        f"- Feedback JSON: path={feedback.get('feedback_path')} "
+        f"sha256={feedback.get('feedback_bundle_sha256')}"
+    )
+    verdict = feedback.get("verdict")
+    if isinstance(verdict, dict):
+        lines.append(
+            f"- Verdict ({verdict.get('stage')}): "
+            f"exit_code={verdict.get('exit_code')} "
+            f"result={verdict.get('result')} "
+            f"reason={verdict.get('reason')}"
+        )
+        checks = verdict.get("checks")
+        if isinstance(checks, list):
+            for check in checks[:12]:
+                if not isinstance(check, dict):
+                    continue
+                log = check.get("log") if isinstance(check.get("log"), dict) else {}
+                lines.append(
+                    f"  - check {check.get('id')}: exit_code={check.get('exit_code')} "
+                    f"reason={check.get('reason')} log_path={log.get('path')} "
+                    f"log_sha256={log.get('sha256')}"
+                )
+    defects = feedback.get("defects")
+    if isinstance(defects, list) and defects:
+        lines.append("- Defects to fix (rule_id / file:line / summary / repro_cmd):")
+        for defect in defects[:20]:
+            if not isinstance(defect, dict):
+                continue
+            lines.append(
+                f"  - rule_id={defect.get('rule_id')} "
+                f"file={defect.get('file')}:{defect.get('line')} "
+                f"summary={defect.get('summary')} "
+                f"repro_cmd={defect.get('repro_cmd')}"
+            )
+    elif round_num > 1:
+        lines.append("- Defects to fix: (no review bundle defects; see verdict/logs)")
+    gate_logs = feedback.get("gate_logs")
+    if isinstance(gate_logs, list) and gate_logs:
+        lines.append("- Failed check logs (bounded tails):")
+        for entry in gate_logs[:3]:
+            if not isinstance(entry, dict):
+                continue
+            lines.append(
+                f"  - check_id={entry.get('check_id')} "
+                f"exit_code={entry.get('exit_code')} "
+                f"path={entry.get('path')} sha256={entry.get('sha256')}"
+            )
+            tail = str(entry.get("tail") or "")
+            lines.append("    tail:")
+            for tail_line in tail.splitlines()[-60:]:
+                lines.append("      " + tail_line[:500])
+    lines.append(
+        "Instructions: Your round branch starts at the previous artifact commit "
+        "above. Fix the reported issues incrementally on top of that commit and "
+        "preserve prior valid changes from earlier rounds; do not revert or "
+        "discard working fixes. Re-run targeted checks to verify the fixes."
+    )
+    return "\n".join(lines)
+
+
 def developer_prompt(payload: dict) -> str:
     task_id = payload["task_id"]
     spec = payload["spec"]
@@ -288,7 +374,7 @@ def developer_prompt(payload: dict) -> str:
         f"- {item['id']}: `{item['command']}`" for item in commands
     )
     frozen_text = ", ".join(frozen) if frozen else "(none)"
-    return (
+    prompt = (
         f"You are the developer subagent for task `{task_id}`.\n"
         f"Objective: {objective}\n"
         f"The current directory is the repository root. Frozen paths you MUST NOT modify: {frozen_text}.\n"
@@ -297,6 +383,10 @@ def developer_prompt(payload: dict) -> str:
         "Do not create or switch git branches and do not run git commit; the coordinator records your working-tree changes. "
         "When done, reply with a short summary of the files you changed."
     )
+    feedback_section = _feedback_prompt_section(payload.get("state") or {})
+    if feedback_section:
+        prompt = prompt + "\n\n--- Retry feedback (bounded) ---\n" + feedback_section
+    return prompt
 
 
 def verifier_prompt(payload: dict) -> str:
@@ -332,8 +422,55 @@ def handle_developer(payload: dict) -> dict:
     if cwd != repo_root:
         raise RuntimeError(f"developer cwd {cwd} does not match repo_root {repo_root}")
 
+    if round_num > 1:
+        feedback = state.get("feedback")
+        if not isinstance(feedback, dict):
+            raise RuntimeError(
+                f"round {round_num} requires state.feedback.previous_artifact; "
+                f"refusing to fall back to spec base {base_commit}"
+            )
+        previous = feedback.get("previous_artifact")
+        if not isinstance(previous, dict):
+            raise RuntimeError(
+                f"round {round_num} requires state.feedback.previous_artifact; "
+                f"refusing to fall back to spec base {base_commit}"
+            )
+        start_commit = previous.get("commit_sha")
+        if not isinstance(start_commit, str) or not start_commit.strip():
+            raise RuntimeError(
+                f"round {round_num} requires state.feedback.previous_artifact.commit_sha; "
+                f"refusing to fall back to spec base {base_commit}"
+            )
+        resolved = run_git(
+            cwd, ["rev-parse", "--verify", f"{start_commit}^{{commit}}"], check=False
+        )
+        if resolved.returncode != 0:
+            raise RuntimeError(
+                f"round {round_num} previous artifact commit {start_commit!r} "
+                "does not exist in the repository: "
+                + resolved.stderr.decode("utf-8", errors="replace").strip()
+            )
+        start_commit = resolved.stdout.decode("utf-8", errors="replace").strip()
+        ancestor = run_git(
+            cwd, ["merge-base", "--is-ancestor", base_commit, start_commit], check=False
+        )
+        if ancestor.returncode == 1:
+            raise RuntimeError(
+                f"round {round_num} spec base_commit {base_commit} is not an "
+                f"ancestor of previous artifact commit {start_commit}; "
+                "refusing inconsistent feedback"
+            )
+        if ancestor.returncode != 0:
+            raise RuntimeError(
+                f"round {round_num} could not verify base_commit {base_commit} "
+                f"is an ancestor of previous artifact commit {start_commit}: "
+                + ancestor.stderr.decode("utf-8", errors="replace").strip()
+            )
+    else:
+        start_commit = base_commit
+
     branch = f"dev-{task_id}-r{round_num:03d}"
-    run_git(cwd, ["checkout", "-B", branch, base_commit])
+    run_git(cwd, ["checkout", "-B", branch, start_commit])
 
     parsed = run_claude(
         "developer",
@@ -359,7 +496,7 @@ def handle_developer(payload: dict) -> dict:
                 f"blackboard developer round {round_num} for {task_id}",
             ],
         )
-    elif head == base_commit:
+    elif head == start_commit:
         run_git(
             cwd,
             [

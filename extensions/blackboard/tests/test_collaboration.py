@@ -4506,6 +4506,370 @@ class HighSpeedRunnerTests(unittest.TestCase):
         events = [r["event"] for r in self.board.get_history(task_id)]
         self.assertNotIn("VERIFY_PASS", events)
 
+    def test_high_speed_retry_feedback_contains_verdict_logs_and_hash(self):
+        task_id = "task-hs-feedback-rich"
+        self.create_task(task_id)
+        profile = make_profile()
+        seen_feedback: list[dict] = []
+
+        def developer(ctx):
+            round_num = ctx["state"]["round"]
+            if round_num == 2:
+                seen_feedback.append(copy.deepcopy(ctx["state"].get("feedback")))
+            repo = Path(ctx["spec"]["workspace"]["repo_root"])
+            base = ctx["spec"]["workspace"]["base_commit"]
+            branch = f"dev-{ctx['task']}-r{round_num}"
+            commit, changed = make_commit(
+                repo, base, branch, {"app.txt": f"round {round_num}\n"}
+            )
+            return make_artifact(
+                ctx["task"], round_num, repo, base, branch, commit, changed
+            )
+
+        def lens(ctx):
+            if ctx["state"]["round"] == 1:
+                return make_lens_output(
+                    ctx["state"]["lens"]["role_id"],
+                    exit_code=1,
+                    defects=[make_defect(summary="round 1 defect")],
+                )
+            return make_lens_output(ctx["state"]["lens"]["role_id"])
+
+        adapter = CollabAdapter(developer=developer, lens=lens)
+        runner = HighSpeedRunner(self.board, adapter, profile)
+        state = runner.run(task_id)
+        self.assertEqual(state["state"], "DONE")
+        self.assertEqual(len(seen_feedback), 1)
+        feedback = seen_feedback[0]
+        task_dir = self.board.task_dir(task_id)
+        bundle_file = task_dir / "reviews" / "round-001" / "bundle.json"
+        self.assertEqual(
+            feedback["defects"][0]["summary"], "round 1 defect"
+        )
+        self.assertEqual(
+            feedback["bundle_path"], "reviews/round-001/bundle.json"
+        )
+        self.assertEqual(
+            feedback["bundle_sha256"], sha256_hex(bundle_file.read_bytes())
+        )
+        history = self.board.get_history(task_id)
+        r1_id = next(
+            record["payload"]["artifact_id"]
+            for record in history
+            if record["event"] == "SUBMIT_ARTIFACT"
+            and record["payload"].get("round") == 1
+        )
+        r1_artifact = self.board.get_artifact(task_id, r1_id)
+        self.assertEqual(
+            feedback["previous_artifact"],
+            {
+                "artifact_id": r1_id,
+                "branch": r1_artifact["workspace"]["branch"],
+                "commit_sha": r1_artifact["workspace"]["commit_sha"],
+                "repo_root": str(self.repo),
+                "base_commit": self.base,
+            },
+        )
+        verdict = feedback["verdict"]
+        self.assertIsNotNone(verdict)
+        self.assertEqual(verdict["stage"], "verify")
+        self.assertEqual(verdict["exit_code"], 1)
+        self.assertEqual(verdict["result"], "BLOCK")
+        self.assertIn("lens lens-1 blocked", verdict["reason"])
+        self.assertTrue(verdict["checks"])
+        gate_logs = feedback["gate_logs"]
+        self.assertEqual(len(gate_logs), 1)
+        log_entry = gate_logs[0]
+        self.assertEqual(log_entry["check_id"], "lens-1")
+        self.assertEqual(log_entry["exit_code"], 1)
+        self.assertEqual(log_entry["path"], "reviews/round-001/lens-1.json")
+        log_file = task_dir / log_entry["path"]
+        self.assertEqual(
+            log_entry["sha256"], sha256_hex(log_file.read_bytes())
+        )
+        self.assertIn("round 1 defect", log_entry["tail"])
+        feedback_file = task_dir / feedback["feedback_path"]
+        self.assertEqual(
+            feedback["feedback_path"], "collab/round-002/feedback.json"
+        )
+        self.assertTrue(feedback_file.is_file())
+        feedback_bytes = feedback_file.read_bytes()
+        self.assertEqual(
+            feedback["feedback_bundle_sha256"], sha256_hex(feedback_bytes)
+        )
+        serialized = json.loads(feedback_bytes.decode("utf-8"))
+        self.assertNotIn("feedback_bundle_sha256", serialized)
+        self.assertEqual(serialized["feedback_path"], feedback["feedback_path"])
+        self.assertEqual(serialized["previous_artifact"], feedback["previous_artifact"])
+        submit_events = [
+            record for record in history if record["event"] == "SUBMIT_ARTIFACT"
+        ]
+        r1_submit = next(
+            r for r in submit_events if r["payload"].get("round") == 1
+        )
+        r2_submit = next(
+            r for r in submit_events if r["payload"].get("round") == 2
+        )
+        self.assertNotIn("feedback_bundle_sha256", r1_submit["payload"])
+        self.assertEqual(
+            r2_submit["payload"]["feedback_bundle_sha256"],
+            sha256_hex(feedback_bytes),
+        )
+        # State and artifact schemas remain valid without new fields.
+        current = self.board.get_task(task_id)
+        self.assertNotIn("feedback", current)
+        validate_state(current)
+        artifact = self.board.get_artifact(
+            task_id, state["active_artifact_id"]
+        )
+        self.assertNotIn("feedback", artifact)
+        validate_artifact(artifact)
+        self.assertNotIn("feedback_bundle_sha256", artifact)
+
+    def test_high_speed_feedback_revised_artifact_stale_bundle_with_gate_failure(self):
+        task_id = "task-hs-feedback-stale-bundle"
+        self.create_task(
+            task_id,
+            commands=[
+                {
+                    "id": "no-bad-patch",
+                    "command": (
+                        "test -f app.txt && "
+                        "{ test ! -f src/bad.txt || "
+                        "{ echo STALE_BUNDLE_GATE_FAIL; exit 1; }; }"
+                    ),
+                }
+            ],
+        )
+        profile = make_profile(
+            lenses=[
+                {
+                    "id": "lens-1",
+                    "bot": "lens-1",
+                    "mode": DIRECT_PATCH,
+                    "scope_globs": ["src/**"],
+                    "allowed_patch_globs": ["src/**"],
+                }
+            ]
+        )
+        seen_feedback: list[dict] = []
+
+        def developer(ctx):
+            round_num = ctx["state"]["round"]
+            if round_num == 2:
+                seen_feedback.append(copy.deepcopy(ctx["state"].get("feedback")))
+            repo = Path(ctx["spec"]["workspace"]["repo_root"])
+            base = ctx["spec"]["workspace"]["base_commit"]
+            branch = f"dev-{ctx['task']}-r{round_num}"
+            commit, changed = make_commit(
+                repo, base, branch, {"app.txt": f"round {round_num}\n"}
+            )
+            return make_artifact(
+                ctx["task"], round_num, repo, base, branch, commit, changed
+            )
+
+        def lens(ctx):
+            if ctx["state"]["round"] == 1:
+                patch = make_patch_text(
+                    self.repo,
+                    ctx["artifact"]["workspace"]["commit_sha"],
+                    {"src/bad.txt": "bad\n"},
+                    "hs-stale",
+                )
+                return make_lens_output(
+                    ctx["state"]["lens"]["role_id"], patch_diff=patch
+                )
+            return make_lens_output(ctx["state"]["lens"]["role_id"])
+
+        adapter = CollabAdapter(developer=developer, lens=lens)
+        runner = HighSpeedRunner(self.board, adapter, profile)
+        state = runner.run(task_id)
+        self.assertEqual(state["state"], "DONE")
+        self.assertEqual(len(seen_feedback), 1)
+        feedback = seen_feedback[0]
+        task_dir = self.board.task_dir(task_id)
+        history = self.board.get_history(task_id)
+        revised_id = next(
+            record["payload"]["artifact_id"]
+            for record in history
+            if record["event"] == "ARTIFACT_REVISED"
+            and record["payload"].get("round") == 1
+        )
+        revised_artifact = self.board.get_artifact(task_id, revised_id)
+        self.assertEqual(
+            feedback["previous_artifact"]["artifact_id"], revised_id
+        )
+        self.assertEqual(
+            feedback["previous_artifact"]["commit_sha"],
+            revised_artifact["workspace"]["commit_sha"],
+        )
+        # The old round-1 bundle reviewed the pre-patch artifact, so it is stale.
+        self.assertEqual(feedback["defects"], [])
+        self.assertIsNone(feedback["bundle_path"])
+        self.assertIsNone(feedback["bundle_sha256"])
+        verdict = feedback["verdict"]
+        self.assertIsNotNone(verdict)
+        self.assertEqual(verdict["stage"], "gate")
+        self.assertEqual(verdict["exit_code"], 1)
+        self.assertEqual(verdict["result"], "BLOCK")
+        self.assertIn("check no-bad-patch failed", verdict["reason"])
+        gate_logs = feedback["gate_logs"]
+        self.assertEqual(len(gate_logs), 1)
+        log_entry = gate_logs[0]
+        self.assertEqual(log_entry["check_id"], "no-bad-patch")
+        self.assertIn("STALE_BUNDLE_GATE_FAIL", log_entry["tail"])
+        log_file = task_dir / log_entry["path"]
+        self.assertTrue(log_file.resolve().is_relative_to(task_dir.resolve()))
+        self.assertEqual(
+            log_entry["sha256"], sha256_hex(log_file.read_bytes())
+        )
+        feedback_file = task_dir / feedback["feedback_path"]
+        feedback_bytes = feedback_file.read_bytes()
+        self.assertEqual(
+            feedback["feedback_bundle_sha256"], sha256_hex(feedback_bytes)
+        )
+        r2_submit = next(
+            record
+            for record in history
+            if record["event"] == "SUBMIT_ARTIFACT"
+            and record["payload"].get("round") == 2
+        )
+        self.assertEqual(
+            r2_submit["payload"]["feedback_bundle_sha256"],
+            sha256_hex(feedback_bytes),
+        )
+
+    def test_high_speed_gate_failure_no_bundle_feedback(self):
+        task_id = "task-hs-feedback-gate"
+        self.create_task(
+            task_id,
+            commands=[
+                {
+                    "id": "need-app",
+                    "command": (
+                        "test -f app.txt || "
+                        "{ echo GATE_FAIL_MARKER; exit 1; }"
+                    ),
+                }
+            ],
+        )
+        profile = make_profile()
+        seen_feedback: list[dict] = []
+
+        def developer(ctx):
+            round_num = ctx["state"]["round"]
+            if round_num == 2:
+                seen_feedback.append(copy.deepcopy(ctx["state"].get("feedback")))
+            repo = Path(ctx["spec"]["workspace"]["repo_root"])
+            base = ctx["spec"]["workspace"]["base_commit"]
+            branch = f"dev-{ctx['task']}-r{round_num}"
+            files = (
+                {"app.txt": "fixed\n"}
+                if round_num == 2
+                else {"other.txt": "no app yet\n"}
+            )
+            commit, changed = make_commit(repo, base, branch, files)
+            return make_artifact(
+                ctx["task"], round_num, repo, base, branch, commit, changed
+            )
+
+        adapter = CollabAdapter(developer=developer)
+        runner = HighSpeedRunner(self.board, adapter, profile)
+        state = runner.run(task_id)
+        self.assertEqual(state["state"], "DONE")
+        self.assertEqual(len(seen_feedback), 1)
+        feedback = seen_feedback[0]
+        task_dir = self.board.task_dir(task_id)
+        self.assertEqual(feedback["defects"], [])
+        self.assertIsNone(feedback["bundle_path"])
+        self.assertIsNone(feedback["bundle_sha256"])
+        verdict = feedback["verdict"]
+        self.assertIsNotNone(verdict)
+        self.assertEqual(verdict["stage"], "gate")
+        self.assertEqual(verdict["exit_code"], 1)
+        self.assertEqual(verdict["result"], "BLOCK")
+        self.assertIn("check need-app failed", verdict["reason"])
+        gate_logs = feedback["gate_logs"]
+        self.assertEqual(len(gate_logs), 1)
+        log_entry = gate_logs[0]
+        self.assertEqual(log_entry["check_id"], "need-app")
+        self.assertEqual(log_entry["exit_code"], 1)
+        self.assertIn("GATE_FAIL_MARKER", log_entry["tail"])
+        log_file = task_dir / log_entry["path"]
+        self.assertTrue(log_file.resolve().is_relative_to(task_dir.resolve()))
+        self.assertEqual(
+            log_entry["sha256"], sha256_hex(log_file.read_bytes())
+        )
+        history = self.board.get_history(task_id)
+        r1_submit = next(
+            record
+            for record in history
+            if record["event"] == "SUBMIT_ARTIFACT"
+            and record["payload"].get("round") == 1
+        )
+        self.assertEqual(
+            feedback["previous_artifact"]["artifact_id"],
+            r1_submit["payload"]["artifact_id"],
+        )
+        self.assertEqual(
+            feedback["previous_artifact"]["commit_sha"],
+            self.board.get_artifact(
+                task_id, r1_submit["payload"]["artifact_id"]
+            )["workspace"]["commit_sha"],
+        )
+        feedback_file = task_dir / feedback["feedback_path"]
+        feedback_bytes = feedback_file.read_bytes()
+        self.assertEqual(
+            feedback["feedback_bundle_sha256"], sha256_hex(feedback_bytes)
+        )
+        r2_submit = next(
+            record
+            for record in history
+            if record["event"] == "SUBMIT_ARTIFACT"
+            and record["payload"].get("round") == 2
+        )
+        self.assertEqual(
+            r2_submit["payload"]["feedback_bundle_sha256"],
+            sha256_hex(feedback_bytes),
+        )
+
+    def test_high_speed_feedback_missing_verdict_backcompat_and_tamper(self):
+        task_id = "task-hs-feedback-compat"
+        self.create_task(task_id)
+        adapter = CollabAdapter()
+        runner = HighSpeedRunner(self.board, adapter, make_profile())
+        state = runner.run(task_id)
+        self.assertEqual(state["state"], "DONE")
+        task_dir = self.board.task_dir(task_id)
+        feedback = runner._load_feedback(task_id, {"round": 2})
+        self.assertIsNotNone(feedback)
+        # Missing last_verdict_id in the supplied state: skip verdict/logs.
+        self.assertIsNone(feedback["verdict"])
+        self.assertEqual(feedback["gate_logs"], [])
+        self.assertEqual(feedback["defects"], [])
+        self.assertEqual(
+            feedback["bundle_path"], "reviews/round-001/bundle.json"
+        )
+        bundle_file = task_dir / "reviews" / "round-001" / "bundle.json"
+        self.assertEqual(
+            feedback["bundle_sha256"], sha256_hex(bundle_file.read_bytes())
+        )
+        self.assertEqual(
+            feedback["previous_artifact"]["artifact_id"],
+            "art-task-hs-feedback-compat-r1",
+        )
+        feedback_file = task_dir / feedback["feedback_path"]
+        self.assertEqual(
+            feedback["feedback_bundle_sha256"],
+            sha256_hex(feedback_file.read_bytes()),
+        )
+        # A tampered bundle still raises IntegrityError with no last_verdict_id.
+        bundle = json.loads(bundle_file.read_text(encoding="utf-8"))
+        bundle["artifact_id"] = "art-tampered-feedback"
+        atomic_write_bytes(bundle_file, canonical_bytes(bundle))
+        with self.assertRaises(IntegrityError):
+            runner._load_feedback(task_id, {"round": 2})
+
 # ---------------------------------------------------------------------- adapter/brief/misc
 
 

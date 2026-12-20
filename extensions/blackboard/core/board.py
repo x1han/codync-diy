@@ -39,6 +39,7 @@ from .validation import (
     validate_artifact,
     validate_history_event,
     validate_id,
+    validate_sha256,
     validate_spec,
     validate_state,
     validate_timestamp,
@@ -1170,10 +1171,13 @@ class Board:
         *,
         now: str | None = None,
         actor_id: str | None = None,
+        feedback_bundle_sha256: str | None = None,
     ) -> dict:
         now_str = self._now(now)
         validate_id(task_id, "task_id")
         validate_artifact(artifact)
+        if feedback_bundle_sha256 is not None:
+            validate_sha256(feedback_bundle_sha256, "feedback_bundle_sha256")
         if artifact["task_id"] != task_id:
             raise ValidationError("artifact.task_id must match task_id")
         result_state: dict | None = None
@@ -1256,6 +1260,8 @@ class Board:
                 "attempt_id": new_state["active_attempt_id"],
                 "spec_sha256": spec_hash,
             }
+            if feedback_bundle_sha256 is not None:
+                payload["feedback_bundle_sha256"] = feedback_bundle_sha256
             self._commit_locked(task_id, loaded, new_state, "SUBMIT_ARTIFACT", payload, now_str)
             result_state = new_state
         assert result_state is not None
