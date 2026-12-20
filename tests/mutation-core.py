@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Mutation check: every seeded core/projection fault must fail the tests.
+
+Each mutation edits one target file in a temporary repository copy, runs the
+focused test that covers the behavior, and expects a nonzero test exit code.
+The unmutated root suite (and the focused mirror test) must be green first.
+
+    python3 tests/mutation-core.py
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+MIRROR_TEST = "test_check_live_validates_active_group_mirrors"
+
+# (name, test suite dir, unittest -k pattern, target relative path, old, new)
+MUTANTS = [
+    (
+        "resource root falls back to filesystem parents[1]",
+        "tests",
+        "test_packaged_resources_resolve_from_zip_without_checkout",
+        "core/projection.py",
+        '        root = resources.files("core").parent',
+        "        root = Path(__file__).resolve().parents[1]",
+    ),
+    (
+        "deleted group mirrors included in active check",
+        "extensions/bpc.manage/tests",
+        MIRROR_TEST,
+        "core/host.py",
+        '        if not row["deleted"] and _is_group_mirror_row(row, bot_id)',
+        "        if _is_group_mirror_row(row, bot_id)",
+    ),
+    (
+        "malformed active group mirror accepted",
+        "extensions/bpc.manage/tests",
+        MIRROR_TEST,
+        "core/host.py",
+        '        if mirror["malformed"]:',
+        "        if False:",
+    ),
+    (
+        "active group mirror field drift ignored",
+        "extensions/bpc.manage/tests",
+        MIRROR_TEST,
+        "core/host.py",
+        "        if fields:",
+        "        if False:",
+    ),
+    (
+        "doctor treats untracked manifests as drift",
+        "tests",
+        "test_doctor_ok_and_untracked_vs_drift",
+        "core/projection.py",
+        """        if not isinstance(recorded, dict):
+            lines.append(
+                f"[untracked] manifest-hash:{name}: not recorded in state "
+                f"(run codync-diy sync)"
+            )
+            untracked.append(name)""",
+        """        if not isinstance(recorded, dict):
+            record(
+                1,
+                f"manifest-hash:{name}",
+                "untracked manifest treated as drift",
+            )""",
+    ),
+    (
+        "self-review marker path containment skipped",
+        "tests",
+        "test_protocol_exit_codes_and_self_review_marker",
+        "core/protocol.py",
+        """    try:
+        target = (base / rel_path).resolve()
+        target.relative_to(base)
+    except (OSError, ValueError):
+        return False""",
+        """    try:
+        target = (base / rel_path).resolve()
+    except (OSError, ValueError):
+        return False""",
+    ),
+    (
+        "self-review marker sha mismatch accepted",
+        "tests",
+        "test_protocol_exit_codes_and_self_review_marker",
+        "core/protocol.py",
+        "    if hashlib.sha256(raw).hexdigest() != expected_sha.lower():",
+        "    if False:",
+    ),
+    (
+        "self-review entry exit_code check skipped",
+        "tests",
+        "test_protocol_exit_codes_and_self_review_marker",
+        "core/protocol.py",
+        '    if not isinstance(entry, dict) or entry.get("exit_code") != EXIT_UNDECIDABLE:',
+        "    if not isinstance(entry, dict):",
+    ),
+    (
+        "self-review marker full-schema validation skipped",
+        "tests",
+        "test_protocol_exit_codes_and_self_review_marker",
+        "core/protocol.py",
+        """    try:
+        validate_lens_output(output)
+    except ProtocolError:
+        return False""",
+        "    pass",
+    ),
+    (
+        "sync lock acquisition skipped",
+        "tests",
+        "test_sync_lock_timeout_controlled_exit2_and_dry_run_no_lock",
+        "core/projection.py",
+        """    try:
+        with file_lock(lock_path, timeout=SYNC_LOCK_TIMEOUT, name="codync sync"):
+            return _command_sync_locked(args, codync_home)""",
+        """    try:
+        if True:
+            return _command_sync_locked(args, codync_home)""",
+    ),
+    (
+        "exclusive backup collision overwrites existing backup",
+        "tests",
+        "test_atomic_exclusive_backup_collision_mode_and_projection_wrapper",
+        "core/storage.py",
+        "                os.link(tmp_name, candidate)",
+        "                Path(candidate).write_bytes(data)",
+    ),
+    (
+        "projections state written before outputs",
+        "tests",
+        "test_sync_commit_order_state_last",
+        "core/projection.py",
+        """    state_path = codync_home / "diy" / "projections.json"
+    state_bytes = pretty_json_bytes(state)
+
+    if outreach_changed:""",
+        """    state_path = codync_home / "diy" / "projections.json"
+    state_bytes = pretty_json_bytes(state)
+    atomic_write_bytes(state_path, state_bytes, 0o600)
+
+    if outreach_changed:""",
+    ),
+    (
+        "require-blackboard flag ignored",
+        "tests",
+        "test_blackboard_require_skip_and_v050_state_compatibility",
+        "core/projection.py",
+        '    effective = bool(require_blackboard) or ("blackboard" in data)',
+        '    effective = "blackboard" in data',
+    ),
+    (
+        "absent blackboard block treated as configured",
+        "tests",
+        "test_blackboard_require_skip_and_v050_state_compatibility",
+        "core/projection.py",
+        '    blackboard_configured = "blackboard" in profile',
+        "    blackboard_configured = True",
+    ),
+    (
+        "malformed blackboard transport accepted",
+        "tests",
+        "test_blackboard_require_skip_and_v050_state_compatibility",
+        "core/profile.py",
+        "        if value is True:",
+        "        if False:",
+    ),
+]
+
+
+def _copy_repo(destination: Path) -> None:
+    shutil.copytree(
+        ROOT,
+        destination,
+        ignore=shutil.ignore_patterns(
+            ".git",
+            "__pycache__",
+            "*.pyc",
+            "*.pyo",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".venv",
+            "build",
+            "*.egg-info",
+        ),
+    )
+
+
+def _run_tests(repo: Path, suite: str, pattern: str | None) -> subprocess.CompletedProcess:
+    command = [
+        sys.executable,
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        suite,
+    ]
+    if pattern:
+        command += ["-k", pattern]
+    command += ["-v"]
+    return subprocess.run(
+        command,
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="codync-core-control-") as td:
+        control_repo = Path(td) / "repo"
+        _copy_repo(control_repo)
+        control = _run_tests(control_repo, "tests", None)
+        if control.returncode != 0:
+            print("[CONTROL-ERROR] unmutated root suite is not green")
+            print((control.stdout + control.stderr)[-3000:])
+            return 1
+        mirror_control = _run_tests(
+            control_repo, "extensions/bpc.manage/tests", MIRROR_TEST
+        )
+        if mirror_control.returncode != 0:
+            print("[CONTROL-ERROR] unmutated mirror test is not green")
+            print((mirror_control.stdout + mirror_control.stderr)[-3000:])
+            return 1
+        print("== control: unmutated suite is green")
+
+    caught = 0
+    total = len(MUTANTS)
+    for name, suite, pattern, target_rel, old, new in MUTANTS:
+        with tempfile.TemporaryDirectory(prefix="codync-core-mutant-") as td:
+            repo = Path(td) / "repo"
+            _copy_repo(repo)
+            target = repo / target_rel
+            text = target.read_text(encoding="utf-8")
+            occurrences = text.count(old)
+            if occurrences != 1:
+                print(
+                    f"[SETUP-ERROR] {name}: expected 1 occurrence in {target_rel}, "
+                    f"found {occurrences}"
+                )
+                continue
+            target.write_text(text.replace(old, new, 1), encoding="utf-8")
+            try:
+                proc = _run_tests(repo, suite, pattern)
+            except subprocess.TimeoutExpired:
+                print(f"[CAUGHT] {name} (timeout)")
+                caught += 1
+                continue
+            if proc.returncode != 0:
+                print(f"[CAUGHT] {name} (rc={proc.returncode}, pattern={pattern})")
+                caught += 1
+            else:
+                print(f"[SURVIVED] {name} (pattern={pattern})")
+                tail = (proc.stdout + proc.stderr)[-1500:]
+                print(tail)
+    print(f"mutants caught: {caught}/{total}")
+    return 0 if caught == total else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

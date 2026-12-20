@@ -19,6 +19,11 @@ from typing import Any
 from .board import atomic_write_bytes
 from .errors import BoardError, InvalidTransition, ValidationError
 from .gate_runner import parse_name_status_z
+from .protocol import (
+    ProtocolError as _SharedProtocolError,
+    validate_defect as _shared_validate_defect,
+    validate_lens_output as _shared_validate_lens_output,
+)
 from .validation import (
     EXIT_RESULT_MAP,
     canonical_bytes,
@@ -202,42 +207,19 @@ def validate_role_lens(lens: Any) -> dict:
 
 
 def validate_defect(defect: Any) -> dict:
-    if not isinstance(defect, dict):
-        _fail("defect", "must be an object")
-    _check_keys(
-        defect,
-        "defect",
-        required=DEFECT_KEYS,
-    )
-    validate_repo_path(defect["file"], "defect.file")
-    if not _is_int(defect["line"]) or defect["line"] < 1:
-        _fail("defect.line", "must be an integer >= 1")
-    _nonempty_str(defect["rule_id"], "defect.rule_id", 200)
-    _nonempty_str(defect["summary"], "defect.summary", 2000)
-    if not isinstance(defect["repro_cmd"], str):
-        _fail("defect.repro_cmd", "must be a string")
-    if len(defect["repro_cmd"]) > 2000:
-        _fail("defect.repro_cmd", "must be at most 2000 characters")
-    return defect
+    try:
+        return _shared_validate_defect(defect)
+    except _SharedProtocolError as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 def validate_lens_output(output: Any, lens: dict | str | None = None) -> dict:
-    if not isinstance(output, dict):
-        _fail("lens_output", "must be an object")
-    _check_keys(output, "lens_output", required=LENS_OUTPUT_KEYS)
-    role_id = _safe_identifier(output["role_id"], "lens_output.role_id", 200)
-    exit_code = output["exit_code"]
-    if not _is_int(exit_code) or exit_code not in (0, 1, 2):
-        _fail("lens_output.exit_code", "must be 0, 1 or 2")
-    defects = output["defects"]
-    if not isinstance(defects, list) or len(defects) > 1000:
-        _fail("lens_output.defects", "must be an array of at most 1000 defects")
-    for idx, defect in enumerate(defects):
-        validate_defect(defect)
+    try:
+        _shared_validate_lens_output(output)
+    except _SharedProtocolError as exc:
+        raise ValidationError(str(exc)) from exc
+    role_id = output["role_id"]
     patch_diff = output["patch_diff"]
-    if not isinstance(patch_diff, str):
-        _fail("lens_output.patch_diff", "must be a string")
-    _nonempty_str(output["session_id"], "lens_output.session_id", 200)
     if lens is not None:
         if isinstance(lens, str):
             expected_id = lens

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import tempfile
 import time
 from contextlib import contextmanager
@@ -63,6 +64,77 @@ def atomic_write_bytes(path: str | os.PathLike, data: bytes, mode: int | None = 
             pass
         raise
     return target
+
+
+def atomic_exclusive_backup(
+    path: str | os.PathLike,
+    data: bytes,
+    mode: int | None = None,
+    stamp: str | None = None,
+) -> Path:
+    """Create a unique timestamped backup without overwriting an existing one.
+
+    The bytes are written to a temporary file in the target directory, fsynced,
+    and given ``mode`` (default: the existing file's mode).  The backup is then
+    published with an exclusive hard link, falling back to ``O_EXCL`` on file
+    systems without hard links.  Collisions add ``-1``, ``-2``, ... suffixes.
+    """
+    target = Path(path)
+    if stamp is None:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except OSError:
+            mode = 0o600
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    base = target.with_name(f"{target.name}.bak.{stamp}")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.bak.", suffix=".tmp", dir=str(parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, mode)
+        counter = 0
+        while True:
+            candidate = base if counter == 0 else Path(f"{base}-{counter}")
+            try:
+                os.link(tmp_name, candidate)
+                return candidate
+            except FileExistsError:
+                counter += 1
+                continue
+            except OSError:
+                # File systems without hard links: exclusive create fallback.
+                try:
+                    out_fd = os.open(
+                        str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode
+                    )
+                except FileExistsError:
+                    counter += 1
+                    continue
+                try:
+                    with os.fdopen(out_fd, "wb") as handle:
+                        handle.write(data)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.chmod(str(candidate), mode)
+                except BaseException:
+                    try:
+                        os.unlink(candidate)
+                    except OSError:
+                        pass
+                    raise
+                return candidate
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
 
 
 def resolve_path_checked(path: str | os.PathLike, label: str) -> Path:

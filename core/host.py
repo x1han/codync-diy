@@ -17,6 +17,11 @@ from .storage import StoragePathError, resolve_path_checked
 DEFAULT_PORT = 19222
 UPDATE_METHOD = "updateBot"
 UPDATE_TIMEOUT = 30
+REQUIRED_DB_COLUMNS = {
+    "bots": ("id", "deleted", "config"),
+    "entries": ("seq", "bot_id", "kind", "turn", "created_at", "data"),
+    "kv": ("k", "v"),
+}
 
 # Config fields a group chat mirror row intentionally overrides relative to the
 # main bot record (dispatch/as_side semantics plus host-managed placement).
@@ -143,6 +148,82 @@ def load_bot_rows(db_path: Path) -> list[dict]:
             }
         )
     return parsed
+
+
+def lookup_bot_cwd(codync_home: Path, target: str) -> tuple[str | None, Path | None]:
+    """Best-effort read-only lookup of a live bot's config.cwd from the host DB."""
+    db_path = Path(codync_home) / "codync.db"
+    if not db_path.is_file() or not target:
+        return None, None
+    try:
+        rows = load_bot_rows(db_path)
+    except (HostError, OSError, sqlite3.Error):
+        return None, None
+
+    def usable(row: dict) -> bool:
+        config = row["config"]
+        return not (
+            row["deleted"]
+            or row["malformed"]
+            or config.get("kind") == "group"
+            or config.get("hidden")
+        )
+
+    wanted = target.strip().lower()
+    usable_rows = [row for row in rows if usable(row)]
+    matches = [row for row in usable_rows if row["id"].lower() == wanted]
+    if not matches:
+        matches = [
+            row
+            for row in usable_rows
+            if isinstance(row["config"].get("name"), str)
+            and row["config"]["name"].lower() == wanted
+        ]
+    if not matches:
+        for row in usable_rows:
+            name = row["config"].get("name")
+            if isinstance(name, str) and wanted in name.lower().split():
+                matches.append(row)
+    if len(matches) != 1:
+        return None, None
+    row = matches[0]
+    cwd = row["config"].get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return row["id"], Path(cwd)
+    return row["id"], None
+
+
+def check_db_schema(
+    db_path: Path,
+    required_columns: Mapping[str, tuple[str, ...]] | None = None,
+) -> tuple[int, str]:
+    """Validate host DB tables/columns read-only.
+
+    Missing database or open failure is undecidable (exit 2); a missing table
+    or required column is a deterministic failure (exit 1).
+    """
+    required = required_columns or REQUIRED_DB_COLUMNS
+    try:
+        connection = connect_ro(db_path)
+    except HostError as error:
+        return 2, str(error)
+    try:
+        for table, columns in required.items():
+            try:
+                names = [
+                    row[1]
+                    for row in connection.execute(f"pragma table_info({table})")
+                ]
+            except sqlite3.Error as error:
+                return 1, f"cannot inspect table {table}: {error}"
+            if not names:
+                return 1, f"table {table} is missing"
+            missing = [column for column in columns if column not in names]
+            if missing:
+                return 1, f"table {table} is missing columns: {', '.join(missing)}"
+        return 0, "required tables and columns present"
+    finally:
+        connection.close()
 
 
 def fetch_bot_config(config_db: Path, bot_id: str) -> dict | None:
@@ -328,6 +409,7 @@ __all__ = [
     "DEFAULT_PORT",
     "UPDATE_METHOD",
     "UPDATE_TIMEOUT",
+    "REQUIRED_DB_COLUMNS",
     "MIRROR_IGNORED_FIELDS",
     "HostError",
     "HostMirrorDrift",
@@ -336,6 +418,8 @@ __all__ = [
     "load_token",
     "connect_ro",
     "load_bot_rows",
+    "lookup_bot_cwd",
+    "check_db_schema",
     "fetch_bot_config",
     "readback_description",
     "host_api",

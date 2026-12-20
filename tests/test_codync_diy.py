@@ -112,7 +112,7 @@ class SchemaTests(unittest.TestCase):
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
         root = data["root"]
-        self.assertEqual(root["version"], "0.5.0")
+        self.assertEqual(root["version"], "0.5.1")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertTrue((ROOT / root["entry"]).is_file())
@@ -166,7 +166,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("rollback", " ".join(bpc_manage["requirements"]))
         self.assertIn("on_demand", " ".join(bpc_manage["requirements"]))
         root = data["root"]
-        self.assertEqual(root["version"], "0.5.0")
+        self.assertEqual(root["version"], "0.5.1")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertIsInstance(root["requirements"], list)
@@ -594,11 +594,14 @@ class InstallerTests(unittest.TestCase):
         # copy; never invoke the real outreach installer.
         temp_root = self.base / "repo-copy"
         (temp_root / "ops").mkdir(parents=True)
+        (temp_root / "core").mkdir(parents=True)
         for relative in (
             "install-codync-diy.sh",
             "compatibility.json",
             "registry.json",
             "ops/register-claude-mcp.py",
+            "core/__init__.py",
+            "core/storage.py",
         ):
             shutil.copy2(ROOT / relative, temp_root / relative)
         env = os.environ.copy()
@@ -620,11 +623,14 @@ class InstallerTests(unittest.TestCase):
     def test_allow_downgrade_forwarded_and_failure_propagates(self):
         temp_root = self.base / "repo-fake-outreach"
         (temp_root / "ops").mkdir(parents=True)
+        (temp_root / "core").mkdir(parents=True)
         for relative in (
             "install-codync-diy.sh",
             "compatibility.json",
             "registry.json",
             "ops/register-claude-mcp.py",
+            "core/__init__.py",
+            "core/storage.py",
         ):
             shutil.copy2(ROOT / relative, temp_root / relative)
         fake_install = (
@@ -920,7 +926,7 @@ class RootCliTests(unittest.TestCase):
     def test_cli_help_version_and_usage_exit_code(self):
         version = self.run_cli(["--version"], direct=True)
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.5.0")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.5.1")
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
         for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc"):
@@ -1025,6 +1031,7 @@ class RootCliTests(unittest.TestCase):
         self.assertFalse((self.home / "outreach" / "group_policy.json").exists())
         self.assertFalse((self.home / "blackboard" / "team_bindings.json").exists())
         self.assertFalse((self.home / "diy" / "projections.json").exists())
+        self.assertFalse((self.home / ".sync.lock").exists())
         self.assertFalse(self.cwd.exists())
 
         mock = MockHostServer(self.db_path)
@@ -1308,8 +1315,271 @@ class RootCliTests(unittest.TestCase):
         self.assertIn("rollback: dry-run", rollback.stdout)
         self.assert_no_leak(rollback.stdout + rollback.stderr)
 
+    def test_sync_lock_timeout_controlled_exit2_and_dry_run_no_lock(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        from core import projection, storage
+        from tools import cli
 
-# --- shared core modules (v0.5.0) ------------------------------------------
+        fresh_home = self.base / "dry-lock-home"
+        dry = self.run_cli(
+            [
+                "sync",
+                "--dry-run",
+                "--codync-home",
+                str(fresh_home),
+                "--profile",
+                str(self.profile_path),
+                "--manifests-dir",
+                str(self.manifests),
+                "--local-root",
+                str(self.diy),
+            ]
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertFalse((fresh_home / ".sync.lock").exists())
+
+        alias = self.base / "home-alias"
+        try:
+            os.symlink(self.home, alias)
+        except (OSError, NotImplementedError):
+            alias = self.home
+        lock_path = self.home / ".sync.lock"
+        with storage.file_lock(lock_path, timeout=1):
+            self.assertTrue(lock_path.exists())
+            with mock.patch.object(projection, "SYNC_LOCK_TIMEOUT", 0.1):
+                args = self.sync_args()
+                args[args.index("--codync-home") + 1] = str(alias)
+                out = io.StringIO()
+                err = io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = cli.main(args)
+            self.assertEqual(code, 2, out.getvalue() + err.getvalue())
+            text = out.getvalue() + err.getvalue()
+            self.assertIn("lock", err.getvalue().lower())
+            self.assertNotIn("Traceback", text)
+            self.assertNotIn(str(self.home), text)
+            # Dry-run skips the lock and still works while sync holds it.
+            with mock.patch.object(projection, "SYNC_LOCK_TIMEOUT", 0.1):
+                out = io.StringIO()
+                err = io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    dry_code = cli.main(self.sync_args("--dry-run"))
+            self.assertEqual(dry_code, 0, out.getvalue() + err.getvalue())
+
+    def test_sync_commit_order_state_last(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        from core import projection
+        from tools import cli
+
+        policy_path = self.home / "outreach" / "group_policy.json"
+        policy_path.parent.mkdir(parents=True)
+        policy_path.write_text(
+            json.dumps(
+                {"version": 1, "defaults": {"strict_workorder": False}, "groups": {}},
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        blackboard_path = self.home / "blackboard" / "team_bindings.json"
+        state_path = self.home / "diy" / "projections.json"
+        writes = []
+        real_write = projection.atomic_write_bytes
+
+        def recording_write(path, data, mode):
+            writes.append(Path(path))
+            return real_write(path, data, mode)
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(
+            projection, "atomic_write_bytes", side_effect=recording_write
+        ):
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = cli.main(self.sync_args())
+        self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(writes, [policy_path, blackboard_path, state_path])
+
+    def test_sync_failure_after_outreach_write_then_rerun_recovers(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        from core import projection
+        from tools import cli
+
+        policy_path = self.home / "outreach" / "group_policy.json"
+        policy_path.parent.mkdir(parents=True)
+        old_policy = (
+            json.dumps(
+                {"version": 1, "defaults": {"strict_workorder": False}, "groups": {}},
+                indent=2,
+            )
+            + "\n"
+        ).encode("utf-8")
+        policy_path.write_bytes(old_policy)
+        first = self.run_cli(self.sync_args())
+        self.assertEqual(first.returncode, 0, first.stderr)
+        state_path = self.home / "diy" / "projections.json"
+        blackboard_path = self.home / "blackboard" / "team_bindings.json"
+        state_path.unlink()
+        blackboard_path.unlink()
+        policy_path.write_bytes(old_policy)
+        for backup in policy_path.parent.glob("group_policy.json.bak.*"):
+            backup.unlink()
+
+        real_write = projection.atomic_write_bytes
+        written = []
+
+        def failing_write(path, data, mode):
+            if Path(path) == state_path:
+                raise OSError("simulated crash before state commit")
+            written.append(Path(path))
+            return real_write(path, data, mode)
+
+        with mock.patch.object(
+            projection, "atomic_write_bytes", side_effect=failing_write
+        ):
+            with self.assertRaises(OSError):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    cli.main(self.sync_args())
+        self.assertIn(policy_path, written)
+        self.assertIn(blackboard_path, written)
+        self.assertFalse(state_path.exists())
+        backups = list(policy_path.parent.glob("group_policy.json.bak.*"))
+        self.assertEqual(len(backups), 1)
+
+        rerun = self.run_cli(self.sync_args())
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertIn("changed=no", rerun.stdout)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["outreach"]["file_sha256"], sha256_file(policy_path))
+        self.assertIsNone(state["outreach"]["backup"])
+        self.assertEqual(
+            state["blackboard"]["file_sha256"], sha256_file(blackboard_path)
+        )
+        self.assertEqual(
+            len(list(policy_path.parent.glob("group_policy.json.bak.*"))), 1
+        )
+        again = self.run_cli(self.sync_args())
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("changed=no", again.stdout)
+        self.assertEqual(
+            len(list(policy_path.parent.glob("group_policy.json.bak.*"))), 1
+        )
+
+    def test_blackboard_require_skip_and_v050_state_compatibility(self):
+        mock = MockHostServer(self.db_path)
+        self.addCleanup(mock.close)
+        extra = {"CODYNC_PORT": str(mock.port)}
+        extra.update(self._fake_systemctl_env())
+        doctor_args = [
+            "doctor",
+            "--codync-home",
+            str(self.home),
+            "--profile",
+            str(self.profile_path),
+            "--manifests-dir",
+            str(self.manifests),
+            "--local-root",
+            str(self.diy),
+        ]
+        skipped_literal = "[skipped] blackboard (not configured)"
+        profile_data = json.loads(self.profile_path.read_text(encoding="utf-8"))
+        no_bb = json.loads(json.dumps(profile_data))
+        del no_bb["blackboard"]
+        self.profile_path.write_text(
+            json.dumps(no_bb, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+        sync = self.run_cli(self.sync_args("--apply"), extra_env=extra)
+        self.assertEqual(sync.returncode, 0, sync.stderr)
+        self.assertIn(skipped_literal, sync.stdout)
+        blackboard_path = self.home / "blackboard" / "team_bindings.json"
+        self.assertFalse(blackboard_path.exists())
+        state_path = self.home / "diy" / "projections.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["blackboard"], {"skipped": True})
+        status = self.run_cli(["status", "--codync-home", str(self.home)])
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("blackboard=skipped", status.stdout)
+        check = self.run_cli(self.check_args(), extra_env=extra)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertIn(skipped_literal, check.stdout)
+        self.assertNotIn("blackboard-hash", check.stdout)
+        doctor = self.run_cli(doctor_args, extra_env=extra)
+        self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+        self.assertIn(skipped_literal, doctor.stdout)
+        self.assertNotIn("blackboard-hash", doctor.stdout)
+
+        # Existing v0.5.0 configured blackboard state shape is still handled.
+        state["blackboard"] = {
+            "path": "blackboard/team_bindings.json",
+            "file_sha256": "0" * 64,
+            "previous_file_sha256": None,
+            "backup": None,
+        }
+        state_path.write_text(
+            json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        check_old = self.run_cli(self.check_args(), extra_env=extra)
+        self.assertEqual(check_old.returncode, 0, check_old.stdout + check_old.stderr)
+        self.assertIn(skipped_literal, check_old.stdout)
+        doctor_old = self.run_cli(doctor_args, extra_env=extra)
+        self.assertEqual(
+            doctor_old.returncode, 0, doctor_old.stdout + doctor_old.stderr
+        )
+        self.assertIn(skipped_literal, doctor_old.stdout)
+        status_old = self.run_cli(["status", "--codync-home", str(self.home)])
+        self.assertEqual(status_old.returncode, 0, status_old.stderr)
+        self.assertIn("blackboard=" + "0" * 64, status_old.stdout)
+
+        req_sync = self.run_cli(self.sync_args("--require-blackboard"))
+        self.assertEqual(req_sync.returncode, 1, req_sync.stdout + req_sync.stderr)
+        self.assertIn("blackboard", req_sync.stderr)
+        self.assertNotIn("Traceback", req_sync.stderr)
+        req_check = self.run_cli(
+            self.check_args() + ["--require-blackboard"], extra_env=extra
+        )
+        self.assertEqual(req_check.returncode, 1, req_check.stdout + req_check.stderr)
+        self.assertIn("[FAIL] profile:", req_check.stdout)
+
+        broken = json.loads(json.dumps(profile_data))
+        broken["blackboard"]["transport"]["allow_brief_in_pair_groups"] = True
+        self.profile_path.write_text(
+            json.dumps(broken, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        bad_sync = self.run_cli(self.sync_args())
+        self.assertEqual(bad_sync.returncode, 1, bad_sync.stdout + bad_sync.stderr)
+        self.assertIn("blackboard", bad_sync.stderr)
+        bad_check = self.run_cli(self.check_args(), extra_env=extra)
+        self.assertEqual(bad_check.returncode, 1, bad_check.stdout + bad_check.stderr)
+        self.assertIn("[FAIL] profile:", bad_check.stdout)
+        bad_doctor = self.run_cli(doctor_args, extra_env=extra)
+        self.assertEqual(
+            bad_doctor.returncode, 1, bad_doctor.stdout + bad_doctor.stderr
+        )
+        self.assertIn("[FAIL] profile:", bad_doctor.stdout)
+
+        self.profile_path.write_text(
+            json.dumps(profile_data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        resync = self.run_cli(self.sync_args("--apply"), extra_env=extra)
+        self.assertEqual(resync.returncode, 0, resync.stderr)
+        self.assertNotIn(skipped_literal, resync.stdout)
+        ok_check = self.run_cli(self.check_args(), extra_env=extra)
+        self.assertEqual(ok_check.returncode, 0, ok_check.stdout + ok_check.stderr)
+        self.assertIn("[ok] blackboard-hash:", ok_check.stdout)
+        ok_doctor = self.run_cli(doctor_args, extra_env=extra)
+        self.assertEqual(ok_doctor.returncode, 0, ok_doctor.stdout + ok_doctor.stderr)
+        self.assertIn("[ok] blackboard-hash:", ok_doctor.stdout)
+
+
+# --- shared core modules (v0.5.1) ------------------------------------------
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -1375,7 +1645,17 @@ class SharedCoreTests(unittest.TestCase):
             marker = {
                 "role_id": "lens-1",
                 "exit_code": 2,
-                "defects": [{"rule_id": "lens-self-review"}],
+                "defects": [
+                    {
+                        "file": "spec.json",
+                        "line": 1,
+                        "rule_id": "lens-self-review",
+                        "summary": "self-review forbidden",
+                        "repro_cmd": "",
+                    }
+                ],
+                "patch_diff": "",
+                "session_id": "lens-1-synthetic",
             }
             raw = json.dumps(marker).encode("utf-8")
             out_path.write_bytes(raw)
@@ -1402,19 +1682,153 @@ class SharedCoreTests(unittest.TestCase):
                     task_dir,
                 )
             )
+            # A valid marker outside the task directory must still be rejected.
+            out_path.write_bytes(raw)
+            outside = task_dir.parent / "outside.json"
+            outside.write_bytes(raw)
             self.assertFalse(
                 protocol.verify_lens_self_review_exit2(
                     {
                         "exit_code": 2,
-                        "output": {"path": "../outside.json", "sha256": "0" * 64},
+                        "output": {
+                            "path": "../outside.json",
+                            "sha256": hashlib.sha256(raw).hexdigest(),
+                        },
                     },
                     task_dir,
                 )
             )
+            # Persisted-output SHA mismatch is rejected.
+            self.assertFalse(
+                protocol.verify_lens_self_review_exit2(
+                    {
+                        "exit_code": 2,
+                        "output": {
+                            "path": "reviews/lens-1.json",
+                            "sha256": "0" * 64,
+                        },
+                    },
+                    task_dir,
+                )
+            )
+            # Partial marker JSON missing full lens-output schema fields is rejected.
+            partial = {
+                "role_id": "lens-1",
+                "exit_code": 2,
+                "defects": [{"rule_id": "lens-self-review"}],
+            }
+            partial_raw = json.dumps(partial).encode("utf-8")
+            out_path.write_bytes(partial_raw)
+            self.assertFalse(
+                protocol.verify_lens_self_review_exit2(
+                    {
+                        "exit_code": 2,
+                        "output": {
+                            "path": "reviews/lens-1.json",
+                            "sha256": hashlib.sha256(partial_raw).hexdigest(),
+                        },
+                    },
+                    task_dir,
+                )
+            )
+            out_path.write_bytes(raw)
             self.assertFalse(
                 protocol.verify_lens_self_review_exit2(
                     {**entry, "exit_code": 1}, task_dir
                 )
+            )
+
+    def test_shared_lens_output_validation_schema(self):
+        from core import protocol
+
+        defect = {
+            "file": "app.txt",
+            "line": 1,
+            "rule_id": "lint",
+            "summary": "problem",
+            "repro_cmd": "",
+        }
+        output = {
+            "role_id": "lens-1",
+            "exit_code": 2,
+            "defects": [defect],
+            "patch_diff": "",
+            "session_id": "sess-lens-1",
+        }
+        self.assertIs(protocol.validate_lens_output(output), output)
+        self.assertIs(protocol.validate_defect(defect), defect)
+        bad_defects = (
+            {**defect, "file": "../x"},
+            {**defect, "line": 0},
+            {**defect, "line": True},
+            {**defect, "rule_id": ""},
+            {**defect, "summary": ""},
+            {**defect, "repro_cmd": 1},
+            {**defect, "extra": 1},
+            {"file": "app.txt"},
+        )
+        for bad in bad_defects:
+            with self.assertRaises(protocol.ProtocolError):
+                protocol.validate_defect(bad)
+        bad_outputs = (
+            {**output, "role_id": "../evil"},
+            {**output, "role_id": "lens 1"},
+            {**output, "exit_code": True},
+            {**output, "exit_code": 3},
+            {**output, "patch_diff": 1},
+            {**output, "session_id": ""},
+            {**output, "defects": [bad_defects[0]]},
+            {k: v for k, v in output.items() if k != "session_id"},
+            {**output, "extra": 1},
+            "not-an-object",
+        )
+        for bad in bad_outputs:
+            with self.assertRaises(protocol.ProtocolError):
+                protocol.validate_lens_output(bad)
+
+    def test_packaged_resources_resolve_from_zip_without_checkout(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory(prefix="codync-diy-zip-") as td:
+            base = Path(td)
+            archive = base / "codync_diy.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                for top in ("core", "tools", "extensions", "schemas"):
+                    for path in sorted((ROOT / top).rglob("*")):
+                        if not path.is_file():
+                            continue
+                        rel = path.relative_to(ROOT)
+                        if "__pycache__" in rel.parts:
+                            continue
+                        if path.suffix in (".pyc", ".pyo"):
+                            continue
+                        zf.write(path, rel.as_posix())
+            work = base / "work"
+            work.mkdir()
+            home = base / "codync-home"
+            profile = home / "diy" / "team_profile.json"
+            script = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(archive)!r})\n"
+                "from tools.cli import main\n"
+                f"assert main(['init', '--codync-home', {str(home)!r}]) == 0\n"
+                f"assert main(['run', 'validate-profile', '--profile', {str(profile)!r}]) == 0\n"
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(work)
+            env.pop("CODYNC_HOME", None)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(
+                profile.read_bytes(),
+                (ROOT / "schemas" / "examples" / "team_profile.example.json").read_bytes(),
             )
 
     def test_storage_resolves_missing_and_rejects_symlink_loop(self):
@@ -1441,6 +1855,104 @@ class SharedCoreTests(unittest.TestCase):
             self.assertIn("loop-root", str(cm.exception))
             self.assertFalse(storage.path_is_within(loop / "x", root))
 
+
+    def test_atomic_exclusive_backup_collision_mode_and_projection_wrapper(self):
+        from core import projection, storage
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "group_policy.json"
+            target.write_bytes(b"old")
+            if os.name == "posix":
+                os.chmod(target, 0o640)
+            first = storage.atomic_exclusive_backup(
+                target, b"first", stamp="20260101T000000Z"
+            )
+            second = storage.atomic_exclusive_backup(
+                target, b"second", stamp="20260101T000000Z"
+            )
+            self.assertEqual(first.name, "group_policy.json.bak.20260101T000000Z")
+            self.assertEqual(second.name, "group_policy.json.bak.20260101T000000Z-1")
+            self.assertEqual(first.read_bytes(), b"first")
+            self.assertEqual(second.read_bytes(), b"second")
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o640)
+                self.assertEqual(stat.S_IMODE(second.stat().st_mode), 0o640)
+            wrapped = projection.backup_existing(
+                target, stamp="20260101T000000Z"
+            )
+            self.assertEqual(wrapped.name, "group_policy.json.bak.20260101T000000Z-2")
+            self.assertEqual(wrapped.read_bytes(), b"old")
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(wrapped.stat().st_mode), 0o640)
+            self.assertEqual(list(root.glob(".*.tmp")), [])
+
+    def test_host_lookup_bot_cwd_and_check_db_schema(self):
+        from core import host, projection
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(projection.lookup_bot_cwd(home, "target"), (None, None))
+            code, detail = host.check_db_schema(home / "codync.db")
+            self.assertEqual(code, 2)
+            self.assertIn("host database not found", detail)
+
+            db_path = home / "codync.db"
+            id_cwd = home / "id-cwd"
+            name_cwd = home / "name-cwd"
+            token_cwd = home / "token-cwd"
+            connection = sqlite3.connect(str(db_path))
+            try:
+                connection.execute(
+                    "create table bots (id text primary key, deleted integer default 0, config text)"
+                )
+                connection.execute(
+                    "create table entries (seq integer primary key, bot_id text, kind text, "
+                    "turn integer, created_at text, data text)"
+                )
+                connection.execute("create table kv (k text primary key, v text)")
+                rows = [
+                    ("target-deleted", 1, json.dumps({"name": "Target", "cwd": str(home / "deleted")})),
+                    ("bad-row", 0, "{not json"),
+                    ("group-row", 0, json.dumps({"name": "Target", "kind": "group", "cwd": str(home / "group")})),
+                    ("hidden-row", 0, json.dumps({"name": "Target", "hidden": True, "cwd": str(home / "hidden")})),
+                    ("thread-1", 0, json.dumps({"name": "Target", "cwd": str(home / "thread")})),
+                    ("target-id", 0, json.dumps({"name": "Worker Alpha", "cwd": str(id_cwd)})),
+                    ("name-bot", 0, json.dumps({"name": "Target", "cwd": str(name_cwd)})),
+                    ("token-bot", 0, json.dumps({"name": "Big Target Bot", "cwd": str(token_cwd)})),
+                    ("second-token", 0, json.dumps({"name": "Other Bot", "cwd": str(home / "other")})),
+                ]
+                connection.executemany(
+                    "insert into bots (id, deleted, config) values (?, ?, ?)", rows
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            self.assertEqual(projection.lookup_bot_cwd(home, "target-id"), ("target-id", id_cwd))
+            self.assertEqual(projection.lookup_bot_cwd(home, "Target"), ("name-bot", name_cwd))
+            self.assertEqual(projection.lookup_bot_cwd(home, "big"), ("token-bot", token_cwd))
+            self.assertEqual(projection.lookup_bot_cwd(home, "bot"), (None, None))
+            self.assertEqual(projection.lookup_bot_cwd(home, "bad-row"), (None, None))
+            code, detail = host.check_db_schema(db_path)
+            self.assertEqual(code, 0)
+            self.assertIn("required tables and columns present", detail)
+
+            other_db = home / "other.db"
+            connection = sqlite3.connect(str(other_db))
+            try:
+                connection.execute("create table bots (id text primary key, deleted integer)")
+                connection.commit()
+            finally:
+                connection.close()
+            code, detail = host.check_db_schema(other_db)
+            self.assertEqual(code, 1)
+            self.assertIn("table bots is missing columns: config", detail)
+            empty_db = home / "empty.db"
+            sqlite3.connect(str(empty_db)).close()
+            code, detail = host.check_db_schema(empty_db)
+            self.assertEqual(code, 1)
+            self.assertIn("table bots is missing", detail)
 
     def test_profile_validator_shared_semantics(self):
         from core import profile as shared
@@ -1483,7 +1995,7 @@ class SharedCoreTests(unittest.TestCase):
 
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["name"], "codync-diy")
-        self.assertEqual(data["project"]["version"], "0.5.0")
+        self.assertEqual(data["project"]["version"], "0.5.1")
         self.assertEqual(data["project"]["requires-python"], ">=3.12")
         self.assertEqual(data["project"]["dependencies"], [])
         self.assertEqual(
@@ -1491,8 +2003,12 @@ class SharedCoreTests(unittest.TestCase):
         )
         self.assertIn("core", data["tool"]["setuptools"]["packages"])
         self.assertIn("tools", data["tool"]["setuptools"]["packages"])
+        self.assertIn("extensions", data["tool"]["setuptools"]["packages"])
+        self.assertIn("schemas", data["tool"]["setuptools"]["packages"])
+        self.assertIn("**/*", data["tool"]["setuptools"]["package-data"]["extensions"])
+        self.assertIn("**/*", data["tool"]["setuptools"]["package-data"]["schemas"])
         from core import projection
         from tools import cli
 
-        self.assertEqual(projection.VERSION, "0.5.0")
-        self.assertEqual(cli.VERSION, "0.5.0")
+        self.assertEqual(projection.VERSION, "0.5.1")
+        self.assertEqual(cli.VERSION, "0.5.1")

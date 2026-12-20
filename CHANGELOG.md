@@ -5,6 +5,38 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.5.1 — 2026-12-20
+
+- Packaging: `pip install .` is self-contained. `extensions/` and `schemas/`
+  are packaged as package data (without `__pycache__`/bytecode); projection
+  asset resolution uses `importlib.resources` (checkout, installed package,
+  and archive imports) instead of checkout-only paths. CI adds an
+  `install-smoke` job that builds a wheel, asserts required files, installs it
+  outside the checkout, and smokes the installed CLI/template resolution.
+- Sync robustness: non-dry-run `sync` holds a per-`CODYNC_HOME` exclusive lock
+  on the resolved home (timeout -> controlled exit 2); dry-run takes no lock
+  and writes nothing. Outreach, blackboard, and state bytes/hashes are
+  pre-rendered, backups use the shared atomic exclusive helper, outputs are
+  written atomically, and `diy/projections.json` is committed last.
+  Interrupted runs rerun deterministically with backup metadata reflecting the
+  successful run.
+- Shared core: `core/storage.py` adds `atomic_exclusive_backup` shared by
+  projection backups and `ops/register-claude-mcp.py`; `core/host.py` adds
+  `lookup_bot_cwd` and `check_db_schema` moved out of `core/projection.py`.
+- Blackboard contract: `sync` and `check` accept `--require-blackboard`;
+  profiles containing a `blackboard` block always run full validation, while
+  profiles without one skip blackboard projection with
+  `[skipped] blackboard (not configured)` and record
+  `"blackboard": {"skipped": true}`. `check`, `doctor`, and `status` handle
+  both skipped and v0.5.0 configured state shapes.
+- Lens schema: full lens output/defect schema validation lives in root
+  `core/protocol.py` and is reused by blackboard `lenses`; self-review exit-2
+  verification requires the full schema plus the `lens-self-review` marker.
+  Added `tests/mutation-core.py` (15 high-risk mutants) and the
+  `mutation-core` CI job.
+- Root version 0.5.1; modules unchanged (blackboard 0.5.0, bpc.manage 0.3.0,
+  outreach 1.0.0).
+
 ## 0.5.0 — 2026-12-20
 
 - Integrated shared `core/` extraction (no rewrite; zero behavior regression for

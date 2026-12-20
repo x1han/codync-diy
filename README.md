@@ -38,7 +38,7 @@ python3 ~/.local/bin/codync-outreach-mcp.py --preflight
 
 ### 根入口 `codync-diy sync` / `codync-diy check`
 
-根仓库自带可执行 `codync-diy`（在仓库根目录直接运行 `./codync-diy`；也可软链到 PATH，例如 `ln -s "$PWD/codync-diy" ~/.local/bin/codync-diy`，包装脚本按真实路径定位 `ops/codync-diy.py` 并转发到 `tools/cli.py`；也可 `pip install .` 使用 `pyproject.toml` 注册的 `codync-diy` 入口）。它只依赖 Python 3.12 标准库，共享仓库根 `core/`（`profile.py`、`host.py`、`storage.py`、`protocol.py`、`projection.py`），通过子进程调用 `extensions/bpc.manage/scripts/bpc_manage.py` 与 `extensions/outreach/codync-outreach-mcp.py`。
+根仓库自带可执行 `codync-diy`（在仓库根目录直接运行 `./codync-diy`；也可软链到 PATH，例如 `ln -s "$PWD/codync-diy" ~/.local/bin/codync-diy`，包装脚本按真实路径定位 `ops/codync-diy.py` 并转发到 `tools/cli.py`；也可 `pip install .` 使用 `pyproject.toml` 注册的 `codync-diy` 入口）。`pip install .` 的自包含 wheel 打包 `core/`、`tools/`、`extensions/`（outreach、blackboard、bpc.manage 脚本/模板/核心资产）与 `schemas/`；投影器通过 `importlib.resources` 解析内置脚本、模板与示例 profile，在仓库 checkout 与安装包内均可用。它只依赖 Python 3.12 标准库，共享仓库根 `core/`（`profile.py`、`host.py`、`storage.py`、`protocol.py`、`projection.py`），通过子进程调用 `extensions/bpc.manage/scripts/bpc_manage.py` 与 `extensions/outreach/codync-outreach-mcp.py`。
 
 默认配置布局：
 
@@ -60,6 +60,8 @@ $CODYNC_HOME/
 # 实际同步：校验 → 驱动 bpc.manage 安装只读 on_demand 文档 → 投影 outreach/group_policy.json
 # 与 blackboard/team_bindings.json → 写入 diy/projections.json
 ./codync-diy sync --codync-home "$CODYNC_HOME"
+# 要求 profile 含 blackboard 块并执行完整黑板块校验
+./codync-diy sync --require-blackboard --codync-home "$CODYNC_HOME"
 
 # 可选：同时通过宿主公开 updateBot API 应用编译后的常驻指令
 ./codync-diy sync --apply --codync-home "$CODYNC_HOME"
@@ -81,17 +83,19 @@ $CODYNC_HOME/
 ```
 
 - `sync` 细节：
+  - 非 `--dry-run` 的 `sync` 在解析后的 `$CODYNC_HOME` 内持有独占文件锁（`--dry-run` 不获取锁、不写文件）；锁超时映射为受控退出码 `2`（无 traceback，路径脱敏）。
   - 先调用 `bpc.manage validate-profile` 校验 `team_profile.json`，再对每个 manifest 调用 `install-on-demand`；非 `--dry-run` 时继续调用 `validate` 校验已安装 `on_demand` 目标并记录 `compiled_sha256`。指定 `--apply` 时再调用 `apply`（仅经宿主 `POST /api/updateBot`）。
   - `on_demand` 安装根优先用 manifest 的 `on_demand_install_root`；否则只读读取 `$CODYNC_HOME/codync.db` 中匹配 `deploy.target` 的 bot `config.cwd`，再回退 `$CODYNC_HOME/bots/<bot-id>/workspace`。安装目标为 `<install-root>/bpc.manage/on_demand/<id>.md`（只读 `0444`）。
-  - `outreach/group_policy.json` 只改写由 `team_profile.outreach` 管理的字段（默认托管 `briefing_mode=dri`、`allow_cross_group_reach=false`、`brief_quota_without_boss=3`、`strict_workorder=false`，可在 `team_profile.outreach` 中覆盖，另支持 `chief` 与三类模板字段）；保留既有 `version`、`groups`、自定义 `defaults` 与其他顶层字段。旧文件存在且内容将变化时先写 `group_policy.json.bak.<UTC时间戳>` 备份，并在状态中记录旧/新文件 hash。
-  - `blackboard/team_bindings.json`（Schema `codync-diy/blackboard-bindings/v1`）由成员 `governance_role` 与 `capabilities` 生成：`admin`/`lead` → `coordinator`，`worker:*` → `developer`，`lens:*` → `verifier` 与 `lenses` 列表。`blackboard` 通过只读加载器 `extensions/blackboard/core/team_bindings.py` 消费；文件不存在返回 `None`，损坏抛 `TeamBindingsError`。
+  - `outreach/group_policy.json` 只改写由 `team_profile.outreach` 管理的字段（默认托管 `briefing_mode=dri`、`allow_cross_group_reach=false`、`brief_quota_without_boss=3`、`strict_workorder=false`，可在 `team_profile.outreach` 中覆盖，另支持 `chief` 与三类模板字段）；保留既有 `version`、`groups`、自定义 `defaults` 与其他顶层字段。旧文件存在且内容将变化时先写 `group_policy.json.bak.<UTC时间戳>` 独占备份，并在状态中记录旧/新文件 hash。
+  - `blackboard/team_bindings.json`（Schema `codync-diy/blackboard-bindings/v1`）由成员 `governance_role` 与 `capabilities` 生成：`admin`/`lead` → `coordinator`，`worker:*` → `developer`，`lens:*` → `verifier` 与 `lenses` 列表。`blackboard` 通过只读加载器 `extensions/blackboard/core/team_bindings.py` 消费；文件不存在返回 `None`，损坏抛 `TeamBindingsError`。profile 含 `blackboard` 块或传入 `--require-blackboard` 时执行完整黑板块校验并投影；缺少该块且未要求时跳过投影，输出 `[skipped] blackboard (not configured)` 并在状态中写 `"blackboard": {"skipped": true}`。
+  - 投影器先预渲染 outreach/blackboard/state 字节与 hash，再用共享独占备份（`atomic_exclusive_backup`，同秒冲突追加 `-1`/`-2` 且绝不覆盖）创建备份，随后原子写入各输出，最后写入 `diy/projections.json` 作为提交点；在输出写入后、状态写入前崩溃时，重跑 `sync` 会收敛（已写入输出报告 `changed=no`，状态补写并在当次成功运行中如实记录备份）。
   - `--codync-home` 解析后若位于公开仓库目录树内，`sync` 拒绝写入（exit 2）。
-  - `$CODYNC_HOME/diy/projections.json` 记录 `profile_sha256`、outreach 托管字段 hash 与文件 hash（含备份/前值 hash）、blackboard 文件 hash、每个 manifest 的 manifest/compiled hash。
-- `check` 细节：串联 outreach `--preflight`、每个 manifest 的 `bpc.manage validate`/`check-live`、`validate-profile`，并校验 `team_profile.json` 与三端投影（group_policy、team_bindings、bpc 编译/安装）的 hash/托管字段一致性。输出可读步骤摘要；退出码 `0` 全部通过，`1` 漂移/校验失败，`2` 不可判定（如缺少投影状态、宿主数据库/配置不可读）。输出与摘要不会泄露 token 或宿主机绝对路径（替换为 `[REDACTED]` / `$CODYNC_HOME` / `$REPO`）。
-- `doctor` 细节：通过 outreach `--preflight` 检查宿主连通性，只读检查 `codync.db` 的 `bots`/`entries`/`kv` 必要列，校验 profile 与 `projections.json` 的 profile/outreach/blackboard hash，逐个 manifest 运行 `bpc.manage validate` 并检查 `on_demand` 可读性/编译 hash 与安装状态，最后检查 `codync-outreach-deliver.timer`。尚未首次 `sync` 的新 manifest 报告为 `[untracked]`（不判失败），已记录 manifest 字节变化才是 `[FAIL]` 漂移。
+  - `$CODYNC_HOME/diy/projections.json` 记录 `profile_sha256`、outreach 托管字段 hash 与文件 hash（含备份/前值 hash）、blackboard 文件 hash（或 `{"skipped": true}`）、每个 manifest 的 manifest/compiled hash。
+- `check` 细节：串联 outreach `--preflight`、每个 manifest 的 `bpc.manage validate`/`check-live`、`validate-profile`，并校验 `team_profile.json` 与三端投影（group_policy、team_bindings、bpc 编译/安装）的 hash/托管字段一致性；支持 `--require-blackboard`；未配置 blackboard 时输出 `[skipped] blackboard (not configured)`，并兼容 `{"skipped": true}` 与 v0.5.0 的已配置状态形状。输出可读步骤摘要；退出码 `0` 全部通过，`1` 漂移/校验失败，`2` 不可判定（如缺少投影状态、宿主数据库/配置不可读）。输出与摘要不会泄露 token 或宿主机绝对路径（替换为 `[REDACTED]` / `$CODYNC_HOME` / `$REPO`）。
+- `doctor` 细节：通过 outreach `--preflight` 检查宿主连通性，只读检查 `codync.db` 的 `bots`/`entries`/`kv` 必要列，校验 profile 与 `projections.json` 的 profile/outreach/blackboard hash（未配置 blackboard 时输出相同 `[skipped] blackboard (not configured)` 且不要求该文件/状态），逐个 manifest 运行 `bpc.manage validate` 并检查 `on_demand` 可读性/编译 hash 与安装状态，最后检查 `codync-outreach-deliver.timer`。尚未首次 `sync` 的新 manifest 报告为 `[untracked]`（不判失败），已记录 manifest 字节变化才是 `[FAIL]` 漂移。
 - `init` 创建 `$CODYNC_HOME` 下的 profile/manifests/outreach/blackboard/bpc.manage/state 目录并写入示例 profile（0600）；`status` 展示投影状态摘要；`run` 透传参数给 `bpc.manage`；`rollback` 透传快照回滚；`gc` 清理旧 `snapshot-*.json`（拒绝在公开仓内执行）。
 - `check-live` 与 `apply` 默认校验所有 `deleted=0` 的活跃群聊镜像行与主 bot 配置一致（忽略宿主侧镜像字段）；脏镜像会阻止 `apply` 在发送任何 `updateBot` 前失败。
-- `--profile`、`--manifests-dir`、`--local-root`、`--builtin-root`、`--codync-home` 可用于 `sync`、`check`、`doctor`，`init` 也接受 `--profile`/`--manifests-dir`/`--codync-home`。
+- `--profile`、`--manifests-dir`、`--local-root`、`--builtin-root`、`--codync-home` 可用于 `sync`、`check`、`doctor`，`init` 也接受 `--profile`/`--manifests-dir`/`--codync-home`；`sync` 与 `check` 另接受 `--require-blackboard`。
 
 ## 旧接口兼容性
 
@@ -107,7 +111,8 @@ $CODYNC_HOME/
 - `blackboard` 不依赖宿主运行时，需要 Python 标准库与 Git；新增团队绑定加载器只读消费 `$CODYNC_HOME/blackboard/team_bindings.json`。
 - `bpc.manage` 的 `validate-profile`/`validate`/`build`/`install-on-demand` 与离线 `diff`（`--against`/`--left`/`--right`）只依赖 Python 3.12 标准库；`check-live`/`diff --live`/`apply`/`rollback` 只读访问 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`；`apply`/`rollback` 仅通过宿主本地 `updateBot` API 下发，编译产物硬上限 3800 字符。
 - 根入口 `codync-diy` 与共享 `core/` 只依赖 Python 3.12 标准库；路径解析使用 `os.path.realpath(..., strict=True)` 受控处理符号链接循环（兼容 Python 3.14 `Path.resolve()` 行为变化）；`sync`/`check`/`doctor`/`rollback` 的离线测试使用临时 `CODYNC_HOME`、临时 SQLite、模拟 HTTP 宿主，不触碰真实 Bot 配置、真实 `group_policy` 或凭据。
-- `pyproject.toml` 声明包名 `codync-diy` 0.5.0、Python `>=3.12`、零第三方依赖，并注册 `codync-diy = tools.cli:main` 入口。
+- `pyproject.toml` 声明包名 `codync-diy` 0.5.1、Python `>=3.12`、零第三方依赖，并注册 `codync-diy = tools.cli:main` 入口；wheel 以 package data 包含 `extensions/` 与 `schemas/`（排除 `__pycache__`/字节码）。
+- 共享 lens 输出/缺陷结构校验位于根 `core/protocol.py`（由 blackboard 兼容 facade 复用）；self-review 退出码 `2` 验证同时要求完整 schema、`exit_code=2`、`lens-self-review` 标记与持久化输出 SHA256。
 
 ## 目录导航
 

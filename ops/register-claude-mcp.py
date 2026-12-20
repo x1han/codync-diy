@@ -17,6 +17,13 @@ import stat
 import sys
 import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core.storage import atomic_exclusive_backup as _shared_atomic_exclusive_backup  # noqa: E402
 
 DEFAULT_CODYNC_PORT = "19222"
 MCP_SERVER_NAME = "codync_outreach"
@@ -94,56 +101,11 @@ def fail(message):
 
 def _create_backup(config_path, data, mode):
     """Atomically create a unique timestamped backup without overwriting one."""
-    parent = os.path.dirname(config_path) or "."
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    base = "%s.bak.%s" % (config_path, stamp)
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=".%s.bak." % os.path.basename(config_path),
-        suffix=".tmp",
-        dir=parent,
+    candidate = _shared_atomic_exclusive_backup(
+        Path(config_path), data, mode=mode, stamp=stamp
     )
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_path, mode)
-        counter = 0
-        while True:
-            candidate = base if counter == 0 else "%s-%d" % (base, counter)
-            try:
-                os.link(tmp_path, candidate)
-                return candidate
-            except FileExistsError:
-                counter += 1
-                continue
-            except OSError:
-                # File systems without hard links: exclusive create fallback.
-                try:
-                    out_fd = os.open(
-                        candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode
-                    )
-                except FileExistsError:
-                    counter += 1
-                    continue
-                try:
-                    with os.fdopen(out_fd, "wb") as handle:
-                        handle.write(data)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    os.chmod(candidate, mode)
-                except BaseException:
-                    try:
-                        os.unlink(candidate)
-                    except OSError:
-                        pass
-                    raise
-                return candidate
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+    return str(candidate)
 
 
 def main(argv=None):

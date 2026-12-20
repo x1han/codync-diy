@@ -88,12 +88,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also apply compiled instructions to live bots via host API",
     )
+    sync_parser.add_argument(
+        "--require-blackboard",
+        action="store_true",
+        help="require the team profile blackboard block and full blackboard validation",
+    )
 
     check_parser = sub.add_parser(
         "check",
         help="chain preflight, check-live, and projection hash consistency",
     )
     add_common_options(check_parser)
+    check_parser.add_argument(
+        "--require-blackboard",
+        action="store_true",
+        help="require the team profile blackboard block and full blackboard validation",
+    )
 
     status_parser = sub.add_parser(
         "status", help="show recorded projection state and manifest count"

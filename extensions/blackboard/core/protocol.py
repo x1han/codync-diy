@@ -28,6 +28,8 @@ format_brief = _SHARED.format_brief
 format_done_frame = _SHARED.format_done_frame
 envelope = _SHARED.envelope
 exit_code_for_status = _SHARED.exit_code_for_status
+validate_defect = _SHARED.validate_defect
+validate_lens_output = _SHARED.validate_lens_output
 has_lens_self_review_marker = _SHARED.has_lens_self_review_marker
 verify_lens_self_review_exit2 = _SHARED.verify_lens_self_review_exit2
 
@@ -45,6 +47,8 @@ __all__ = [
     "format_done_frame",
     "envelope",
     "exit_code_for_status",
+    "validate_defect",
+    "validate_lens_output",
     "has_lens_self_review_marker",
     "verify_lens_self_review_exit2",
 ]

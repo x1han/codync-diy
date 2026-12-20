@@ -162,6 +162,152 @@ jobs:
           set -euo pipefail
           bash extensions/outreach/tests/test-installer-migration.sh
 
+  install-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and verify contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip setuptools wheel
+          workdir="$(mktemp -d)"
+          echo "SMOKE_WORKDIR=$workdir" >> "$GITHUB_ENV"
+          mkdir -p "$workdir/dist"
+          python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir "$workdir/dist" .
+          python3 - "$workdir/dist"/*.whl <<'PY'
+          import sys
+          import zipfile
+
+          wheel = sys.argv[1]
+          names = set(zipfile.ZipFile(wheel).namelist())
+          required = [
+              "core/projection.py",
+              "tools/cli.py",
+              "extensions/__init__.py",
+              "schemas/__init__.py",
+              "extensions/bpc.manage/scripts/bpc_manage.py",
+              "extensions/bpc.manage/templates/roles/admin.md",
+              "extensions/bpc.manage/templates/roles/lead.md",
+              "extensions/bpc.manage/templates/roles/lens.md",
+              "extensions/bpc.manage/templates/roles/worker.md",
+              "extensions/outreach/codync-outreach-mcp.py",
+              "extensions/outreach/codync-outreach-deliver.py",
+              "extensions/outreach/codync-outreach-room.py",
+              "extensions/outreach/codync-outreach-state.py",
+              "extensions/outreach/codync-outreach-workorder.py",
+              "extensions/blackboard/core/board.py",
+              "extensions/blackboard/core/lenses.py",
+              "extensions/blackboard/core/protocol.py",
+              "extensions/blackboard/core/team_profile.py",
+              "extensions/blackboard/core/schemas/state.schema.json",
+              "extensions/blackboard/schema/artifact.schema.json",
+              "schemas/team-profile.schema.json",
+              "schemas/examples/team_profile.example.json",
+          ]
+          missing = [item for item in required if item not in names]
+          assert not missing, f"wheel missing files: {missing}"
+          bad = [
+              name
+              for name in names
+              if "__pycache__" in name or name.endswith((".pyc", ".pyo"))
+          ]
+          assert not bad, f"wheel contains bytecode: {bad[:10]}"
+          print(f"wheel contents ok ({len(names)} files)")
+          PY
+
+      - name: Install wheel outside checkout and smoke installed CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="$SMOKE_WORKDIR"
+          target="$workdir/target"
+          smoke="$workdir/workdir"
+          home="$workdir/codync-home"
+          mkdir -p "$target" "$smoke"
+          python3 -m pip install --no-deps --target "$target" "$workdir"/dist/*.whl
+          chmod +x "$target/bin/codync-diy"
+          export PYTHONPATH="$target"
+          cd "$smoke"
+          cli="$target/bin/codync-diy"
+          version="$("$cli" --version)"
+          test "$version" = "codync-diy 0.5.1"
+          "$cli" init --codync-home "$home"
+          test -f "$home/diy/team_profile.json"
+          "$cli" run --help >/dev/null
+          "$cli" run validate-profile --profile "$home/diy/team_profile.json"
+          cat > "$smoke/manifest.json" <<'JSON'
+          {
+            "schema": "bpc.manage/v1",
+            "id": "example-worker-code",
+            "company": "example-org",
+            "role": "member",
+            "includes": ["builtin:templates/roles/worker.md"],
+            "on_demand": [],
+            "overrides": [],
+            "deploy": {"target": "example-worker-code", "via": "updateBot"}
+          }
+          JSON
+          "$cli" run validate --profile "$home/diy/team_profile.json" \
+            --manifest "$smoke/manifest.json" --local-root "$smoke"
+          python3 - "$target" <<'PY'
+          import sys
+          from importlib import resources
+
+          from core import projection
+
+          target = sys.argv[1]
+          for name in ("admin", "lead", "lens", "worker"):
+              resource = resources.files("extensions").joinpath(
+                  "bpc.manage", "templates", "roles", f"{name}.md"
+              )
+              assert resource.is_file(), f"missing packaged template: {name}"
+          with projection.package_root_path() as root:
+              assert str(root).startswith(target), (str(root), target)
+              template = (
+                  root / "extensions" / "bpc.manage" / "templates"
+                  / "roles" / "worker.md"
+              )
+              assert template.is_file()
+          print("installed package resources ok")
+          PY
+          PYTHONPATH="$target/extensions/blackboard" python3 - <<'PY'
+          import core.protocol as provider
+          from core.lenses import validate_lens_output
+
+          assert provider.__file__.replace("\\", "/").endswith(
+              "extensions/blackboard/core/protocol.py"
+          )
+          validate_lens_output(
+              {
+                  "role_id": "lens-1",
+                  "exit_code": 0,
+                  "defects": [],
+                  "patch_diff": "",
+                  "session_id": "sess-lens-1",
+              }
+          )
+          print("installed blackboard facades ok")
+          PY
+
+  mutation-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run core mutation harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/mutation-core.py
+
   mutation-blackboard:
     runs-on: ubuntu-latest
     steps:

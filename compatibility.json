@@ -55,12 +55,12 @@
     }
   },
   "root": {
-    "version": "0.5.0",
+    "version": "0.5.1",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "requirements": [
       "Python 3.12 (stdlib only; no third-party runtime dependencies)",
-      "Run from the repository checkout (./codync-diy) or symlink the root executable to PATH; wrapper forwards to ops/codync-diy.py and tools/cli.py; pyproject.toml registers codync-diy = tools.cli:main",
+      "Run from the repository checkout (./codync-diy), symlink the root executable to PATH, or pip install . for the self-contained wheel (packages extensions/ and schemas/ assets); wrapper forwards to ops/codync-diy.py and tools/cli.py; pyproject.toml registers codync-diy = tools.cli:main",
       "Shares repository-root core/ (profile validator, storage/path safety, host read-only access, protocol helpers, projection) with blackboard and bpc.manage",
       "Consumes the shared team_profile.json and invokes outreach/bpc.manage as subprocesses for extension commands; sync/check/doctor/init/status/run/rollback/gc are exposed by the unified CLI",
       "sync writes projections under $CODYNC_HOME (outreach/group_policy.json, blackboard/team_bindings.json, diy/projections.json) and read-only on_demand documents; check chains outreach --preflight, bpc.manage check-live, and hash consistency checks; doctor reports unsynced manifests as untracked rather than drift",

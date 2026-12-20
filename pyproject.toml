@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codync-diy"
-version = "0.5.0"
+version = "0.5.1"
 description = "Codync DIY unified product: shared core, projection CLI, outreach, blackboard, and bpc.manage"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -16,5 +16,13 @@ authors = [{ name = "x1han" }]
 codync-diy = "tools.cli:main"
 
 [tool.setuptools]
-packages = ["core", "tools"]
+packages = ["core", "tools", "extensions", "schemas"]
 include-package-data = true
+
+[tool.setuptools.package-data]
+extensions = ["**/*"]
+schemas = ["**/*"]
+
+[tool.setuptools.exclude-package-data]
+extensions = ["__pycache__/*", "**/__pycache__/*", "**/*.pyc", "**/*.pyo"]
+schemas = ["__pycache__/*", "**/__pycache__/*", "**/*.pyc", "**/*.pyo"]

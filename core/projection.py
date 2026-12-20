@@ -1,34 +1,41 @@
-"""Shared profile -> three-end atomic projection, check, doctor, and maintenance.
+"""Shared profile -> locked, crash-recoverable projection, check, doctor, maintenance.
 
 Consumers: the root ``codync-diy`` CLI (``tools/cli.py``) and the legacy
 ``ops/codync-diy.py`` wrapper.  All projection writes go through the shared
 storage primitives; validation goes through ``core.profile``.
+
+Non-dry-run ``sync`` holds a per-``CODYNC_HOME`` exclusive file lock, renders
+the outreach, blackboard, and state bytes before touching any target, creates
+exclusive backups, atomically writes each projection output, and writes
+``diy/projections.json`` last as the commit point.  A crash before that commit
+may leave already-written outputs and/or best-effort backups on disk; rerunning
+``sync`` converges deterministically (already-new outputs report ``changed=no``)
+and records only backups created by the successful run in ``projections.json``.
 """
 
 from __future__ import annotations
 
-import argparse
-import errno
 import json
 import os
 import re
 import shutil
-import sqlite3
-import urllib.parse
 import subprocess
 import sys
-import tempfile
-import time
+from contextlib import contextmanager
+from importlib import resources
 from pathlib import Path
 
 from . import host as _host
 from .profile import ProfileValidationError, validate_team_profile
-from .storage import atomic_write_bytes as _shared_atomic_write_bytes
+from .storage import (
+    StorageLockTimeout,
+    atomic_exclusive_backup,
+    atomic_write_bytes as _shared_atomic_write_bytes,
+    file_lock,
+)
 
-VERSION = "0.5.0"
-REPO_ROOT = Path(__file__).resolve().parents[1]
-BPC_SCRIPT = REPO_ROOT / "extensions" / "bpc.manage" / "scripts" / "bpc_manage.py"
-OUTREACH_SCRIPT = REPO_ROOT / "extensions" / "outreach" / "codync-outreach-mcp.py"
+VERSION = "0.5.1"
+SYNC_LOCK_TIMEOUT = 30.0
 
 OUTREACH_DEFAULTS = {
     "briefing_mode": "dri",
@@ -41,6 +48,38 @@ PROJECTIONS_SCHEMA = "codync-diy/projections/v1"
 SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 BUNDLE_SHA_RE = re.compile(r"bundle_sha256=([0-9a-f]{64})")
 IDENTITY_RE = re.compile(r"^(?:admin|lead)$")
+
+
+def _filesystem_package_root() -> Path | None:
+    try:
+        root = resources.files("core")
+    except (ModuleNotFoundError, TypeError):
+        return None
+    if isinstance(root, Path):
+        return root.parent
+    return None
+
+
+PACKAGE_ROOT = _filesystem_package_root()
+
+
+@contextmanager
+def package_root_path():
+    """Yield a filesystem root holding core/, extensions/, and schemas/.
+
+    Filesystem checkouts/installs yield the real package root.  Archive (zip)
+    imports materialize the whole package root for the context lifetime so
+    extension scripts keep their sibling modules and templates.
+    """
+    try:
+        root = resources.files("core").parent
+    except (ModuleNotFoundError, TypeError) as error:
+        raise CliError(2, f"cannot locate packaged resources: {error}") from error
+    if isinstance(root, Path):
+        yield root
+        return
+    with resources.as_file(root) as extracted:
+        yield Path(extracted)
 
 
 class CliError(Exception):
@@ -90,9 +129,9 @@ def redact(text: str, codync_home: Path) -> str:
     home_text = str(codync_home)
     if home_text and home_text != "/":
         result = result.replace(home_text, "$CODYNC_HOME")
-    repo_text = str(REPO_ROOT)
-    if repo_text and repo_text != "/":
-        result = result.replace(repo_text, "$REPO")
+    package_text = str(PACKAGE_ROOT) if PACKAGE_ROOT is not None else ""
+    if package_text and package_text != "/":
+        result = result.replace(package_text, "$REPO")
     return result
 
 
@@ -101,45 +140,44 @@ def atomic_write_bytes(path: Path, data: bytes, mode: int) -> None:
 
 
 def backup_existing(path: Path, stamp: str | None = None) -> Path:
-    stamp = stamp or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    candidate = path.with_name(f"{path.name}.bak.{stamp}")
-    counter = 1
-    while candidate.exists():
-        candidate = path.with_name(f"{path.name}.bak.{stamp}-{counter}")
-        counter += 1
-    shutil.copy2(path, candidate)
-    return candidate
+    return atomic_exclusive_backup(path, path.read_bytes(), stamp=stamp)
 
 
 def run_bpc(args: list[str], codync_home: Path) -> tuple[int, str, str]:
     env = dict(os.environ)
     env["CODYNC_HOME"] = str(codync_home)
-    proc = subprocess.run(
-        [sys.executable, str(BPC_SCRIPT)] + args,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-    )
+    with package_root_path() as root:
+        script = root / "extensions" / "bpc.manage" / "scripts" / "bpc_manage.py"
+        proc = subprocess.run(
+            [sys.executable, str(script)] + args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
     return proc.returncode, proc.stdout, proc.stderr
 
 
 def run_outreach_preflight(codync_home: Path) -> tuple[int, str, str]:
     env = dict(os.environ)
     env["CODYNC_HOME"] = str(codync_home)
-    proc = subprocess.run(
-        [sys.executable, str(OUTREACH_SCRIPT), "--preflight"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-    )
+    with package_root_path() as root:
+        script = root / "extensions" / "outreach" / "codync-outreach-mcp.py"
+        proc = subprocess.run(
+            [sys.executable, str(script), "--preflight"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def load_profile(path: Path) -> tuple[dict, str]:
+def load_profile(
+    path: Path, *, require_blackboard: bool = False
+) -> tuple[dict, str]:
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -152,8 +190,11 @@ def load_profile(path: Path) -> tuple[dict, str]:
         raise CliError(1, f"team profile is not valid JSON: {error}")
     if not isinstance(data, dict):
         raise CliError(1, "team profile must be a JSON object")
+    effective = bool(require_blackboard) or ("blackboard" in data)
     try:
-        validate_team_profile(data, allow_runtime=False, require_blackboard=False)
+        validate_team_profile(
+            data, allow_runtime=False, require_blackboard=effective
+        )
     except ProfileValidationError as error:
         raise CliError(1, str(error)) from error
     return data, sha256_bytes(raw)
@@ -180,76 +221,7 @@ def load_manifests(manifests_dir: Path) -> list[tuple[Path, dict, str]]:
 
 def lookup_bot_cwd(codync_home: Path, target: str) -> tuple[str | None, Path | None]:
     """Read-only lookup of a live bot's config.cwd from the host database."""
-    db_path = codync_home / "codync.db"
-    if not db_path.is_file() or not target:
-        return None, None
-    try:
-        quoted = urllib.parse.quote(str(db_path), safe="/")
-        connection = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return None, None
-    try:
-        try:
-            rows = connection.execute(
-                "select id, deleted, config from bots"
-            ).fetchall()
-        except sqlite3.Error:
-            return None, None
-    finally:
-        connection.close()
-    parsed = []
-    for bot_id, deleted, config in rows:
-        if not isinstance(bot_id, str) or bot_id.startswith("thread-"):
-            continue
-        malformed = False
-        try:
-            cfg = json.loads(config) if config else {}
-            if not isinstance(cfg, dict):
-                cfg = {}
-                malformed = True
-        except (TypeError, ValueError):
-            cfg = {}
-            malformed = True
-        parsed.append(
-            {
-                "id": bot_id,
-                "deleted": bool(deleted),
-                "config": cfg,
-                "malformed": malformed,
-            }
-        )
-
-    def usable(row):
-        config = row["config"]
-        return not (
-            row["deleted"]
-            or row["malformed"]
-            or config.get("kind") == "group"
-            or config.get("hidden")
-        )
-
-    wanted = target.strip().lower()
-    rows = [row for row in parsed if usable(row)]
-    matches = [row for row in rows if row["id"].lower() == wanted]
-    if not matches:
-        by_name = []
-        for row in rows:
-            name = row["config"].get("name")
-            if isinstance(name, str) and name.lower() == wanted:
-                by_name.append(row)
-        matches = by_name
-    if not matches:
-        for row in rows:
-            name = row["config"].get("name")
-            if isinstance(name, str) and wanted in name.lower().split():
-                matches.append(row)
-    if len(matches) != 1:
-        return None, None
-    row = matches[0]
-    cwd = row["config"].get("cwd")
-    if isinstance(cwd, str) and cwd.strip():
-        return row["id"], Path(cwd)
-    return row["id"], None
+    return _host.lookup_bot_cwd(codync_home, target)
 
 
 def resolve_install_root(
@@ -457,8 +429,10 @@ def parse_json_object(path: Path, label: str, missing_code: int = 1):
 
 
 def ensure_home_outside_repo(codync_home: Path) -> None:
+    if PACKAGE_ROOT is None:
+        return
     home_real = Path(os.path.realpath(str(codync_home)))
-    repo_real = Path(os.path.realpath(str(REPO_ROOT)))
+    repo_real = Path(os.path.realpath(str(PACKAGE_ROOT)))
     try:
         home_real.relative_to(repo_real)
     except ValueError:
@@ -472,6 +446,20 @@ def ensure_home_outside_repo(codync_home: Path) -> None:
 def command_sync(args) -> int:
     codync_home = resolve_codync_home(args.codync_home)
     ensure_home_outside_repo(codync_home)
+    if getattr(args, "dry_run", False):
+        return _command_sync_locked(args, codync_home)
+    resolved_home = Path(os.path.realpath(str(codync_home)))
+    lock_path = resolved_home / ".sync.lock"
+    try:
+        with file_lock(lock_path, timeout=SYNC_LOCK_TIMEOUT, name="codync sync"):
+            return _command_sync_locked(args, codync_home)
+    except StorageLockTimeout as error:
+        raise CliError(
+            2, redact(f"cannot acquire sync lock: {error}", codync_home)
+        ) from error
+
+
+def _command_sync_locked(args, codync_home: Path) -> int:
     profile_path = (
         Path(args.profile)
         if args.profile
@@ -484,6 +472,8 @@ def command_sync(args) -> int:
     )
     local_root = Path(args.local_root) if args.local_root else None
     builtin_root = Path(args.builtin_root) if args.builtin_root else None
+    dry_run = bool(getattr(args, "dry_run", False))
+    require_blackboard = bool(getattr(args, "require_blackboard", False))
 
     # 1. Profile validation through bpc.manage (same schema authority).
     code, out, err = run_bpc(
@@ -495,7 +485,10 @@ def command_sync(args) -> int:
         if detail:
             print(detail, file=sys.stderr)
         return code
-    profile, profile_sha = load_profile(profile_path)
+    profile, profile_sha = load_profile(
+        profile_path, require_blackboard=require_blackboard
+    )
+    blackboard_configured = "blackboard" in profile
     manifest_entries = load_manifests(manifests_dir)
 
     # 2. Drive bpc.manage compile / read-only on_demand install per manifest.
@@ -510,7 +503,7 @@ def command_sync(args) -> int:
             builtin_root,
         )
         install_args = ["install-on-demand"] + base
-        if args.dry_run:
+        if dry_run:
             install_args.append("--dry-run")
         code, out, err = run_bpc(install_args, codync_home)
         if code != 0:
@@ -528,7 +521,7 @@ def command_sync(args) -> int:
             match = re.search(r"installed=(\d+)", line)
             if match and line.startswith("install-on-demand: ok"):
                 installed = int(match.group(1))
-        if args.dry_run:
+        if dry_run:
             print(
                 f"  [dry-run] bpc.manage: manifest={manifest_path.name} "
                 f"would_install={installed}"
@@ -553,7 +546,7 @@ def command_sync(args) -> int:
                 file=sys.stderr,
             )
             return 2
-        if args.apply:
+        if getattr(args, "apply", False):
             code, out, err = run_bpc(
                 ["apply"] + base + ["--codync-home", str(codync_home)],
                 codync_home,
@@ -578,7 +571,7 @@ def command_sync(args) -> int:
             + (f" installed_on_demand={installed}" if installed else "")
         )
 
-    # 3. Project outreach group_policy.json.
+    # 3. Pre-render outreach group_policy.json bytes/hashes.
     managed = expected_outreach_managed(profile)
     outreach_path = codync_home / "outreach" / "group_policy.json"
     existing_doc = None
@@ -595,60 +588,60 @@ def command_sync(args) -> int:
     outreach_file_sha = sha256_bytes(new_bytes)
     outreach_changed = old_bytes is None or old_bytes != new_bytes
     old_file_sha = sha256_bytes(old_bytes) if old_bytes is not None else None
-    backup_name = None
-    if args.dry_run:
+
+    # 4. Pre-render blackboard team bindings bytes/hashes when configured.
+    blackboard_path = codync_home / "blackboard" / "team_bindings.json"
+    blackboard_bytes = None
+    blackboard_sha = None
+    bb_old_bytes = None
+    bb_old_sha = None
+    bb_changed = False
+    if blackboard_configured:
+        blackboard_doc = build_blackboard_doc(profile, profile_sha)
+        blackboard_bytes = pretty_json_bytes(blackboard_doc)
+        blackboard_sha = sha256_bytes(blackboard_bytes)
+        if blackboard_path.exists():
+            try:
+                bb_old_bytes = blackboard_path.read_bytes()
+            except OSError as error:
+                raise CliError(2, f"cannot read existing blackboard bindings: {error}")
+            bb_old_sha = sha256_bytes(bb_old_bytes)
+        bb_changed = bb_old_bytes is None or bb_old_bytes != blackboard_bytes
+
+    if dry_run:
         print(
             f"  [dry-run] outreach: path=outreach/group_policy.json "
             f"changed={'yes' if outreach_changed else 'no'} "
             f"file_sha256={outreach_file_sha} managed_sha256={managed_sha}"
         )
-    else:
-        if outreach_changed and old_bytes is not None:
-            backup = backup_existing(outreach_path)
-            backup_name = backup.name
-        if outreach_changed:
-            atomic_write_bytes(outreach_path, new_bytes, 0o644)
-        print(
-            f"  [ok] outreach: path=outreach/group_policy.json "
-            f"changed={'yes' if outreach_changed else 'no'} "
-            f"file_sha256={outreach_file_sha} managed_sha256={managed_sha}"
-            + (f" backup={backup_name}" if backup_name else "")
-        )
-
-    # 4. Project blackboard team bindings.
-    blackboard_doc = build_blackboard_doc(profile, profile_sha)
-    blackboard_bytes = pretty_json_bytes(blackboard_doc)
-    blackboard_sha = sha256_bytes(blackboard_bytes)
-    blackboard_path = codync_home / "blackboard" / "team_bindings.json"
-    bb_old_bytes = None
-    if blackboard_path.exists():
-        try:
-            bb_old_bytes = blackboard_path.read_bytes()
-        except OSError as error:
-            raise CliError(2, f"cannot read existing blackboard bindings: {error}")
-    bb_changed = bb_old_bytes is None or bb_old_bytes != blackboard_bytes
-    bb_backup = None
-    if args.dry_run:
-        print(
-            f"  [dry-run] blackboard: path=blackboard/team_bindings.json "
-            f"changed={'yes' if bb_changed else 'no'} file_sha256={blackboard_sha}"
-        )
-    else:
-        if bb_changed and bb_old_bytes is not None:
-            bb_backup = backup_existing(blackboard_path).name
-        if bb_changed:
-            atomic_write_bytes(blackboard_path, blackboard_bytes, 0o644)
-        print(
-            f"  [ok] blackboard: path=blackboard/team_bindings.json "
-            f"changed={'yes' if bb_changed else 'no'} file_sha256={blackboard_sha}"
-            + (f" backup={bb_backup}" if bb_backup else "")
-        )
-
-    if args.dry_run:
+        if blackboard_configured:
+            print(
+                f"  [dry-run] blackboard: path=blackboard/team_bindings.json "
+                f"changed={'yes' if bb_changed else 'no'} file_sha256={blackboard_sha}"
+            )
+        else:
+            print("  [skipped] blackboard (not configured)")
         print("codync-diy sync: dry-run (no files written)")
         return 0
 
-    # 5. Record projection state.
+    # 5. Create exclusive backups, pre-render state, then write outputs with
+    # diy/projections.json last as the commit point.
+    backup_name = None
+    if outreach_changed and old_bytes is not None:
+        backup_name = backup_existing(outreach_path).name
+    bb_backup = None
+    if blackboard_configured and bb_changed and bb_old_bytes is not None:
+        bb_backup = backup_existing(blackboard_path).name
+
+    if blackboard_configured:
+        blackboard_state = {
+            "path": "blackboard/team_bindings.json",
+            "file_sha256": blackboard_sha,
+            "previous_file_sha256": bb_old_sha,
+            "backup": bb_backup,
+        }
+    else:
+        blackboard_state = {"skipped": True}
     state = {
         "schema": PROJECTIONS_SCHEMA,
         "profile_sha256": profile_sha,
@@ -660,18 +653,31 @@ def command_sync(args) -> int:
             "previous_file_sha256": old_file_sha,
             "backup": backup_name,
         },
-        "blackboard": {
-            "path": "blackboard/team_bindings.json",
-            "file_sha256": blackboard_sha,
-            "previous_file_sha256": (
-                sha256_bytes(bb_old_bytes) if bb_old_bytes is not None else None
-            ),
-            "backup": bb_backup,
-        },
+        "blackboard": blackboard_state,
         "manifests": manifest_state,
     }
     state_path = codync_home / "diy" / "projections.json"
-    atomic_write_bytes(state_path, pretty_json_bytes(state), 0o600)
+    state_bytes = pretty_json_bytes(state)
+
+    if outreach_changed:
+        atomic_write_bytes(outreach_path, new_bytes, 0o644)
+    print(
+        f"  [ok] outreach: path=outreach/group_policy.json "
+        f"changed={'yes' if outreach_changed else 'no'} "
+        f"file_sha256={outreach_file_sha} managed_sha256={managed_sha}"
+        + (f" backup={backup_name}" if backup_name else "")
+    )
+    if blackboard_configured:
+        if bb_changed:
+            atomic_write_bytes(blackboard_path, blackboard_bytes, 0o644)
+        print(
+            f"  [ok] blackboard: path=blackboard/team_bindings.json "
+            f"changed={'yes' if bb_changed else 'no'} file_sha256={blackboard_sha}"
+            + (f" backup={bb_backup}" if bb_backup else "")
+        )
+    else:
+        print("  [skipped] blackboard (not configured)")
+    atomic_write_bytes(state_path, state_bytes, 0o600)
     print(
         f"  [ok] state: path=diy/projections.json "
         f"profile_sha256={profile_sha}"
@@ -720,7 +726,10 @@ def command_check(args) -> int:
     )
     if profile_code == 0:
         try:
-            profile, profile_sha = load_profile(profile_path)
+            profile, profile_sha = load_profile(
+                profile_path,
+                require_blackboard=bool(getattr(args, "require_blackboard", False)),
+            )
             record(0, "profile", f"valid sha256={profile_sha}")
         except CliError as error:
             record(error.code, "profile", redact(error.message, codync_home))
@@ -807,41 +816,44 @@ def command_check(args) -> int:
         except CliError as error:
             record(error.code, "outreach-hash", redact(error.message, codync_home))
 
-    # 5. Blackboard projection hash consistency.
-    if profile is not None and profile_sha is not None and state is not None:
-        blackboard_state = state.get("blackboard")
-        blackboard_path = codync_home / "blackboard" / "team_bindings.json"
-        try:
-            expected_doc = build_blackboard_doc(profile, profile_sha)
-            expected_bytes = pretty_json_bytes(expected_doc)
-            expected_sha = sha256_bytes(expected_bytes)
+    # 5. Blackboard projection hash consistency (or explicit skip).
+    if profile is not None:
+        if "blackboard" not in profile:
+            lines.append("[skipped] blackboard (not configured)")
+        elif profile_sha is not None and state is not None:
+            blackboard_state = state.get("blackboard")
+            blackboard_path = codync_home / "blackboard" / "team_bindings.json"
             try:
-                actual_raw = blackboard_path.read_bytes()
-            except FileNotFoundError:
-                raise CliError(1, "blackboard team_bindings.json not found")
-            except OSError as error:
-                raise CliError(2, f"cannot read blackboard bindings: {error}")
-            actual_sha = sha256_bytes(actual_raw)
-            recorded = (
-                blackboard_state.get("file_sha256")
-                if isinstance(blackboard_state, dict)
-                else None
-            )
-            if actual_sha == expected_sha == recorded:
-                record(
-                    0,
-                    "blackboard-hash",
-                    f"team_bindings.json matches sha256={actual_sha}",
+                expected_doc = build_blackboard_doc(profile, profile_sha)
+                expected_bytes = pretty_json_bytes(expected_doc)
+                expected_sha = sha256_bytes(expected_bytes)
+                try:
+                    actual_raw = blackboard_path.read_bytes()
+                except FileNotFoundError:
+                    raise CliError(1, "blackboard team_bindings.json not found")
+                except OSError as error:
+                    raise CliError(2, f"cannot read blackboard bindings: {error}")
+                actual_sha = sha256_bytes(actual_raw)
+                recorded = (
+                    blackboard_state.get("file_sha256")
+                    if isinstance(blackboard_state, dict)
+                    else None
                 )
-            else:
-                record(
-                    1,
-                    "blackboard-hash",
-                    f"drift file_sha256={actual_sha} expected={expected_sha} "
-                    f"state={recorded}",
-                )
-        except CliError as error:
-            record(error.code, "blackboard-hash", redact(error.message, codync_home))
+                if actual_sha == expected_sha == recorded:
+                    record(
+                        0,
+                        "blackboard-hash",
+                        f"team_bindings.json matches sha256={actual_sha}",
+                    )
+                else:
+                    record(
+                        1,
+                        "blackboard-hash",
+                        f"drift file_sha256={actual_sha} expected={expected_sha} "
+                        f"state={recorded}",
+                    )
+            except CliError as error:
+                record(error.code, "blackboard-hash", redact(error.message, codync_home))
 
     # 6. Per-manifest bpc.manage validate + check-live + recorded hashes.
     try:
@@ -957,38 +969,11 @@ def command_check(args) -> int:
 # --- doctor / lifecycle helpers ---------------------------------------------
 
 
-REQUIRED_DB_COLUMNS = {
-    "bots": ("id", "deleted", "config"),
-    "entries": ("seq", "bot_id", "kind", "turn", "created_at", "data"),
-    "kv": ("k", "v"),
-}
+REQUIRED_DB_COLUMNS = _host.REQUIRED_DB_COLUMNS
 
 
 def _check_db_schema(db_path: Path) -> tuple[int, str]:
-    if not db_path.is_file():
-        return 2, f"host database not found: {db_path}"
-    try:
-        quoted = urllib.parse.quote(str(db_path), safe="/")
-        connection = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True)
-    except sqlite3.Error as error:
-        return 2, f"cannot open host database read-only: {error}"
-    try:
-        for table, columns in REQUIRED_DB_COLUMNS.items():
-            try:
-                names = [
-                    row[1]
-                    for row in connection.execute(f"pragma table_info({table})")
-                ]
-            except sqlite3.Error as error:
-                return 1, f"cannot inspect table {table}: {error}"
-            if not names:
-                return 1, f"table {table} is missing"
-            missing = [column for column in columns if column not in names]
-            if missing:
-                return 1, f"table {table} is missing columns: {', '.join(missing)}"
-        return 0, "required tables and columns present"
-    finally:
-        connection.close()
+    return _host.check_db_schema(db_path, REQUIRED_DB_COLUMNS)
 
 
 def _timer_check() -> tuple[int, str]:
@@ -1144,40 +1129,43 @@ def command_doctor(args) -> int:
         except CliError as error:
             record(error.code, "outreach-hash", redact(error.message, codync_home))
 
-    if profile is not None and profile_sha is not None and state is not None:
-        blackboard_state = state.get("blackboard")
-        blackboard_path = codync_home / "blackboard" / "team_bindings.json"
-        try:
-            expected_bytes = pretty_json_bytes(
-                build_blackboard_doc(profile, profile_sha)
-            )
-            expected_sha = sha256_bytes(expected_bytes)
+    if profile is not None:
+        if "blackboard" not in profile:
+            lines.append("[skipped] blackboard (not configured)")
+        elif profile_sha is not None and state is not None:
+            blackboard_state = state.get("blackboard")
+            blackboard_path = codync_home / "blackboard" / "team_bindings.json"
             try:
-                actual_raw = blackboard_path.read_bytes()
-            except FileNotFoundError:
-                raise CliError(1, "blackboard team_bindings.json not found")
-            except OSError as error:
-                raise CliError(2, f"cannot read blackboard bindings: {error}")
-            actual_sha = sha256_bytes(actual_raw)
-            recorded = (
-                blackboard_state.get("file_sha256")
-                if isinstance(blackboard_state, dict)
-                else None
-            )
-            if actual_sha == expected_sha == recorded:
-                record(
-                    0,
-                    "blackboard-hash",
-                    f"team_bindings.json matches sha256={actual_sha}",
+                expected_bytes = pretty_json_bytes(
+                    build_blackboard_doc(profile, profile_sha)
                 )
-            else:
-                record(
-                    1,
-                    "blackboard-hash",
-                    f"drift file_sha256={actual_sha} expected={expected_sha} state={recorded}",
+                expected_sha = sha256_bytes(expected_bytes)
+                try:
+                    actual_raw = blackboard_path.read_bytes()
+                except FileNotFoundError:
+                    raise CliError(1, "blackboard team_bindings.json not found")
+                except OSError as error:
+                    raise CliError(2, f"cannot read blackboard bindings: {error}")
+                actual_sha = sha256_bytes(actual_raw)
+                recorded = (
+                    blackboard_state.get("file_sha256")
+                    if isinstance(blackboard_state, dict)
+                    else None
                 )
-        except CliError as error:
-            record(error.code, "blackboard-hash", redact(error.message, codync_home))
+                if actual_sha == expected_sha == recorded:
+                    record(
+                        0,
+                        "blackboard-hash",
+                        f"team_bindings.json matches sha256={actual_sha}",
+                    )
+                else:
+                    record(
+                        1,
+                        "blackboard-hash",
+                        f"drift file_sha256={actual_sha} expected={expected_sha} state={recorded}",
+                    )
+            except CliError as error:
+                record(error.code, "blackboard-hash", redact(error.message, codync_home))
 
     # 4. Manifests, on-demand docs, compiled drift, untracked vs drift.
     try:
@@ -1308,10 +1296,11 @@ def command_init(args) -> int:
         directory.mkdir(parents=True, exist_ok=True)
     created_profile = False
     if not profile_path.exists():
-        example = (
-            REPO_ROOT / "schemas" / "examples" / "team_profile.example.json"
-        )
-        data = example.read_bytes()
+        with package_root_path() as root:
+            example = (
+                root / "schemas" / "examples" / "team_profile.example.json"
+            )
+            data = example.read_bytes()
         atomic_write_bytes(profile_path, data, 0o600)
         created_profile = True
     print(
@@ -1338,12 +1327,17 @@ def command_status(args) -> int:
     count = len(manifests) if isinstance(manifests, dict) else 0
     print("codync-diy status:")
     print(f"  profile_sha256={state.get('profile_sha256')}")
+    outreach_state = state.get("outreach")
     print(
-        f"  outreach={((state.get('outreach') or {}).get('file_sha256'))}"
+        f"  outreach={outreach_state.get('file_sha256') if isinstance(outreach_state, dict) else None}"
     )
-    print(
-        f"  blackboard={((state.get('blackboard') or {}).get('file_sha256'))}"
-    )
+    blackboard_state = state.get("blackboard")
+    if isinstance(blackboard_state, dict) and blackboard_state.get("skipped"):
+        print("  blackboard=skipped")
+    else:
+        print(
+            f"  blackboard={blackboard_state.get('file_sha256') if isinstance(blackboard_state, dict) else None}"
+        )
     print(f"  manifests={count}")
     return 0
 
@@ -1381,14 +1375,16 @@ def command_run(args) -> int:
     if not bpc_args:
         print("codync-diy run: error: missing bpc.manage arguments", file=sys.stderr)
         return 2
-    proc = subprocess.run(
-        [sys.executable, str(BPC_SCRIPT)] + bpc_args,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-    )
+    with package_root_path() as root:
+        script = root / "extensions" / "bpc.manage" / "scripts" / "bpc_manage.py"
+        proc = subprocess.run(
+            [sys.executable, str(script)] + bpc_args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
     if proc.stdout:
         sys.stdout.write(redact(proc.stdout, codync_home))
     if proc.stderr:
@@ -1403,22 +1399,27 @@ def command_gc(args) -> int:
         if args.state_dir
         else codync_home / "bpc.manage" / "state"
     )
-    repo_real = Path(os.path.realpath(str(REPO_ROOT)))
+    repo_real = (
+        Path(os.path.realpath(str(PACKAGE_ROOT)))
+        if PACKAGE_ROOT is not None
+        else None
+    )
     try:
         state_real = Path(os.path.realpath(str(state_dir), strict=True))
     except (RuntimeError, OSError) as error:
         print(f"codync-diy gc: error: cannot resolve state dir: {error}", file=sys.stderr)
         return 2
-    try:
-        state_real.relative_to(repo_real)
-    except ValueError:
-        pass
-    else:
-        print(
-            "codync-diy gc: error: refusing to gc inside the public repository",
-            file=sys.stderr,
-        )
-        return 2
+    if repo_real is not None:
+        try:
+            state_real.relative_to(repo_real)
+        except ValueError:
+            pass
+        else:
+            print(
+                "codync-diy gc: error: refusing to gc inside the public repository",
+                file=sys.stderr,
+            )
+            return 2
     keep = max(0, int(args.keep))
     snapshots = sorted(
         state_real.glob("snapshot-*.json"), key=lambda path: path.name
