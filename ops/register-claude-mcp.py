@@ -13,7 +13,6 @@ Standard library only.
 import argparse
 import json
 import os
-import shutil
 import stat
 import sys
 import tempfile
@@ -91,6 +90,60 @@ def build_parser():
 def fail(message):
     eprint("error: %s" % message)
     return 1
+
+
+def _create_backup(config_path, data, mode):
+    """Atomically create a unique timestamped backup without overwriting one."""
+    parent = os.path.dirname(config_path) or "."
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    base = "%s.bak.%s" % (config_path, stamp)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".%s.bak." % os.path.basename(config_path),
+        suffix=".tmp",
+        dir=parent,
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        counter = 0
+        while True:
+            candidate = base if counter == 0 else "%s-%d" % (base, counter)
+            try:
+                os.link(tmp_path, candidate)
+                return candidate
+            except FileExistsError:
+                counter += 1
+                continue
+            except OSError:
+                # File systems without hard links: exclusive create fallback.
+                try:
+                    out_fd = os.open(
+                        candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode
+                    )
+                except FileExistsError:
+                    counter += 1
+                    continue
+                try:
+                    with os.fdopen(out_fd, "wb") as handle:
+                        handle.write(data)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.chmod(candidate, mode)
+                except BaseException:
+                    try:
+                        os.unlink(candidate)
+                    except OSError:
+                        pass
+                    raise
+                return candidate
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def main(argv=None):
@@ -190,21 +243,19 @@ def main(argv=None):
         print("unchanged: %s" % config_path)
         return 0
 
-    backup_path = None
-    if existed:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        backup_path = "%s.bak.%s" % (config_path, stamp)
-        try:
-            shutil.copy2(config_path, backup_path)
-        except OSError as exc:
-            return fail("cannot create backup %s: %s" % (backup_path, exc))
-        if not os.path.isfile(backup_path):
-            return fail("backup %s was not created" % backup_path)
-
     if existed:
         mode = stat.S_IMODE(os.stat(config_path).st_mode)
     else:
         mode = 0o600
+
+    backup_path = None
+    if existed:
+        try:
+            backup_path = _create_backup(config_path, existing_bytes, mode)
+        except OSError as exc:
+            return fail("cannot create backup for %s: %s" % (config_path, exc))
+        if not os.path.isfile(backup_path):
+            return fail("backup %s was not created" % backup_path)
 
     parent = os.path.dirname(config_path) or "."
     tmp_path = None

@@ -2,6 +2,29 @@
 
 All notable changes to agent-blackboard are documented here.
 
+## [v0.5.0] - 2026-12-20
+
+### Changed
+
+- Extracted shared `core/` primitives to repository root: `core/profile.py`
+  (canonical team-profile validator), `core/storage.py` (atomic write,
+  Py3.14-safe symlink-loop resolution, file locks), and `core/protocol.py`
+  (exit codes, briefs, self-review marker verification). Blackboard
+  `core/team_profile.py`, `core/storage.py`, `core/protocol.py`, and
+  `core/brief.py` are now compatibility facades over those root modules.
+- Self-review bundle validation now requires both `exit_code == 2` and a
+  verified persisted `lens-self-review` marker output (path inside task dir,
+  sha256 match, JSON exit_code=2 with marker defect); forged exit-2 outputs are
+  rejected.
+- Terminal high-speed briefs include the spec title and 8-character commit SHA
+  when available, while preserving the exact legacy brief format when neither
+  is provided.
+
+### Tests
+
+- Added coverage for title/short-SHA terminal briefs and updated mutation
+  harness targets for the relocated shared modules.
+
 ## [v0.4.0] - 2026-12-19
 
 ### Added

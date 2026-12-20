@@ -1,6 +1,6 @@
 # bpc.manage Spec v1
 
-**Status: Spec v1 / compiler 0.2.0 implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。Schema 标识保持 `bpc.manage/v1`，本轮团队配置升级为加法式、向后兼容。
+**Status: Spec v1 / compiler 0.3.0 implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。Schema 标识保持 `bpc.manage/v1`，本轮团队配置升级为加法式、向后兼容。
 
 ## 1. 命名与范围
 

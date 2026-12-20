@@ -124,8 +124,11 @@ jobs:
           set -euo pipefail
           test -x codync-diy
           test -f ops/codync-diy.py
+          python3 -m py_compile core/profile.py core/host.py core/storage.py core/protocol.py core/projection.py tools/cli.py
           ./codync-diy --version
           ./codync-diy --help >/dev/null
+          python3 -m tools.cli --version
+          python3 -m tools.cli --help >/dev/null
 
       - name: Run root tests
         shell: bash

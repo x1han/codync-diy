@@ -5,7 +5,56 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
-## 0.4.0 — unreleased
+## 0.5.0 — 2026-12-20
+
+- Integrated shared `core/` extraction (no rewrite; zero behavior regression for
+  outreach, blackboard gate/control flows, and bpc.manage):
+  - `core/profile.py`: single canonical team-profile validator shared by
+    `blackboard`, `bpc.manage`, and root `codync-diy`; supports
+    `require_blackboard=True` (blackboard runtime) and `False`
+    (bpc/outreach-only profiles) while still fully validating a present
+    `blackboard` block, including surrogate rejection.
+  - `core/storage.py`: shared atomic write, `os.path.realpath(strict=True)`
+    path resolver (controlled symlink-loop failure on Python 3.14),
+    containment check, and bounded `flock`/`msvcrt` file lock.
+  - `core/host.py`: shared read-only host home/port/token/DB/API access and
+    active group mirror validation (`deleted=0` mirror rows checked against the
+    main bot record, ignoring host-side mirror fields).
+  - `core/protocol.py`: exit-code 0/1/2 helpers, backwards-compatible brief
+    formatter with optional spec title + short commit SHA, and verification of
+    the synthetic `lens-self-review` exit-2 marker (marker + persisted output
+    sha256 must match).
+  - `core/projection.py`, `tools/cli.py`, `pyproject.toml`: unified CLI
+    (`init`, `doctor`, `sync`, `check`, `status`, `run`, `rollback`, `gc`);
+    `ops/codync-diy.py` remains a compatibility wrapper. `doctor` reports new
+    manifests not yet in `projections.json` as `[untracked]` instead of drift;
+    recorded manifest byte changes remain `[FAIL]`.
+- `blackboard` 0.5.0:
+  - `core/team_profile.py`, `core/storage.py`, `core/protocol.py`, and
+    `core/brief.py` become compatibility facades over repository-root
+    `core/profile.py`, `core/storage.py`, and `core/protocol.py`.
+  - Review bundle validation for a self-review bot now requires both
+    `exit_code == 2` and the verified synthetic `lens-self-review` marker
+    output; forged exit-2 outputs are rejected.
+  - Terminal high-speed briefs include the spec title and short commit SHA.
+- `bpc.manage` 0.3.0:
+  - Uses shared root `core/profile.py`, `core/storage.py`, and `core/host.py`;
+    removed duplicate profile/validation/host helpers.
+  - `check-live` and `apply` validate all active (`deleted=0`) group mirror
+    rows against the main bot record by default; preflight drift blocks apply
+    before any `updateBot` request, post-write drift fails with the rollback
+    snapshot path, and success output reports `mirrors=N`.
+  - Path resolution and atomic writes use the shared Python 3.14-safe
+    implementations.
+- `ops/register-claude-mcp.py`: same-second-safe atomic backups (exclusive
+  link/create; never overwrites an existing `.bak.<timestamp>` backup).
+- Tests/docs: root suite covers shared core modules, protocol marker/brief,
+  Python 3.14 symlink-loop resolution, doctor untracked-vs-drift, lifecycle CLI
+  verbs, backup collision safety, and active group mirror checks; mutation
+  harnesses updated for relocated shared modules; `pyproject.toml` declares
+  `codync-diy` 0.5.0 with `codync-diy = tools.cli:main`.
+
+## 0.4.0 — 2026-12-20
 
 - Root integration (`codync-diy` executable + `ops/codync-diy.py`, version 0.3.0):
   - Added `codync-diy sync`: validates `team_profile.json` via

@@ -1,6 +1,6 @@
 # blackboard
 
-`blackboard` 是 codync-diy 的 L7 协作执行层扩展（0.4.0）：基于共享黑板与确定性门禁的 Agent 开发协作状态机。它用结构化工件、确定性门禁、独立复验和人类升级流程，把开发任务变成可验证的交付过程；0.4.0 起增加团队治理、任务控制、lens 审阅/直接补丁与可恢复的高速协作运行器。
+`blackboard` 是 codync-diy 的 L7 协作执行层扩展（0.5.0）：基于共享黑板与确定性门禁的 Agent 开发协作状态机。它用结构化工件、确定性门禁、独立复验和人类升级流程，把开发任务变成可验证的交付过程；0.4.0 起增加团队治理、任务控制、lens 审阅/直接补丁与可恢复的高速协作运行器。
 
 ## 适用范围（opt-in）
 
@@ -19,10 +19,10 @@
 
 - `core/`：状态机、校验、门禁执行器、协调器、团队 profile 校验、任务控制与高速协作执行器；规格见 `core/board-state-machine-spec.md`
 - `core/validation.py` / `core/board.py`：既有六状态机、`ARTIFACT_REVISED` 修订迁移、取消 fence 与控制面授权
-- `core/team_profile.py`：共享 `bpc.manage/v1` profile 的运行时规范化与严格校验（治理 admin/lead、workers、lenses、transport、标识符全局唯一、黑名单/JSON 重复键拒绝）；动作授权采用 commander-first：传入 `control` 时所有任务级 `LEAD_ACTIONS`（含 `terminal_brief`）统一硬校验 `actor_id == control["commander_id"]`，仅 admin 的紧急控制面动作 `force_cancel` / `emergency_supersede` 例外；未传 `control` 时 admin 在 lead 在场时仍不可执行 lead 动作。
+- `core/team_profile.py`：仓库根 `core/profile.py` 的兼容门面，提供共享 `bpc.manage/v1` profile 的运行时规范化与严格校验（治理 admin/lead、workers、lenses、transport、标识符全局唯一、黑名单/JSON 重复键拒绝）；动作授权采用 commander-first：传入 `control` 时所有任务级 `LEAD_ACTIONS`（含 `terminal_brief`）统一硬校验 `actor_id == control["commander_id"]`，仅 admin 的紧急控制面动作 `force_cancel` / `emergency_supersede` 例外；未传 `control` 时 admin 在 lead 在场时仍不可执行 lead 动作。
 - `core/task_control.py`：每任务 `collab/marker.json`、`control.json`、哈希链 `control-history.jsonl`；commander handoff、supersede、admin 授权的幂等 `cancel_task`、进程注册/清理、与黑板终态同步
-- `core/lenses.py`：lens 输出/缺陷/审阅包校验、确定性 patch 路径推导与边界/冻结检查、隔离沙箱并行审阅、direct patch 应用；运行期自审防护（lens `session_id != producer_session_id`、lens bot != artifact producer，复用已落盘输出时同样复核）；显式 `merge_patch_back`（clean worktree 检查 + `--ff-only`，绝不隐式 `reset --hard`）与 `gc_patch_branches`；`core/patch_maintenance.py` 提供 `merge-back`/`gc-branches` CLI
-- `core/collaboration.py`：`HighSpeedRunner` / `run_high_speed_task`；developer 反馈、lens 复验、直接补丁修订、按 phase 崩溃恢复、至多一次终态简报；`DONE` 结果附带 `final_artifact`（`artifact_id`/`commit_sha`/`branch`/`repo_root`），调用方显式开启 `auto_merge_back` + `merge_back_target` 时才自动 ff-only 合并回目标分支
+- `core/lenses.py`：lens 输出/缺陷/审阅包校验、确定性 patch 路径推导与边界/冻结检查、隔离沙箱并行审阅、direct patch 应用；运行期自审防护（lens `session_id != producer_session_id`、lens bot != artifact producer，复用已落盘输出时同样复核；审阅包中自审 bot 的 exit 2 必须携带并通过持久化输出 sha256 校验的合成 `lens-self-review` 标记）；显式 `merge_patch_back`（clean worktree 检查 + `--ff-only`，绝不隐式 `reset --hard`）与 `gc_patch_branches`；`core/patch_maintenance.py` 提供 `merge-back`/`gc-branches` CLI
+- `core/collaboration.py`：`HighSpeedRunner` / `run_high_speed_task`；developer 反馈、lens 复验、直接补丁修订、按 phase 崩溃恢复、至多一次终态简报（终态简报可带 spec 标题与短 commit SHA）；`DONE` 结果附带 `final_artifact`（`artifact_id`/`commit_sha`/`branch`/`repo_root`），调用方显式开启 `auto_merge_back` + `merge_back_target` 时才自动 ff-only 合并回目标分支
 - `schema/`：Spec / Artifact / Verdict 契约；共享 Team Profile Schema 位于仓库根 `schemas/team-profile.schema.json`；`core/schemas/`：State / History Event；`adapters/`：CLI 与通知适配器
 - `benchmarks/`：双仓对照基准工具；`profiles/`：部署侧协作文档（共享 profile 示例在根 `schemas/examples/`）
 - 运行测试：`python3 -m unittest discover -s extensions/blackboard/tests`

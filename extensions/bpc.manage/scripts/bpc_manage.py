@@ -36,7 +36,6 @@ from pathlib import Path
 SCHEMA_ID = "bpc.manage/v1"
 ROLE_KINDS = ("admin", "lead", "worker", "lens")
 MANIFEST_ROLES = ("admin", "lead", "worker", "lens", "member")
-GOVERNANCE_ROLES = ("admin", "lead", "member")
 MODE_NAMES = ("x-as-a-service", "collaboration", "facilitating")
 MIX_KEYS = ("x_as_a_service", "collaboration", "facilitating")
 DEFAULT_MIX = {"x_as_a_service": 80, "collaboration": 15, "facilitating": 5}
@@ -69,24 +68,39 @@ SCRIPT_PATH = Path(__file__).resolve()
 EXTENSION_ROOT = SCRIPT_PATH.parents[1]
 REPO_ROOT = SCRIPT_PATH.parents[3]
 
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core.profile import (
+    ProfileValidationError,
+    validate_team_profile as _shared_validate_team_profile,
+)
+from core.storage import (
+    StoragePathError,
+    atomic_write_bytes as _shared_atomic_write_bytes,
+    resolve_path_checked as _shared_resolve_path_checked,
+)
+from core.host import (
+    HostError,
+    HostMirrorDrift,
+    check_active_group_mirrors as _shared_check_active_group_mirrors,
+    connect_ro as _shared_connect_ro,
+    fetch_bot_config as _shared_fetch_bot_config,
+    get_port as _shared_get_port,
+    host_api as _shared_host_api,
+    load_bot_rows as _shared_load_bot_rows,
+    load_token as _shared_load_token,
+    readback_description as _shared_readback_description,
+    resolve_codync_home as _shared_resolve_codync_home,
+)
+
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,47}")
 SECTION_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 ADDRESS_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}(#[a-z0-9][a-z0-9-]{0,47})?")
 FRAGMENT_REF_RE = re.compile(
     r"(builtin|local):(?!.*\.\.)(?!.*//)[A-Za-z0-9][A-Za-z0-9._/-]*(#[a-z0-9][a-z0-9-]{0,47})?"
 )
-CAPABILITY_RE = re.compile(r"^(worker|lens):[a-z0-9][a-z0-9_-]{0,47}$")
 ON_DEMAND_SUBDIR = Path("bpc.manage") / "on_demand"
-OUTREACH_POLICY_FIELDS = (
-    "briefing_mode",
-    "chief",
-    "allow_cross_group_reach",
-    "brief_quota_without_boss",
-    "strict_workorder",
-    "brief_template",
-    "closing_hint_template",
-    "closing_nudge_template",
-)
 HARD_RED_LINES_SECTION = "hard-red-lines"
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 OPEN_SECTION_RE = re.compile(r"^<!--\s*bpc\.manage:section\s+(.*?)\s*-->$")
@@ -122,12 +136,11 @@ def sha256_text(text: str) -> str:
 
 
 def resolve_path_checked(path, label: str) -> Path:
-    """Resolve a path into a controlled failure instead of a raw traceback."""
-    candidate = Path(path)
+    """Resolve a path through the shared Py3.14-safe resolver."""
     try:
-        return candidate.resolve()
-    except (RuntimeError, OSError) as error:
-        raise BpcError(2, f"cannot resolve {label} path ({candidate}): {error}")
+        return _shared_resolve_path_checked(path, label)
+    except StoragePathError as error:
+        raise BpcError(2, str(error)) from error
 
 
 # --- JSON schema validation (stdlib only, matching schema/*.json) -----------
@@ -215,351 +228,24 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def check_capability(value, where: str) -> str:
-    if not isinstance(value, str) or not CAPABILITY_RE.fullmatch(value):
-        raise BpcError(
-            1,
-            f"{where}: must be a capability tag like worker:code or lens:verdict_only",
-        )
-    return value
-
-
-def validate_company_entry(obj, where: str) -> None:
-    company = check_dict(obj, where)
-    check_keys(company, {"id", "name", "description"}, ("id", "name"), where)
-    check_slug(company["id"], f"{where}.id")
-    check_string(company["name"], f"{where}.name", 1, 200)
-    if "description" in company:
-        check_string(company["description"], f"{where}.description", 1, 1000)
-
-
-def validate_role_entry(
-    entry,
-    where: str,
-    *,
-    require_governance: bool = False,
-    expected_governance: str | None = None,
-    known_companies: set[str] | None = None,
-) -> None:
-    check_dict(entry, where)
-    check_keys(
-        entry,
-        {
-            "name",
-            "title",
-            "identity_anchor",
-            "interaction_mode",
-            "notes",
-            "governance_role",
-            "capabilities",
-            "company",
-        },
-        ("name", "title", "identity_anchor"),
-        where,
-    )
-    check_string(entry["name"], f"{where}.name", 1, 120)
-    check_string(entry["title"], f"{where}.title", 1, 120)
-    check_string(entry["identity_anchor"], f"{where}.identity_anchor", 1, 1000)
-    if "interaction_mode" in entry:
-        validate_interaction_mode(entry["interaction_mode"], f"{where}.interaction_mode")
-    if "notes" in entry:
-        check_string(entry["notes"], f"{where}.notes", 1, 1000)
-    if "governance_role" in entry:
-        role = entry["governance_role"]
-        if role not in GOVERNANCE_ROLES:
-            raise BpcError(
-                1,
-                f"{where}.governance_role: must be one of {', '.join(GOVERNANCE_ROLES)}",
-            )
-        if expected_governance is not None and role != expected_governance:
-            raise BpcError(
-                1,
-                f"{where}.governance_role: must be '{expected_governance}' for this role slot",
-            )
-    elif require_governance:
-        raise BpcError(1, f"{where}: missing required field 'governance_role'")
-    if "capabilities" in entry:
-        capabilities = entry["capabilities"]
-        if not isinstance(capabilities, list) or len(capabilities) > 32:
-            raise BpcError(1, f"{where}.capabilities: must be an array of at most 32 tags")
-        seen = set()
-        for index, tag in enumerate(capabilities):
-            check_capability(tag, f"{where}.capabilities[{index}]")
-            if tag in seen:
-                raise BpcError(1, f"{where}.capabilities: duplicate tag {tag!r}")
-            seen.add(tag)
-    if "company" in entry:
-        check_slug(entry["company"], f"{where}.company")
-        if known_companies is not None and entry["company"] not in known_companies:
-            raise BpcError(
-                1,
-                f"{where}.company: unknown company id {entry['company']!r}",
-            )
-
-
-def validate_outreach_block(block, where: str) -> None:
-    check_dict(block, where)
-    check_keys(block, set(OUTREACH_POLICY_FIELDS), (), where)
-    for key in ("briefing_mode", "chief"):
-        if key in block:
-            value = block[key]
-            if not isinstance(value, str):
-                raise BpcError(1, f"{where}.{key}: expected string")
-            try:
-                value.encode("utf-8")
-            except UnicodeEncodeError:
-                raise BpcError(
-                    1,
-                    f"{where}.{key}: string contains an unpaired surrogate and is not valid UTF-8",
-                )
-            if key == "briefing_mode":
-                check_string(value, f"{where}.{key}", 1, 64)
-            else:
-                check_string(value, f"{where}.{key}", 0, 200)
-    for key in ("allow_cross_group_reach", "strict_workorder"):
-        if key in block and not isinstance(block[key], bool):
-            raise BpcError(1, f"{where}.{key}: expected boolean")
-    if "brief_quota_without_boss" in block:
-        value = block["brief_quota_without_boss"]
-        if not is_int(value) or not 0 <= value <= 1000:
-            raise BpcError(
-                1,
-                f"{where}.brief_quota_without_boss: must be an integer between 0 and 1000",
-            )
-    for key in ("brief_template", "closing_hint_template", "closing_nudge_template"):
-        if key in block:
-            check_string(block[key], f"{where}.{key}", 1, 4000)
-
-
-def _validate_bb_glob_list(value, where, *, allow_empty):
-    if not isinstance(value, list):
-        raise BpcError(1, f"{where}: must be an array")
-    if not allow_empty and len(value) < 1:
-        raise BpcError(1, f"{where}: must not be empty")
-    if len(value) > 128:
-        raise BpcError(1, f"{where}: must have at most 128 items")
-    seen = set()
-    for index, item in enumerate(value):
-        item_where = f"{where}[{index}]"
-        if not isinstance(item, str) or not item or len(item) > 500:
-            raise BpcError(1, f"{item_where}: must be a non-empty string")
-        if (
-            item.startswith("/")
-            or re.match(r"^[A-Za-z]:", item)
-            or "\\" in item
-            or "\x00" in item
-            or "//" in item
-            or item.endswith("/")
-            or ".." in item.split("/")
-            or "." in item.split("/")
-        ):
-            raise BpcError(1, f"{item_where}: invalid repository-relative glob")
-        if item in seen:
-            raise BpcError(1, f"{where}: items must be unique")
-        seen.add(item)
-
-
-def validate_blackboard_block(block, where: str) -> None:
-    block = check_dict(block, where)
-    check_keys(
-        block,
-        {
-            "primary_group",
-            "quiet_when_human_away",
-            "terminal_brief_max_chars",
-            "lenses",
-            "transport",
-        },
-        (
-            "primary_group",
-            "quiet_when_human_away",
-            "terminal_brief_max_chars",
-            "lenses",
-            "transport",
-        ),
-        where,
-    )
-    check_string(block["primary_group"], f"{where}.primary_group", 1, 200)
-    if not isinstance(block["quiet_when_human_away"], bool):
-        raise BpcError(1, f"{where}.quiet_when_human_away: expected boolean")
-    brief_max = block["terminal_brief_max_chars"]
-    if not is_int(brief_max) or not 1 <= brief_max <= 150:
-        raise BpcError(
-            1,
-            f"{where}.terminal_brief_max_chars: must be an integer between 1 and 150",
-        )
-    transport = check_dict(block["transport"], f"{where}.transport")
-    check_keys(
-        transport,
-        {
-            "allow_message_bot_for_formal_deliverables",
-            "allow_brief_in_pair_groups",
-        },
-        (
-            "allow_message_bot_for_formal_deliverables",
-            "allow_brief_in_pair_groups",
-        ),
-        f"{where}.transport",
-    )
-    for key in (
-        "allow_message_bot_for_formal_deliverables",
-        "allow_brief_in_pair_groups",
-    ):
-        if transport[key] is not False:
-            raise BpcError(1, f"{where}.transport.{key}: must be false")
-    lenses = check_dict(block["lenses"], f"{where}.lenses")
-    if not 1 <= len(lenses) <= 32:
-        raise BpcError(1, f"{where}.lenses: must map 1..32 lens ids")
-    for lens_id, lens in lenses.items():
-        check_slug(lens_id, f"{where}.lenses key")
-        lw = f"{where}.lenses['{lens_id}']"
-        lens = check_dict(lens, lw)
-        check_keys(
-            lens,
-            {"bot", "mode", "scope_globs", "allowed_patch_globs", "rubric_path"},
-            ("bot", "scope_globs", "allowed_patch_globs"),
-            lw,
-        )
-        check_slug(lens["bot"], f"{lw}.bot")
-        mode = lens.get("mode")
-        if mode is not None and mode not in ("VERDICT_ONLY", "DIRECT_PATCH"):
-            raise BpcError(1, f"{lw}.mode: must be VERDICT_ONLY or DIRECT_PATCH")
-        scope = lens["scope_globs"]
-        allowed = lens["allowed_patch_globs"]
-        _validate_bb_glob_list(scope, f"{lw}.scope_globs", allow_empty=False)
-        _validate_bb_glob_list(allowed, f"{lw}.allowed_patch_globs", allow_empty=True)
-        if mode == "VERDICT_ONLY" and allowed:
-            raise BpcError(1, f"{lw}.allowed_patch_globs: must be empty for VERDICT_ONLY lenses")
-        if mode == "DIRECT_PATCH" and not allowed:
-            raise BpcError(1, f"{lw}.allowed_patch_globs: must not be empty for DIRECT_PATCH lenses")
-        if "rubric_path" in lens:
-            rubric = lens["rubric_path"]
-            if (
-                not isinstance(rubric, str)
-                or not rubric
-                or len(rubric) > 1000
-                or rubric.startswith("/")
-                or re.match(r"^[A-Za-z]:", rubric)
-                or "\\" in rubric
-                or "\x00" in rubric
-                or "//" in rubric
-                or rubric.endswith("/")
-                or ".." in rubric.split("/")
-            ):
-                raise BpcError(1, f"{lw}.rubric_path: invalid repository-relative path")
 
 
 def validate_profile(profile) -> None:
-    check_dict(profile, "team_profile")
-    check_keys(
-        profile,
-        {
-            "schema",
-            "organization",
-            "company",
-            "companies",
-            "admin",
-            "lead",
-            "workers",
-            "lenses",
-            "members",
-            "outreach",
-            "blackboard",
-        },
-        ("schema",),
-        "team_profile",
-    )
-    if profile["schema"] != SCHEMA_ID:
-        raise BpcError(1, f"team_profile.schema: must be '{SCHEMA_ID}'")
-    if "company" not in profile:
-        raise BpcError(1, "team_profile: missing required field 'company'")
-    validate_company_entry(profile["company"], "team_profile.company")
-    if "organization" in profile:
-        validate_company_entry(profile["organization"], "team_profile.organization")
-    known_companies = {profile["company"]["id"]}
-    if "companies" in profile:
-        companies = profile["companies"]
-        if not isinstance(companies, list) or len(companies) < 1:
-            raise BpcError(1, "team_profile.companies: must be a non-empty array")
-        seen_ids = set()
-        active_match = False
-        for index, item in enumerate(companies):
-            where = f"team_profile.companies[{index}]"
-            validate_company_entry(item, where)
-            if item["id"] in seen_ids:
-                raise BpcError(1, f"{where}.id: duplicate company id {item['id']!r}")
-            seen_ids.add(item["id"])
-            if (
-                item["id"] == profile["company"]["id"]
-                and item["name"] == profile["company"]["name"]
-            ):
-                active_match = True
-        known_companies |= seen_ids
-        if not active_match:
-            raise BpcError(
-                1,
-                "team_profile.companies: must include the active company (matching id and name)",
-            )
+    """Validate team_profile.json through the shared root validator.
 
-    uses_members = "members" in profile
-    if uses_members:
-        members = check_dict(profile["members"], "team_profile.members")
-        if len(members) < 1:
-            raise BpcError(1, "team_profile.members: must contain at least one member")
-        for key, entry in members.items():
-            check_slug(key, "team_profile.members key")
-            validate_role_entry(
-                entry,
-                f"team_profile.members['{key}']",
-                require_governance=True,
-                known_companies=known_companies,
-            )
-    if "admin" in profile:
-        validate_role_entry(
-            profile["admin"],
-            "team_profile.admin",
-            expected_governance="admin",
-            known_companies=known_companies,
+    When a profile carries a ``blackboard`` block this runs the full
+    cross-reference / lens-capability / global-uniqueness checks too, so
+    bpc.manage and codync-diy sync/check cannot accept a profile that the
+    blackboard runtime rejects.
+    """
+    try:
+        _shared_validate_team_profile(
+            profile,
+            allow_runtime=False,
+            require_blackboard=False,
         )
-    elif not uses_members:
-        raise BpcError(1, "team_profile: missing required field 'admin'")
-    if "lead" in profile:
-        validate_role_entry(
-            profile["lead"],
-            "team_profile.lead",
-            expected_governance="lead",
-            known_companies=known_companies,
-        )
-    if "workers" in profile:
-        workers = check_dict(profile["workers"], "team_profile.workers")
-        if len(workers) < 1:
-            raise BpcError(1, "team_profile.workers: must contain at least one worker")
-        for key, entry in workers.items():
-            check_slug(key, "team_profile.workers key")
-            validate_role_entry(
-                entry,
-                f"team_profile.workers['{key}']",
-                expected_governance="member",
-                known_companies=known_companies,
-            )
-    elif not uses_members:
-        raise BpcError(1, "team_profile: missing required field 'workers'")
-    if "lenses" in profile:
-        lenses = check_dict(profile["lenses"], "team_profile.lenses")
-        for key, entry in lenses.items():
-            check_slug(key, "team_profile.lenses key")
-            validate_role_entry(
-                entry,
-                f"team_profile.lenses['{key}']",
-                expected_governance="member",
-                known_companies=known_companies,
-            )
-    elif not uses_members:
-        raise BpcError(1, "team_profile: missing required field 'lenses'")
-    if "outreach" in profile:
-        validate_outreach_block(profile["outreach"], "team_profile.outreach")
-    if "blackboard" in profile:
-        validate_blackboard_block(profile["blackboard"], "team_profile.blackboard")
+    except ProfileValidationError as exc:
+        raise BpcError(1, str(exc)) from exc
 
 
 def validate_manifest(manifest) -> None:
@@ -1976,79 +1662,35 @@ def compile_project(
 
 
 def resolve_codync_home(explicit: str | None) -> Path:
-    if explicit:
-        return Path(explicit)
-    env = os.environ.get("CODYNC_HOME")
-    if env:
-        return Path(env)
-    return Path(os.path.expanduser("~")) / ".codync"
+    return _shared_resolve_codync_home(explicit)
 
 
 def get_port() -> int:
-    raw = os.environ.get("CODYNC_PORT")
-    if raw is None or raw == "":
-        return DEFAULT_PORT
     try:
-        port = int(raw)
-    except ValueError:
-        raise BpcError(2, "CODYNC_PORT must be an integer between 1 and 65535")
-    if not 1 <= port <= 65535:
-        raise BpcError(2, "CODYNC_PORT must be an integer between 1 and 65535")
-    return port
+        return _shared_get_port()
+    except HostError as error:
+        raise BpcError(2, str(error)) from error
 
 
 def load_token(codync_home: Path) -> str:
-    token_path = codync_home / "token"
     try:
-        token = token_path.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError) as error:
-        raise BpcError(2, f"host token is unreadable ({token_path}): {error}")
-    if not token:
-        raise BpcError(2, f"host token is empty ({token_path})")
-    return token
+        return _shared_load_token(codync_home)
+    except HostError as error:
+        raise BpcError(2, str(error)) from error
 
 
-def connect_ro(db_path: Path) -> sqlite3.Connection:
-    path = Path(db_path)
-    if not path.is_file():
-        raise BpcError(2, f"host database not found: {db_path}")
-    quoted = urllib.parse.quote(str(resolve_path_checked(path, "host database")), safe="/")
+def connect_ro(db_path: Path):
     try:
-        return sqlite3.connect(f"file:{quoted}?mode=ro", uri=True)
-    except sqlite3.Error as error:
-        raise BpcError(2, f"cannot open host database read-only: {error}")
+        return _shared_connect_ro(db_path)
+    except HostError as error:
+        raise BpcError(2, str(error)) from error
 
 
 def load_bot_rows(db_path: Path) -> list[dict]:
-    connection = connect_ro(db_path)
     try:
-        rows = connection.execute("select id, deleted, config from bots").fetchall()
-    except sqlite3.Error as error:
-        raise BpcError(2, f"cannot read bots table from host database: {error}")
-    finally:
-        connection.close()
-    parsed = []
-    for bot_id, deleted, config in rows:
-        if not isinstance(bot_id, str) or bot_id.startswith("thread-"):
-            continue
-        malformed = False
-        try:
-            cfg = json.loads(config) if config else {}
-            if not isinstance(cfg, dict):
-                cfg = {}
-                malformed = True
-        except (TypeError, ValueError):
-            cfg = {}
-            malformed = True
-        parsed.append(
-            {
-                "id": bot_id,
-                "deleted": bool(deleted),
-                "config": cfg,
-                "malformed": malformed,
-            }
-        )
-    return parsed
+        return _shared_load_bot_rows(db_path)
+    except HostError as error:
+        raise BpcError(2, str(error)) from error
 
 
 def _row_to_live(row: dict, target: str, label: str) -> tuple[str, str, str]:
@@ -2106,25 +1748,10 @@ def resolve_live_target(db_path: Path, target: str, label: str) -> tuple[str, st
 
 
 def fetch_bot_config(config_db: Path, bot_id: str) -> dict | None:
-    connection = connect_ro(config_db)
     try:
-        row = connection.execute(
-            "select config from bots where id = ?", (bot_id,)
-        ).fetchone()
-    except sqlite3.Error as error:
-        raise BpcError(2, f"cannot read bot {bot_id} from host database: {error}")
-    finally:
-        connection.close()
-    if row is None:
-        return None
-    raw = row[0]
-    try:
-        parsed = json.loads(raw) if raw else {}
-    except (TypeError, ValueError):
-        raise BpcError(2, f"host database has malformed config for bot {bot_id}")
-    if not isinstance(parsed, dict):
-        raise BpcError(2, f"host database has malformed config for bot {bot_id}")
-    return parsed
+        return _shared_fetch_bot_config(config_db, bot_id)
+    except HostError as error:
+        raise BpcError(2, str(error)) from error
 
 
 def resolve_live_bot_by_id(db_path: Path, bot_id: str, label: str) -> tuple[str, str, str]:
@@ -2136,74 +1763,45 @@ def resolve_live_bot_by_id(db_path: Path, bot_id: str, label: str) -> tuple[str,
 
 
 def readback_description(db_path: Path, bot_id: str, label: str = "apply") -> str:
-    config = fetch_bot_config(db_path, bot_id)
-    if config is None:
-        raise BpcError(
-            2, f"{label}: cannot read back instructions for bot {bot_id} from host database"
+    try:
+        return _shared_readback_description(db_path, bot_id, label)
+    except HostError as error:
+        raise BpcError(2, str(error)) from error
+
+
+def _validate_active_mirrors(
+    db_path: Path,
+    bot_id: str,
+    main_config: dict,
+    *,
+    expected_description: str,
+    label: str,
+    snapshot: Path | None = None,
+) -> int:
+    """Validate all deleted=0 group mirrors; return mirror count on success."""
+    try:
+        mirrors = _shared_check_active_group_mirrors(
+            db_path,
+            bot_id,
+            main_config,
+            expected_description=expected_description,
+            label=label,
         )
-    description = config.get("description", "")
-    if description is None:
-        return ""
-    if not isinstance(description, str):
-        raise BpcError(
-            2, f"{label}: readback description for bot {bot_id} is not a string"
-        )
-    return description
-
-
-# --- public host API (updateBot only, no proxy, no redirects) ----------------
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+    except HostMirrorDrift as error:
+        message = str(error)
+        if snapshot is not None:
+            message += f" (rollback snapshot: {snapshot})"
+        raise BpcError(1, message) from error
+    except HostError as error:
+        raise BpcError(2, str(error)) from error
+    return len(mirrors)
 
 
 def host_api(port: int, token: str, method: str, body: dict, timeout: int = UPDATE_TIMEOUT) -> dict:
-    if method != UPDATE_METHOD:
-        raise BpcError(2, f"refusing host API method {method!r}: only '{UPDATE_METHOD}' is allowed")
-    url = f"http://127.0.0.1:{port}/api/{method}"
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Authorization": "Bearer " + token,
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}), _NoRedirect()
-    )
-    def redact(value: str) -> str:
-        return value.replace(token, "[REDACTED]") if token else value
-
     try:
-        with opener.open(request, timeout=timeout) as response:
-            status = response.status
-            raw = response.read().decode("utf-8")
-    except urllib.error.HTTPError as error:
-        try:
-            detail = error.read().decode("utf-8", "replace")[:300]
-        except Exception:
-            detail = ""
-        raise BpcError(
-            2, f"host refused {method}: HTTP {error.code} {redact(detail)}".strip()
-        )
-    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as error:
-        raise BpcError(2, f"host {method} failed: {redact(str(error))}")
-    if not 200 <= status < 300:
-        raise BpcError(2, f"host refused {method}: HTTP {status}")
-    try:
-        parsed = json.loads(raw) if raw.strip() else {}
-    except ValueError as error:
-        raise BpcError(2, f"host {method} returned invalid JSON: {error}")
-    if not isinstance(parsed, dict):
-        raise BpcError(2, f"host {method} returned non-object JSON")
-    return parsed
-
-
-# --- atomic writes and rollback snapshots -----------------------------------
+        return _shared_host_api(port, token, method, body, timeout)
+    except HostError as error:
+        raise BpcError(2, str(error)) from error
 
 
 def ensure_outside_repo(path: Path, label: str) -> None:
@@ -2222,33 +1820,11 @@ def ensure_outside_repo(path: Path, label: str) -> None:
 
 
 def atomic_write_file(path: Path, data: bytes, mode: int) -> Path:
-    path = Path(path)
+    """Write bytes atomically through the shared storage primitive."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        return _shared_atomic_write_bytes(path, data, mode)
     except OSError as error:
-        raise BpcError(2, f"cannot create output directory {path.parent}: {error}")
-    try:
-        fd, temp_name = tempfile.mkstemp(
-            prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent)
-        )
-    except OSError as error:
-        raise BpcError(2, f"cannot create temporary output file in {path.parent}: {error}")
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temp_name, mode)
-        os.replace(temp_name, path)
-    except BaseException as error:
-        try:
-            os.unlink(temp_name)
-        except OSError:
-            pass
-        if isinstance(error, OSError):
-            raise BpcError(2, f"cannot write {path}: {error}")
-        raise
-    return path
+        raise BpcError(2, f"cannot write {path}: {error}") from error
 
 
 def write_snapshot(
@@ -2529,14 +2105,27 @@ def cmd_check_live(args) -> int:
     emit_warnings(result.warnings)
     codync_home = resolve_codync_home(args.codync_home)
     load_token(codync_home)
+    db_path = codync_home / "codync.db"
     bot_id, _name, live_text = resolve_live_target(
-        codync_home / "codync.db", result.target, "check-live"
+        db_path, result.target, "check-live"
+    )
+    main_config = fetch_bot_config(db_path, bot_id)
+    if main_config is None:
+        raise BpcError(
+            2, f"check-live: cannot read bot {bot_id} from host database"
+        )
+    mirror_count = _validate_active_mirrors(
+        db_path,
+        bot_id,
+        main_config,
+        expected_description=live_text,
+        label="check-live",
     )
     live_sha = sha256_text(live_text)
     if live_text == result.text:
         print(
             f"check-live: match target={result.target} bot_id={bot_id} "
-            f"chars={len(live_text)} sha256={live_sha}"
+            f"chars={len(live_text)} sha256={live_sha} mirrors={mirror_count}"
         )
         return 0
     print(
@@ -2560,6 +2149,16 @@ def cmd_apply(args) -> int:
     port = get_port()
     db_path = codync_home / "codync.db"
     bot_id, _name, previous = resolve_live_target(db_path, result.target, "apply")
+    main_config = fetch_bot_config(db_path, bot_id)
+    if main_config is None:
+        raise BpcError(2, f"apply: cannot read bot {bot_id} from host database")
+    _validate_active_mirrors(
+        db_path,
+        bot_id,
+        main_config,
+        expected_description=previous,
+        label="apply",
+    )
     if previous == result.text:
         print(
             f"apply: already matches target={result.target} bot_id={bot_id} "
@@ -2603,10 +2202,25 @@ def cmd_apply(args) -> int:
             f"observed_sha256={sha256_text(observed)} "
             f"(rollback snapshot: {snapshot})",
         )
+    main_after = fetch_bot_config(db_path, bot_id)
+    if main_after is None:
+        raise BpcError(
+            2,
+            f"apply: cannot read back instructions for bot {bot_id} from host database",
+        )
+    mirror_count = _validate_active_mirrors(
+        db_path,
+        bot_id,
+        main_after,
+        expected_description=result.text,
+        label="apply",
+        snapshot=snapshot,
+    )
     print(
         f"apply: updated target={result.target} bot_id={bot_id} "
         f"chars={result.chars} sha256={result.bundle_sha256} "
-        f"previous_sha256={sha256_text(previous)} snapshot={snapshot}"
+        f"previous_sha256={sha256_text(previous)} snapshot={snapshot} "
+        f"mirrors={mirror_count}"
     )
     return 0
 

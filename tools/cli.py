@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Unified codync-diy CLI (stdlib only, Python 3.12+).
+
+Verbs: init, doctor, sync, check, status, run, rollback, gc.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core import projection  # noqa: E402
+from core.projection import (  # noqa: E402
+    CliError,
+    command_check,
+    command_doctor,
+    command_gc,
+    command_init,
+    command_rollback,
+    command_run,
+    command_status,
+    command_sync,
+    redact,
+    resolve_codync_home,
+)
+
+VERSION = projection.VERSION
+
+
+def add_common_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--profile",
+        help="team_profile.json path (default: $CODYNC_HOME/diy/team_profile.json)",
+    )
+    parser.add_argument(
+        "--manifests-dir",
+        help="directory of bpc.manage manifest JSON files (default: <profile dir>/manifests)",
+    )
+    parser.add_argument("--local-root", help="override bpc.manage --local-root")
+    parser.add_argument("--builtin-root", help="override bpc.manage --builtin-root")
+    parser.add_argument(
+        "--codync-home",
+        help="Codync home directory (default: CODYNC_HOME or ~/.codync)",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="codync-diy",
+        description=(
+            "Codync DIY unified CLI: project one team_profile.json to standing "
+            "instructions, outreach policy, and blackboard bindings; inspect "
+            "health; manage snapshots."
+        ),
+    )
+    parser.add_argument("--version", action="store_true", help="print version and exit")
+    sub = parser.add_subparsers(
+        dest="command",
+        metavar="{init,doctor,sync,check,status,run,rollback,gc}",
+    )
+
+    init_parser = sub.add_parser(
+        "init", help="create CODYNC_HOME directories and a starter team_profile.json"
+    )
+    add_common_options(init_parser)
+
+    doctor_parser = sub.add_parser(
+        "doctor",
+        help="diagnose host connectivity, DB schema, projection drift, on-demand docs, and timer state",
+    )
+    add_common_options(doctor_parser)
+
+    sync_parser = sub.add_parser(
+        "sync",
+        help="validate team_profile and project instructions, outreach policy, and blackboard bindings",
+    )
+    add_common_options(sync_parser)
+    sync_parser.add_argument(
+        "--dry-run", action="store_true", help="print planned changes without writing"
+    )
+    sync_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="also apply compiled instructions to live bots via host API",
+    )
+
+    check_parser = sub.add_parser(
+        "check",
+        help="chain preflight, check-live, and projection hash consistency",
+    )
+    add_common_options(check_parser)
+
+    status_parser = sub.add_parser(
+        "status", help="show recorded projection state and manifest count"
+    )
+    add_common_options(status_parser)
+
+    run_parser = sub.add_parser(
+        "run", help="forward arguments to bpc.manage (for example: run validate --profile ...)"
+    )
+    run_parser.add_argument(
+        "--codync-home",
+        help="Codync home directory (default: CODYNC_HOME or ~/.codync)",
+    )
+    run_parser.add_argument(
+        "bpc_args",
+        nargs=argparse.REMAINDER,
+        help="arguments passed to extensions/bpc.manage/scripts/bpc_manage.py",
+    )
+
+    rollback_parser = sub.add_parser(
+        "rollback", help="rollback a bpc.manage snapshot through the host updateBot API"
+    )
+    rollback_parser.add_argument("--snapshot", required=True, help="snapshot JSON path")
+    rollback_parser.add_argument("--state-dir", help="directory for the new rollback snapshot")
+    rollback_parser.add_argument(
+        "--dry-run", action="store_true", help="show planned rollback without writing"
+    )
+    rollback_parser.add_argument(
+        "--codync-home",
+        help="Codync home directory (default: CODYNC_HOME or ~/.codync)",
+    )
+
+    gc_parser = sub.add_parser(
+        "gc", help="prune old bpc.manage rollback snapshots (keeps newest N)"
+    )
+    gc_parser.add_argument("--state-dir", help="bpc.manage state directory")
+    gc_parser.add_argument(
+        "--keep", type=int, default=20, help="number of newest snapshots to keep (default 20)"
+    )
+    gc_parser.add_argument(
+        "--dry-run", action="store_true", help="print files that would be removed"
+    )
+    gc_parser.add_argument(
+        "--codync-home",
+        help="Codync home directory (default: CODYNC_HOME or ~/.codync)",
+    )
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.version:
+        print(f"codync-diy {VERSION}")
+        return 0
+    if not args.command:
+        parser.print_help(sys.stderr)
+        return 2
+    handlers = {
+        "init": command_init,
+        "doctor": command_doctor,
+        "sync": command_sync,
+        "check": command_check,
+        "status": command_status,
+        "run": command_run,
+        "rollback": command_rollback,
+        "gc": command_gc,
+    }
+    try:
+        return handlers[args.command](args)
+    except CliError as error:
+        codync_home = resolve_codync_home(getattr(args, "codync_home", None))
+        print(
+            f"codync-diy: error: {redact(error.message, codync_home)}",
+            file=sys.stderr,
+        )
+        return error.code
+    except KeyboardInterrupt:
+        return 2
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

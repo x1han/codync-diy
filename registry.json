@@ -41,7 +41,7 @@
     {
       "id": "blackboard",
       "path": "extensions/blackboard",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "layer": "L7 collaboration protocol",
       "entry": "extensions/blackboard/core",
       "frozen": false,
@@ -56,7 +56,7 @@
     {
       "id": "bpc.manage",
       "path": "extensions/bpc.manage",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "layer": "L2 instruction compiler",
       "entry": "extensions/bpc.manage/scripts",
       "frozen": false,
@@ -71,7 +71,7 @@
   ],
   "future_modules": [],
   "root": {
-    "version": "0.3.0",
+    "version": "0.5.0",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "verify": [

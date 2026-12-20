@@ -333,8 +333,16 @@ MUTANTS = [
     (
         "bundle self-review lens bot accepted",
         "core/collaboration.py",
-        '            if isinstance(bot, str) and bot == producer and entry.get("exit_code") != 2:',
+        "            if isinstance(bot, str) and bot == producer:",
         "            if False:",
+    ),
+    (
+        "bundle self-review synthetic marker check skipped",
+        "core/collaboration.py",
+        """                if entry.get("exit_code") != 2 or not verify_lens_self_review_exit2(
+                    entry, task_dir
+                ):""",
+        """                if entry.get("exit_code") != 2:""",
     ),
     (
         "gate synthetic git add honors gitignore",
@@ -525,7 +533,14 @@ def main() -> int:
                     ".venv",
                 ),
             )
-            target = dest / "extensions" / "blackboard" / rel_path
+            moved = {
+                "core/team_profile.py": "core/profile.py",
+                "core/brief.py": "core/protocol.py",
+            }
+            if rel_path in moved:
+                target = dest / moved[rel_path]
+            else:
+                target = dest / "extensions" / "blackboard" / rel_path
             text = target.read_text(encoding="utf-8")
             occurrences = text.count(old)
             if occurrences != 1:

@@ -62,34 +62,16 @@ if fcntl is None and msvcrt is None:  # pragma: no cover
 ZERO_HASH = "0" * 64
 CANCELLED_FENCE = "cancelled.json"
 
+from .storage import (  # noqa: E402 - loaded facade for repository-root core/storage.py
+    StorageLockTimeout as _StorageLockTimeout,
+    atomic_write_bytes as _shared_atomic_write_bytes,
+    file_lock as _shared_file_lock,
+)
+
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Write bytes atomically: temp file + fsync + os.replace."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-    )
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-        try:
-            dir_fd = os.open(str(path.parent), os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            pass
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    """Write bytes atomically through the shared storage primitive."""
+    _shared_atomic_write_bytes(path, data)
 
 
 def _sanitize_project(raw: str) -> str:
@@ -189,56 +171,13 @@ class Board:
     @contextmanager
     def _acquire_one_lock(self, lock_name: str) -> Iterator[None]:
         lock_path = self._lock_path(lock_name)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + self.lock_timeout
-        handle: int | None = None
-        while True:
-            if fcntl is not None:
-                fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    handle = fd
-                    break
-                except OSError as exc:
-                    if exc.errno in (errno.EACCES, errno.EAGAIN):
-                        os.close(fd)
-                        if time.monotonic() >= deadline:
-                            raise LockTimeout(f"timed out acquiring lock {lock_name}") from exc
-                        time.sleep(0.01)
-                        continue
-                    os.close(fd)
-                    raise
-            else:  # pragma: no cover - Windows best-effort
-                fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
-                try:
-                    if os.fstat(fd).st_size == 0:
-                        os.write(fd, b"\0")
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    handle = fd
-                    break
-                except OSError as exc:
-                    os.close(fd)
-                    if time.monotonic() >= deadline:
-                        raise LockTimeout(f"timed out acquiring lock {lock_name}") from exc
-                    time.sleep(0.01)
         try:
-            yield
-        finally:
-            if handle is not None:
-                if fcntl is not None:
-                    try:
-                        fcntl.flock(handle, fcntl.LOCK_UN)
-                    finally:
-                        os.close(handle)
-                else:  # pragma: no cover
-                    try:
-                        os.lseek(handle, 0, os.SEEK_SET)
-                        msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
-                    except OSError:
-                        pass
-                    finally:
-                        os.close(handle)
+            with _shared_file_lock(
+                lock_path, timeout=self.lock_timeout, name=lock_name
+            ):
+                yield
+        except _StorageLockTimeout as exc:
+            raise LockTimeout(str(exc)) from exc
 
     @contextmanager
     def _acquire_locks(self, lock_names: list[str]) -> Iterator[None]:

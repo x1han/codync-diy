@@ -9,10 +9,10 @@ codync-diy 是 Codync 的外部增强扩展集合，所有能力都运行在宿�
 | 扩展 | 版本 | 解决什么 | 何时使用 |
 |---|---|---|---|
 | [`outreach`](extensions/outreach/README.md) | 1.0.0 | 跨 bot 通信：工作单投递与结果回传、群聊触发、群安全护栏 | bot 需要在私聊或群聊之间传递工作并回收结果时 |
-| [`blackboard`](extensions/blackboard/README.md) | 0.4.0 | 基于共享黑板的开发协作状态机与高速协作层：确定性门禁、独立复验、lens 审阅/直接补丁与多点协作治理 | 中大型、高可靠要求的开发任务需要可验证交付流程时 |
-| [`bpc.manage`](extensions/bpc.manage/README.md) | 0.2.0 | 常驻指令与规则编译器：配置/清单校验、确定性编译、`on_demand` 只读安装、漂移检查、`updateBot` 下发与 `rollback` | 需要按统一配置生成、校验并发布/回滚 bot 常驻指令时 |
+| [`blackboard`](extensions/blackboard/README.md) | 0.5.0 | 基于共享黑板的开发协作状态机与高速协作层：确定性门禁、独立复验、lens 审阅/直接补丁与多点协作治理 | 中大型、高可靠要求的开发任务需要可验证交付流程时 |
+| [`bpc.manage`](extensions/bpc.manage/README.md) | 0.3.0 | 常驻指令与规则编译器：配置/清单校验、确定性编译、`on_demand` 只读安装、漂移检查、`updateBot` 下发与 `rollback` | 需要按统一配置生成、校验并发布/回滚 bot 常驻指令时 |
 
-仓库根入口 `codync-diy`（`ops/codync-diy.py` + 可执行包装）为 L2/L4/L7 的薄集成层：只消费同一份 `team_profile.json`，提供 `sync` 与 `check` 两个子命令，不跨扩展执行 Python import。
+仓库根入口 `codync-diy`（`tools/cli.py` + 可执行包装，`ops/codync-diy.py` 保留兼容转发）为 L2/L4/L7 的统一集成层：共享 `core/` 提供语义校验、存储/路径安全、宿主只读访问与协议 helper；根入口消费同一份 `team_profile.json`，提供 `init`、`doctor`、`sync`、`check`、`status`、`run`、`rollback`、`gc` 子命令。
 
 ## 分层关系
 
@@ -38,7 +38,7 @@ python3 ~/.local/bin/codync-outreach-mcp.py --preflight
 
 ### 根入口 `codync-diy sync` / `codync-diy check`
 
-根仓库自带可执行 `codync-diy`（在仓库根目录直接运行 `./codync-diy`；也可软链到 PATH，例如 `ln -s "$PWD/codync-diy" ~/.local/bin/codync-diy`，包装脚本按真实路径定位 `ops/codync-diy.py`）。它只依赖 Python 3.12 标准库，通过子进程调用 `extensions/bpc.manage/scripts/bpc_manage.py` 与 `extensions/outreach/codync-outreach-mcp.py`，不 import 任何扩展模块。
+根仓库自带可执行 `codync-diy`（在仓库根目录直接运行 `./codync-diy`；也可软链到 PATH，例如 `ln -s "$PWD/codync-diy" ~/.local/bin/codync-diy`，包装脚本按真实路径定位 `ops/codync-diy.py` 并转发到 `tools/cli.py`；也可 `pip install .` 使用 `pyproject.toml` 注册的 `codync-diy` 入口）。它只依赖 Python 3.12 标准库，共享仓库根 `core/`（`profile.py`、`host.py`、`storage.py`、`protocol.py`、`projection.py`），通过子进程调用 `extensions/bpc.manage/scripts/bpc_manage.py` 与 `extensions/outreach/codync-outreach-mcp.py`。
 
 默认配置布局：
 
@@ -68,6 +68,16 @@ $CODYNC_HOME/
 ./codync-diy check --codync-home "$CODYNC_HOME"
 ./codync-diy --version
 ./codync-diy --help
+
+# 诊断：宿主连通性、DB schema、投影/编译漂移、on_demand 与投递 timer
+./codync-diy doctor --codync-home "$CODYNC_HOME"
+# 初始化目录与示例 profile / 查看投影状态 / 直接转发 bpc.manage
+./codync-diy init --codync-home "$CODYNC_HOME"
+./codync-diy status --codync-home "$CODYNC_HOME"
+./codync-diy run validate-profile --profile "$CODYNC_HOME/diy/team_profile.json"
+# 回滚与清理旧快照
+./codync-diy rollback --snapshot /path/outside/repo/snapshot.json --dry-run
+./codync-diy gc --state-dir "$CODYNC_HOME/bpc.manage/state" --keep 20 --dry-run
 ```
 
 - `sync` 细节：
@@ -78,7 +88,10 @@ $CODYNC_HOME/
   - `--codync-home` 解析后若位于公开仓库目录树内，`sync` 拒绝写入（exit 2）。
   - `$CODYNC_HOME/diy/projections.json` 记录 `profile_sha256`、outreach 托管字段 hash 与文件 hash（含备份/前值 hash）、blackboard 文件 hash、每个 manifest 的 manifest/compiled hash。
 - `check` 细节：串联 outreach `--preflight`、每个 manifest 的 `bpc.manage validate`/`check-live`、`validate-profile`，并校验 `team_profile.json` 与三端投影（group_policy、team_bindings、bpc 编译/安装）的 hash/托管字段一致性。输出可读步骤摘要；退出码 `0` 全部通过，`1` 漂移/校验失败，`2` 不可判定（如缺少投影状态、宿主数据库/配置不可读）。输出与摘要不会泄露 token 或宿主机绝对路径（替换为 `[REDACTED]` / `$CODYNC_HOME` / `$REPO`）。
-- `--profile`、`--manifests-dir`、`--local-root`、`--builtin-root`、`--codync-home` 可用于 `sync` 与 `check`。
+- `doctor` 细节：通过 outreach `--preflight` 检查宿主连通性，只读检查 `codync.db` 的 `bots`/`entries`/`kv` 必要列，校验 profile 与 `projections.json` 的 profile/outreach/blackboard hash，逐个 manifest 运行 `bpc.manage validate` 并检查 `on_demand` 可读性/编译 hash 与安装状态，最后检查 `codync-outreach-deliver.timer`。尚未首次 `sync` 的新 manifest 报告为 `[untracked]`（不判失败），已记录 manifest 字节变化才是 `[FAIL]` 漂移。
+- `init` 创建 `$CODYNC_HOME` 下的 profile/manifests/outreach/blackboard/bpc.manage/state 目录并写入示例 profile（0600）；`status` 展示投影状态摘要；`run` 透传参数给 `bpc.manage`；`rollback` 透传快照回滚；`gc` 清理旧 `snapshot-*.json`（拒绝在公开仓内执行）。
+- `check-live` 与 `apply` 默认校验所有 `deleted=0` 的活跃群聊镜像行与主 bot 配置一致（忽略宿主侧镜像字段）；脏镜像会阻止 `apply` 在发送任何 `updateBot` 前失败。
+- `--profile`、`--manifests-dir`、`--local-root`、`--builtin-root`、`--codync-home` 可用于 `sync`、`check`、`doctor`，`init` 也接受 `--profile`/`--manifests-dir`/`--codync-home`。
 
 ## 旧接口兼容性
 
@@ -93,14 +106,17 @@ $CODYNC_HOME/
 - `outreach` 只读访问本地 SQLite，并调用 `127.0.0.1:19222` 本地 API。
 - `blackboard` 不依赖宿主运行时，需要 Python 标准库与 Git；新增团队绑定加载器只读消费 `$CODYNC_HOME/blackboard/team_bindings.json`。
 - `bpc.manage` 的 `validate-profile`/`validate`/`build`/`install-on-demand` 与离线 `diff`（`--against`/`--left`/`--right`）只依赖 Python 3.12 标准库；`check-live`/`diff --live`/`apply`/`rollback` 只读访问 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`；`apply`/`rollback` 仅通过宿主本地 `updateBot` API 下发，编译产物硬上限 3800 字符。
-- 根入口 `codync-diy` 只依赖 Python 3.12 标准库；`sync`/`check` 的离线测试使用临时 `CODYNC_HOME`、临时 SQLite、模拟 HTTP 宿主，不触碰真实 Bot 配置、真实 `group_policy` 或凭据。
+- 根入口 `codync-diy` 与共享 `core/` 只依赖 Python 3.12 标准库；路径解析使用 `os.path.realpath(..., strict=True)` 受控处理符号链接循环（兼容 Python 3.14 `Path.resolve()` 行为变化）；`sync`/`check`/`doctor`/`rollback` 的离线测试使用临时 `CODYNC_HOME`、临时 SQLite、模拟 HTTP 宿主，不触碰真实 Bot 配置、真实 `group_policy` 或凭据。
+- `pyproject.toml` 声明包名 `codync-diy` 0.5.0、Python `>=3.12`、零第三方依赖，并注册 `codync-diy = tools.cli:main` 入口。
 
 ## 目录导航
 
 - `extensions/outreach/` — outreach 扩展（[README](extensions/outreach/README.md) / [USAGE](extensions/outreach/USAGE.md)）
-- `extensions/blackboard/` — blackboard 扩展（[README](extensions/blackboard/README.md)）
-- `extensions/bpc.manage/` — bpc.manage 扩展（[README](extensions/bpc.manage/README.md) / [SPEC](extensions/bpc.manage/SPEC.md)）
-- `codync-diy`、`ops/codync-diy.py` — 根入口 `sync`/`check` 薄集成
+- `extensions/blackboard/` — blackboard 扩展（[README](extensions/blackboard/README.md)）；共享 `core/profile.py`、`core/storage.py`、`core/protocol.py`
+- `extensions/bpc.manage/` — bpc.manage 扩展（[README](extensions/bpc.manage/README.md) / [SPEC](extensions/bpc.manage/SPEC.md)）；共享 `core/profile.py`、`core/storage.py`、`core/host.py`
+- `core/` — 共享语义校验、存储/锁、宿主只读访问、协议 helper 与投影实现
+- `tools/cli.py` — 统一 CLI 入口；`codync-diy`、`ops/codync-diy.py` — 可执行包装与兼容转发
+- `pyproject.toml` — 包元数据与 `codync-diy` console script 入口
 - `install-codync-diy.sh`、`ops/register-claude-mcp.py` — 统一安装与 Claude Code 注册
 - `registry.json`、`compatibility.json` — 组件注册表与兼容矩阵
 - `CHANGELOG.md`、`HISTORY.md` — 版本与历史记录

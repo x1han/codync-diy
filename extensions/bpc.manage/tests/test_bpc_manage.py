@@ -1536,15 +1536,35 @@ class FakeHostServer:
     def _update_db(self, description: str):
         conn = sqlite3.connect(str(self.db_path))
         try:
-            row = conn.execute(
-                "select config from bots where id = ?", (self.bot_id,)
-            ).fetchone()
-            config = json.loads(row[0]) if row and row[0] else {}
-            config["description"] = description
-            conn.execute(
-                "update bots set config = ? where id = ?",
-                (json.dumps(config), self.bot_id),
-            )
+            rows = conn.execute("select id, config from bots").fetchall()
+            target_ids = [self.bot_id]
+            for row_id, raw in rows:
+                if row_id == self.bot_id:
+                    continue
+                try:
+                    mirrored = json.loads(raw) if raw else {}
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(mirrored, dict):
+                    continue
+                is_group_mirror = (
+                    row_id.startswith("groupchat-")
+                    and row_id.endswith("." + self.bot_id)
+                ) or mirrored.get("threadOf") == self.bot_id
+                if is_group_mirror and self.mode != "no_mirror_sync":
+                    target_ids.append(row_id)
+            for row_id in target_ids:
+                row = conn.execute(
+                    "select config from bots where id = ?", (row_id,)
+                ).fetchone()
+                if row is None:
+                    continue
+                config = json.loads(row[0]) if row[0] else {}
+                config["description"] = description
+                conn.execute(
+                    "update bots set config = ? where id = ?",
+                    (json.dumps(config), row_id),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -1624,6 +1644,79 @@ class LiveTests(unittest.TestCase):
         self.assertIn("expected_sha256=", drift.stdout)
         self.assertIn("live_sha256=", drift.stdout)
         self.assertNotIn(token, drift.stdout + drift.stderr)
+
+    def test_check_live_validates_active_group_mirrors(self):
+        ws = make_live_ws(self)
+        expected = build_compiled(ws)
+        token = "secret-mirror-token-123"
+        home = ws.root / "codync-home"
+        main_config = {
+            "name": "Example Worker One",
+            "description": expected,
+            "cwd": "/workspace/bot-1",
+        }
+        db_path = write_fake_host(
+            home,
+            [
+                {"id": "bot-1", "config": dict(main_config)},
+                {
+                    "id": "groupchat-group-1.bot-1",
+                    "config": {
+                        **main_config,
+                        "threadOf": "bot-1",
+                        "pinned": True,
+                    },
+                },
+                {
+                    "id": "groupchat-old.bot-1",
+                    "deleted": 1,
+                    "config": {
+                        **main_config,
+                        "description": "old deleted mirror",
+                        "threadOf": "bot-1",
+                    },
+                },
+            ],
+            token=token,
+        )
+        env = {"CODYNC_HOME": str(home)}
+        ok = run_cli(ws.compile_args("check-live"), env=env)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("mirrors=1", ok.stdout)
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute(
+                "select config from bots where id = 'groupchat-group-1.bot-1'"
+            ).fetchone()
+            mirror = json.loads(row[0])
+            mirror["description"] = "stale mirror instructions"
+            conn.execute(
+                "update bots set config = ? where id = 'groupchat-group-1.bot-1'",
+                (json.dumps(mirror),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        drift = run_cli(ws.compile_args("check-live"), env=env)
+        self.assertEqual(drift.returncode, 1)
+        self.assertIn("active group mirror drift", drift.stderr)
+        self.assertIn("groupchat-group-1.bot-1", drift.stderr)
+        self.assertIn("description", drift.stderr)
+        self.assertNotIn(token, drift.stdout + drift.stderr)
+
+        # An active malformed mirror config is undecidable (exit 2).
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "update bots set config = '{bad json' where id = 'groupchat-group-1.bot-1'"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        malformed = run_cli(ws.compile_args("check-live"), env=env)
+        self.assertEqual(malformed.returncode, 2)
+        self.assertIn("malformed", malformed.stderr)
 
     def test_check_live_undecidable_cases_exit2(self):
         token = "secret-live-token-456"
@@ -1840,6 +1933,113 @@ class ApplyTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(snapshots[0].stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(ws.state_dir.stat().st_mode), 0o700)
         self.assertEqual(list(ws.state_dir.glob(".snapshot-*.tmp")), [])
+
+    def test_apply_validates_active_group_mirrors(self):
+        ws = make_live_ws(self)
+        expected = build_compiled(ws)
+        token = "secret-apply-mirror-token"
+        home = ws.root / "codync-home"
+        old_config = {
+            "name": "Example Worker One",
+            "description": "old standing instructions",
+        }
+        db_path = write_fake_host(
+            home,
+            [
+                {"id": "bot-1", "config": dict(old_config)},
+                {
+                    "id": "groupchat-group-1.bot-1",
+                    "config": {
+                        **old_config,
+                        "threadOf": "bot-1",
+                        "pinned": True,
+                    },
+                },
+            ],
+            token=token,
+        )
+        server = FakeHostServer(db_path, "bot-1", token, mode="ok").start()
+        self.addCleanup(server.stop)
+        env = {"CODYNC_HOME": str(home), "CODYNC_PORT": str(server.port)}
+        proc = run_cli(
+            ws.compile_args("apply") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("mirrors=1", proc.stdout)
+        self.assertEqual(
+            read_bot_description(db_path, "groupchat-group-1.bot-1"), expected
+        )
+
+        # Dirty active mirror blocks apply before any host request is sent.
+        ws2 = make_live_ws(self)
+        token2 = "secret-apply-mirror-dirty"
+        home2 = ws2.root / "codync-home"
+        db2 = write_fake_host(
+            home2,
+            [
+                {
+                    "id": "bot-1",
+                    "config": dict(old_config),
+                },
+                {
+                    "id": "groupchat-group-1.bot-1",
+                    "config": {
+                        "name": "Example Worker One",
+                        "description": "stale mirror",
+                        "threadOf": "bot-1",
+                    },
+                },
+            ],
+            token=token2,
+        )
+        server2 = FakeHostServer(db2, "bot-1", token2, mode="ok").start()
+        self.addCleanup(server2.stop)
+        env2 = {"CODYNC_HOME": str(home2), "CODYNC_PORT": str(server2.port)}
+        dirty = run_cli(
+            ws2.compile_args("apply") + ["--state-dir", str(ws2.state_dir)],
+            env=env2,
+        )
+        self.assertEqual(dirty.returncode, 1)
+        self.assertIn("active group mirror drift", dirty.stderr)
+        self.assertEqual(server2.requests, [])
+        self.assertFalse(ws2.state_dir.exists())
+        self.assertEqual(
+            read_bot_description(db2, "bot-1"), "old standing instructions"
+        )
+
+        # If the host fails to propagate the update to a mirror, apply fails
+        # after readback and points to the rollback snapshot.
+        ws3 = make_live_ws(self)
+        token3 = "secret-apply-mirror-nosync"
+        home3 = ws3.root / "codync-home"
+        db3 = write_fake_host(
+            home3,
+            [
+                {"id": "bot-1", "config": dict(old_config)},
+                {
+                    "id": "groupchat-group-1.bot-1",
+                    "config": {
+                        **old_config,
+                        "threadOf": "bot-1",
+                    },
+                },
+            ],
+            token=token3,
+        )
+        server3 = FakeHostServer(
+            db3, "bot-1", token3, mode="no_mirror_sync"
+        ).start()
+        self.addCleanup(server3.stop)
+        env3 = {"CODYNC_HOME": str(home3), "CODYNC_PORT": str(server3.port)}
+        nosync = run_cli(
+            ws3.compile_args("apply") + ["--state-dir", str(ws3.state_dir)],
+            env=env3,
+        )
+        self.assertEqual(nosync.returncode, 1)
+        self.assertIn("active group mirror drift", nosync.stderr)
+        self.assertIn("rollback snapshot", nosync.stderr)
+        self.assertEqual(len(server3.requests), 1)
 
     def test_apply_dry_run_no_request_no_snapshot(self):
         ws, _home, db_path, server, _token, env = self._pair()

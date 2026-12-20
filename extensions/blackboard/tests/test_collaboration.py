@@ -3435,6 +3435,21 @@ class HighSpeedRunnerTests(unittest.TestCase):
         self.assertEqual(again["seq"], state["seq"])
         self.assertEqual(len(adapter.notifications), 1)
 
+    def test_high_speed_terminal_brief_includes_title_and_short_sha(self):
+        task_id = "task-hs-title-sha"
+        spec = make_spec(task_id, self.repo, self.base)
+        spec["title"] = "Fix the bug"
+        self.board.create_task(spec)
+        adapter = CollabAdapter()
+        state = HighSpeedRunner(self.board, adapter, make_profile()).run(task_id)
+        self.assertEqual(state["state"], "DONE")
+        brief = adapter.delivered[0]["brief"]
+        short = state["final_artifact"]["commit_sha"][:8]
+        self.assertEqual(
+            brief,
+            f"Task {task_id} DONE [Fix the bug] sha={short}",
+        )
+
     def test_high_speed_done_final_artifact_no_implicit_merge_or_reset(self):
         task_id = "task-hs-final"
         self.create_task(task_id)
@@ -4293,12 +4308,46 @@ class HighSpeedRunnerTests(unittest.TestCase):
             runner._validate_bundle_artifact(
                 task_id, bundle, artifact["artifact_id"]
             )
-        # Only the runtime synthetic abstention (exit 2) is accepted for a
-        # self-review bot; a passing review is always rejected.
+        # Only a runtime synthetic abstention (exit 2) carrying the explicit
+        # lens-self-review marker is accepted for a self-review bot.
+        task_dir = Path(runner.board.task_dir(task_id))
+        out_rel = "reviews/round-001/lens-1.json"
+        out_path = task_dir / out_rel
+        marker_output = {
+            "role_id": "lens-1",
+            "exit_code": 2,
+            "defects": [
+                {
+                    "file": "spec.json",
+                    "line": 1,
+                    "rule_id": "lens-self-review",
+                    "summary": "self-review forbidden: lens bot equals artifact producer",
+                    "repro_cmd": "",
+                }
+            ],
+            "patch_diff": "",
+            "session_id": "lens-1-synthetic",
+        }
+        atomic_write_bytes(out_path, canonical_bytes(marker_output))
         bundle["lenses"][0]["exit_code"] = 2
+        bundle["lenses"][0]["output"] = {
+            "path": out_rel,
+            "sha256": sha256_hex(out_path.read_bytes()),
+        }
         runner._validate_bundle_artifact(
             task_id, bundle, artifact["artifact_id"]
         )
+        # Exit 2 without the synthetic marker is still rejected.
+        forged = copy.deepcopy(marker_output)
+        forged["defects"][0]["rule_id"] = "lens-verdict"
+        atomic_write_bytes(out_path, canonical_bytes(forged))
+        bundle["lenses"][0]["output"]["sha256"] = sha256_hex(
+            out_path.read_bytes()
+        )
+        with self.assertRaises(IntegrityError):
+            runner._validate_bundle_artifact(
+                task_id, bundle, artifact["artifact_id"]
+            )
 
     def test_high_speed_rejects_bundle_lens_profile_mismatch(self):
         task_id = "task-hs-lens-mismatch"

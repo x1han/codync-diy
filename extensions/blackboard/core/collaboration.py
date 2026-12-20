@@ -11,6 +11,7 @@ from typing import Any
 
 from .board import atomic_write_bytes
 from .brief import format_brief
+from .protocol import verify_lens_self_review_exit2
 from .errors import (
     AuthorizationError,
     BoardError,
@@ -463,14 +464,18 @@ class HighSpeedRunner:
         artifact = self.board.get_artifact(task_id, expected_artifact_id)
         lens_bots = {lens["id"]: lens["bot"] for lens in self._runtime["lenses"]}
         producer = artifact.get("producer")
+        task_dir = Path(self.board.task_dir(task_id))
         for entry in bundle.get("lenses") or []:
             if not isinstance(entry, dict):
                 continue
             bot = lens_bots.get(entry.get("role_id"))
-            if isinstance(bot, str) and bot == producer and entry.get("exit_code") != 2:
-                raise IntegrityError(
-                    "review bundle lens bot equals artifact producer (self-review)"
-                )
+            if isinstance(bot, str) and bot == producer:
+                if entry.get("exit_code") != 2 or not verify_lens_self_review_exit2(
+                    entry, task_dir
+                ):
+                    raise IntegrityError(
+                        "review bundle lens bot equals artifact producer (self-review)"
+                    )
         workspace = artifact["workspace"]
         if bundle.get("commit_sha") != workspace["commit_sha"]:
             raise IntegrityError(
@@ -939,6 +944,40 @@ class HighSpeedRunner:
             )
         return result
 
+    def _task_title(self, task_id: str) -> str | None:
+        try:
+            spec = self.board.get_spec(task_id)
+        except Exception:
+            return None
+        if isinstance(spec, dict):
+            title = spec.get("title")
+            if isinstance(title, str) and title.strip():
+                return title
+        return None
+
+    def _task_short_sha(self, task_id: str, state: dict) -> str | None:
+        refs = state.get("final_artifact")
+        if isinstance(refs, dict):
+            commit = refs.get("commit_sha")
+            if isinstance(commit, str) and commit:
+                return commit
+        active_id = state.get("active_artifact_id")
+        if isinstance(active_id, str) and active_id:
+            try:
+                artifact = self.board.get_artifact(task_id, active_id)
+            except Exception:
+                artifact = None
+            if isinstance(artifact, dict):
+                workspace = artifact.get("workspace")
+                if isinstance(workspace, dict):
+                    commit = workspace.get("commit_sha")
+                    if isinstance(commit, str) and commit:
+                        return commit
+        spec_sha = state.get("spec_sha256")
+        if isinstance(spec_sha, str) and spec_sha:
+            return spec_sha
+        return None
+
     def _finish_and_notify_once(
         self, task_id: str, state: dict, actor: str
     ) -> dict:
@@ -961,7 +1000,12 @@ class HighSpeedRunner:
             else None
         )
         brief = format_brief(
-            state["state"], task_id, reason, max_chars=max_chars
+            state["state"],
+            task_id,
+            reason,
+            title=self._task_title(task_id),
+            commit_sha=self._task_short_sha(task_id, state),
+            max_chars=max_chars,
         )
         try:
             self.adapter.notify_human(event_id, task_id, copy.deepcopy(state), brief)

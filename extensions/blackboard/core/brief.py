@@ -1,16 +1,16 @@
-"""Deterministic human-readable notification briefs."""
+"""Deterministic human-readable notification briefs.
+
+Compatibility facade over the repository-root ``core/protocol.py``.
+"""
 
 from __future__ import annotations
 
 from .errors import ValidationError
-
-MAX_BRIEF_LENGTH = 150
-
-
-def _normalize(value: object) -> str:
-    if value is None:
-        return ""
-    return " ".join(str(value).split())
+from .protocol import (
+    MAX_BRIEF_LENGTH,
+    ProtocolError as _ProtocolError,
+    format_brief as _shared_format_brief,
+)
 
 
 def format_brief(
@@ -18,31 +18,22 @@ def format_brief(
     task_id: str,
     reason: str | None = None,
     *,
+    title: str | None = None,
+    commit_sha: str | None = None,
     max_chars: int = MAX_BRIEF_LENGTH,
 ) -> str:
-    """Build a neutral, whitespace-normalized brief capped at max_chars code points."""
-    if (
-        not isinstance(max_chars, int)
-        or isinstance(max_chars, bool)
-        or max_chars < 1
-        or max_chars > MAX_BRIEF_LENGTH
-    ):
-        raise ValidationError(
-            f"max_chars must be an integer between 1 and {MAX_BRIEF_LENGTH}"
+    """Build a neutral, whitespace-normalized brief capped at max_chars."""
+    try:
+        return _shared_format_brief(
+            state,
+            task_id,
+            reason,
+            title=title,
+            commit_sha=commit_sha,
+            max_chars=max_chars,
         )
-    state_text = _normalize(state)
-    task_text = _normalize(task_id)
-    reason_text = _normalize(reason)
-    if reason_text:
-        text = f"Task {task_text} {state_text}: {reason_text}"
-    else:
-        text = f"Task {task_text} {state_text}"
-    text = " ".join(text.split())
-    if len(text) > max_chars:
-        if max_chars == MAX_BRIEF_LENGTH:
-            text = text[: MAX_BRIEF_LENGTH - 3] + "…"
-        elif max_chars == 1:
-            text = text[:1]
-        else:
-            text = text[: max_chars - 1] + "…"
-    return text
+    except _ProtocolError as exc:
+        raise ValidationError(str(exc)) from exc
+
+
+__all__ = ["MAX_BRIEF_LENGTH", "format_brief"]

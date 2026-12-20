@@ -90,11 +90,12 @@ MUTANTS = [
         "missing readback row accepted as empty",
         "test_apply_readback_db_failure_fails_closed_exit2",
         """    if config is None:
-        raise BpcError(
-            2, f"{label}: cannot read back instructions for bot {bot_id} from host database"
+        raise HostError(
+            f"{label}: cannot read back instructions for bot {bot_id} from host database"
         )""",
         """    if config is None:
         config = {"description": ""}""",
+        "core/host.py",
     ),
     (
         "max_chars boundary off by one",
@@ -180,15 +181,20 @@ MUTANTS = [
         "test_apply_token_echo_is_redacted",
         """        return value.replace(token, "[REDACTED]") if token else value""",
         """        return value""",
+        "core/host.py",
     ),
     (
         "path resolve error guard disabled",
         "test_symlink_loop_paths_fail_controlled_no_traceback",
-        """    try:
-        return candidate.resolve()
-    except (RuntimeError, OSError) as error:
-        raise BpcError(2, f"cannot resolve {label} path ({candidate}): {error}")""",
-        """    return candidate.resolve()""",
+        """    except (RuntimeError, OSError) as error:
+        raise StoragePathError(
+            f"cannot resolve {label} path ({candidate}): {error}"
+        ) from error
+    return Path(resolved)""",
+        """    except (RuntimeError, OSError) as error:
+        raise error
+    return Path(resolved)""",
+        "core/storage.py",
     ),
     (
         "lone surrogate UTF-8 check disabled",
@@ -265,26 +271,50 @@ MUTANTS = [
     (
         "capability tag validation disabled",
         "test_profile_and_capability_validation",
-        """    if not isinstance(value, str) or not CAPABILITY_RE.fullmatch(value):""",
-        """    if False:""",
+        """            if not isinstance(tag, str) or not CAPABILITY_RE.fullmatch(tag):""",
+        """            if False:""",
+        "core/profile.py",
     ),
     (
         "governance_role validation disabled",
         "test_profile_and_capability_validation",
         """        if role not in GOVERNANCE_ROLES:""",
         """        if False:""",
+        "core/profile.py",
     ),
     (
         "active company presence check disabled",
         "test_profile_and_capability_validation",
         """        if not active_match:""",
         """        if False:""",
+        "core/profile.py",
     ),
     (
         "default warn_chars reverted to 2200",
         "test_warn_chars_default_2600_and_max_3800",
         """DEFAULT_WARN_CHARS = 2600""",
         """DEFAULT_WARN_CHARS = 2200""",
+    ),
+    (
+        "deleted group mirrors included in active check",
+        "test_check_live_validates_active_group_mirrors",
+        """        if not row["deleted"] and _is_group_mirror_row(row, bot_id)""",
+        """        if _is_group_mirror_row(row, bot_id)""",
+        "core/host.py",
+    ),
+    (
+        "malformed active group mirror accepted",
+        "test_check_live_validates_active_group_mirrors",
+        """        if mirror["malformed"]:""",
+        """        if False:""",
+        "core/host.py",
+    ),
+    (
+        "active group mirror drift check disabled",
+        "test_check_live_validates_active_group_mirrors",
+        """        if fields:""",
+        """        if False:""",
+        "core/host.py",
     ),
 ]
 
@@ -338,11 +368,16 @@ def main() -> int:
 
     caught = 0
     total = len(MUTANTS)
-    for name, pattern, old, new in MUTANTS:
+    for item in MUTANTS:
+        if len(item) == 5:
+            name, pattern, old, new, target_rel = item
+        else:
+            name, pattern, old, new = item
+            target_rel = SCRIPT_REL
         with tempfile.TemporaryDirectory(prefix="bpc-manage-mutant-") as td:
             repo = Path(td) / "repo"
             _copy_repo(repo)
-            target = repo / SCRIPT_REL
+            target = repo / target_rel
             text = target.read_text(encoding="utf-8")
             if isinstance(old, tuple):
                 pairs = list(zip(old, new))

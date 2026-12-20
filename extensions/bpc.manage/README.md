@@ -1,6 +1,6 @@
 # bpc.manage
 
-**Status: Spec v1 / compiler 0.2.0 implemented** — 编译器、只读 `on_demand` 安装、`rollback` 子命令、团队配置 Schema 升级、离线单测与变异测试已实现，并已接入 `registry.json`、`compatibility.json` 与 CI。`team_profile.json` 是仓库根共享层 `schemas/team-profile.schema.json` 定义的唯一 `bpc.manage/v1` 配置，由 `bpc.manage`、`blackboard`（通过其中的 `blackboard` 块）与根入口 `codync-diy sync/check` 共同消费：`bpc.manage` 负责编译、`on_demand` 安装、部署/回滚与漂移检查，根入口负责把同一份 `team_profile.json` 投影到 `outreach` 与 `blackboard`。
+**Status: Spec v1 / compiler 0.3.0 implemented** — 编译器、只读 `on_demand` 安装、`rollback` 子命令、团队配置 Schema 升级、离线单测与变异测试已实现，并已接入 `registry.json`、`compatibility.json` 与 CI。`team_profile.json` 是仓库根共享层 `schemas/team-profile.schema.json` 定义的唯一 `bpc.manage/v1` 配置，由 `bpc.manage`、`blackboard`（通过其中的 `blackboard` 块）与根入口 `codync-diy sync/check` 共同消费：`bpc.manage` 负责编译、`on_demand` 安装、部署/回滚与漂移检查，根入口负责把同一份 `team_profile.json` 投影到 `outreach` 与 `blackboard`。0.3.0 起与根入口共享仓库根 `core/profile.py`、`core/storage.py`、`core/host.py`（语义校验、Python 3.14 安全的路径解析/原子写入、宿主只读访问与活跃群镜像校验）。
 
 本 README 面向维护 Codync bot 常驻指令的管理员与扩展开发者，用于了解 `bpc.manage` 的定位、输入模型、设计原则、目录结构与命令用法。
 
@@ -20,7 +20,7 @@
 - **深层按需指针**：深层流程/清单放到 `on_demand` 的 md 文档，安装到 bot 可读的只读标准路径 `<install-root>/bpc.manage/on_demand/<id>.md`（权限 0444），由触发词按需加载；编译产物中的指针打印真实可读路径，不再输出 `local:` / `builtin:` 符号引用。
 - **对齐两级组织模型**：`team_profile.json` 支持可选 `organization`、`companies[]`（单公司向后兼容）、`members` 映射；成员的 `governance_role` 取 `admin` / `lead` / `member`，`capabilities` 为多选标签（`worker:*` / `lens:*`）。模板按治理角色与能力标签自动选择。
 - **锁定中文红线替换**：manifest 的 `policy` 可指向一个 `locked: true` 的片段（例如 `local:shared/policy.md`）；编译器用该片段替换内置模板里的英文 `hard-red-lines` 节，且该片段整体锁定、只能整片段引用。
-- **只走 updateBot**：`apply` 与 `rollback` 仅调用宿主公开 `POST /api/updateBot`；严禁绕过 `updateBot` 调用私有 API，也不直接写宿主 SQLite。
+- **只走 updateBot**：`apply` 与 `rollback` 仅调用宿主公开 `POST /api/updateBot`；严禁绕过 `updateBot` 调用私有 API，也不直接写宿主 SQLite。`check-live` 与 `apply` 默认校验全部 `deleted=0` 的活跃群聊镜像行与主 bot 配置一致（忽略宿主侧镜像专用字段），镜像漂移会在发送任何请求前阻止 `apply`，写入后仍漂移则返回带回滚快照路径的失败（exit 1）；成功输出包含 `mirrors=N`。
 - **删掉重复操作手册**：工具参数以宿主 MCP Tool Schema 为唯一来源，常驻模板不重复 Tool Schema。
 
 ## 6 项设计原则
