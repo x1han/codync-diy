@@ -10,7 +10,7 @@ codync-diy 是 Codync 的外部增强扩展集合，所有能力都运行在宿�
 |---|---|---|---|
 | [`outreach`](extensions/outreach/README.md) | 1.0.0 | 跨 bot 通信：工作单投递与结果回传、群聊触发、群安全护栏 | bot 需要在私聊或群聊之间传递工作并回收结果时 |
 | [`blackboard`](extensions/blackboard/README.md) | 0.5.0 | 基于共享黑板的开发协作状态机与高速协作层：确定性门禁、独立复验、lens 审阅/直接补丁与多点协作治理 | 中大型、高可靠要求的开发任务需要可验证交付流程时 |
-| [`bpc.manage`](extensions/bpc.manage/README.md) | 0.3.0 | 常驻指令与规则编译器：配置/清单校验、确定性编译、`on_demand` 只读安装、漂移检查、`updateBot` 下发与 `rollback` | 需要按统一配置生成、校验并发布/回滚 bot 常驻指令时 |
+| [`bpc.manage`](extensions/bpc.manage/README.md) | 0.4.0 | 常驻指令与规则编译器：配置/清单校验、确定性编译、`on_demand` 只读安装、漂移检查、`updateBot` 下发与 `rollback` | 需要按统一配置生成、校验并发布/回滚 bot 常驻指令时 |
 
 仓库根入口 `codync-diy`（`tools/cli.py` + 可执行包装，`ops/codync-diy.py` 保留兼容转发）为 L2/L4/L7 的统一集成层：共享 `core/` 提供语义校验、存储/路径安全、宿主只读访问与协议 helper；根入口消费同一份 `team_profile.json`，提供 `init`、`doctor`、`sync`、`check`、`status`、`run`、`rollback`、`gc`、`collab` 子命令。
 
@@ -106,7 +106,7 @@ $CODYNC_HOME/
 - `outreach` 5 个核心模块（`codync-outreach-mcp.py`、`codync-outreach-deliver.py`、`codync-outreach-room.py`、`codync-outreach-state.py`、`codync-outreach-workorder.py`）保持零改动；`group_policy.json` 原有字段、默认值与分层优先级不变，根入口只更新托管字段并保留其余内容。
 - `blackboard` 既有 v0.1.0/v3 任务（无 `collab/marker.json`/`control.json`）行为保持不变，受控任务启用 v0.4.0 广义协作层；仅新增可选只读模块 `core/team_bindings.py` 消费根投影的团队绑定。
 - Team Profile 的唯一 Schema 位于仓库根共享层 `schemas/team-profile.schema.json`（`bpc.manage/v1`），示例在 `schemas/examples/`；`bpc.manage`、`blackboard` 与根入口共同消费这一份配置，不在扩展目录内复制第二套同名 Schema。仅用 `bpc.manage`/outreach 投影的 profile 可省略 `blackboard` 块；`blackboard` 运行时要求该块存在，并在加载时额外校验角色/成员标识唯一、lens bot 引用与 capability 模式一致，外部文件不能通过 `runtime_schema` 跳过校验。
-- `bpc.manage` 保持 `bpc.manage/v1` Schema 标识与既有命令语义；新增 `validate-profile`、`install-on-demand`、`rollback` 与编译选项 `--install-root`/`--codync-home`。旧 `admin`/`workers`/`lenses` 形状的 `team_profile.json` 继续通过校验与编译（见 `schemas/examples/team_profile.legacy.example.json`）；旧清单省略 `budget` 时默认值改为 `warn_chars=2600`、`max_chars=3800`。带 `on_demand` 的清单现在需先运行 `install-on-demand`，且编译类命令会校验已安装只读目标；编译产物中的 `on_demand` 指针输出真实可读路径，不再输出 `local:`/`builtin:` 符号引用。`apply` 现有调用与快照格式保持兼容，`rollback` 消费同一 `bpc.manage/rollback/v1` 快照。
+- `bpc.manage` 保持 `bpc.manage/v1` Schema 标识与既有命令语义；新增 `validate-profile`、`install-on-demand`、`rollback` 与编译选项 `--install-root`/`--codync-home`。旧 `admin`/`workers`/`lenses` 形状的 `team_profile.json` 继续通过校验与编译（见 `schemas/examples/team_profile.legacy.example.json`）；旧清单省略 `budget` 时默认值改为 `warn_chars=1600`、`max_chars=3800`。带 `on_demand` 的清单现在需先运行 `install-on-demand`，且编译类命令会校验已安装只读目标；编译产物中的 `on_demand` 指针输出真实可读路径，不再输出 `local:`/`builtin:` 符号引用。`apply` 现有调用与快照格式保持兼容，`rollback` 消费同一 `bpc.manage/rollback/v1` 快照。
 
 ## 环境与兼容
 
@@ -116,7 +116,7 @@ $CODYNC_HOME/
 - `codync-diy collab run` 需要可用 `claude` CLI（可用 `COLLAB_CLAUDE_BIN` 或 `BENCH_CLAUDE_BIN` 覆盖，单 worker 超时默认 2400 秒，可用 `--timeout` 或 `COLLAB_CLAUDE_TIMEOUT` 覆盖）；外部 `claude` 子进程只接收严格白名单环境变量（基础运行时、locale/XDG、代理/CA、Windows 必要项与 `CLAUDE_*`/`ANTHROPIC_*` 认证命名空间），嵌套会话标记 `CLAUDECODE`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_SSE_PORT` 及 `AWS_*`/`GITHUB_TOKEN`/`GH_TOKEN`/`OPENAI_API_KEY` 等无关/敏感变量不会透传；受信任的 `claude_worker.py` 进程由 `CLIAdapter` 启动，仍继承 runner 环境与 `BENCH_*`/`CODYNC_HOME`。`--permission-mode bypassPermissions` 仅用于受信任的内部 spec/bot 输入，不是 OS/容器隔离，禁止用于不可信外部仓库/输入。
 - `bpc.manage` 的 `validate-profile`/`validate`/`build`/`install-on-demand` 与离线 `diff`（`--against`/`--left`/`--right`）只依赖 Python 3.12 标准库；`check-live`/`diff --live`/`apply`/`rollback` 只读访问 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`；`apply`/`rollback` 仅通过宿主本地 `updateBot` API 下发，编译产物硬上限 3800 字符。
 - 根入口 `codync-diy` 与共享 `core/` 只依赖 Python 3.12 标准库；路径解析使用 `os.path.realpath(..., strict=True)` 受控处理符号链接循环（兼容 Python 3.14 `Path.resolve()` 行为变化）；`sync`/`check`/`doctor`/`rollback` 的离线测试使用临时 `CODYNC_HOME`、临时 SQLite、模拟 HTTP 宿主，不触碰真实 Bot 配置、真实 `group_policy` 或凭据。
-- `pyproject.toml` 声明包名 `codync-diy` 0.5.3、Python `>=3.12`、零第三方依赖，并注册 `codync-diy = tools.cli:main` 入口；wheel 以 package data 包含 `extensions/` 与 `schemas/`（排除 `__pycache__`/字节码）。
+- `pyproject.toml` 声明包名 `codync-diy` 0.5.4、Python `>=3.12`、零第三方依赖，并注册 `codync-diy = tools.cli:main` 入口；wheel 以 package data 包含 `extensions/` 与 `schemas/`（排除 `__pycache__`/字节码）。
 - 共享 lens 输出/缺陷结构校验位于根 `core/protocol.py`（由 blackboard 兼容 facade 复用）；self-review 退出码 `2` 验证同时要求完整 schema、`exit_code=2`、`lens-self-review` 标记与持久化输出 SHA256。
 
 ## 目录导航

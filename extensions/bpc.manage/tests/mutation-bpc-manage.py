@@ -211,8 +211,8 @@ MUTANTS = [
     (
         "on_demand compiled pointer falls back to symbolic ref",
         "test_compiled_output_has_no_dangling_pointers",
-        '''            line = f"- {entry['id']}: triggers [{triggers}] -> {installed}"''',
-        '''            line = f"- {entry['id']}: triggers [{triggers}] -> {entry['ref']}"''',
+        '''            line = f"- {entry['id']}: WHEN {triggers} -> Read {installed}"''',
+        '''            line = f"- {entry['id']}: WHEN {triggers} -> Read {entry['ref']}"''',
     ),
     (
         "on_demand install writes writable mode",
@@ -291,9 +291,44 @@ MUTANTS = [
     ),
     (
         "default warn_chars reverted to 2200",
-        "test_warn_chars_default_2600_and_max_3800",
-        """DEFAULT_WARN_CHARS = 2600""",
+        "test_warn_chars_default_1600_and_max_3800",
+        """DEFAULT_WARN_CHARS = 1600""",
         """DEFAULT_WARN_CHARS = 2200""",
+    ),
+    (
+        "strict-layers forbidden term hit check disabled",
+        "test_strict_layers_rejects_forbidden_terms",
+        '''    def fail(source_label: str, term_text: str) -> None:
+        raise BpcError(
+            1,
+            f"strict-layers: forbidden term '{term_text}' found in {source_label}; "
+            "move company- or org-specific content to the local org layer",
+        )''',
+        '''    def fail(source_label: str, term_text: str) -> None:
+        return
+        raise BpcError(
+            1,
+            f"strict-layers: forbidden term '{term_text}' found in {source_label}; "
+            "move company- or org-specific content to the local org layer",
+        )''',
+    ),
+    (
+        "duplicate normalized rule line check disabled",
+        "test_duplicate_rule_detection_and_normalization",
+        """        if previous is not None:""",
+        """        if False:""",
+    ),
+    (
+        "non-resident pointer filter disabled",
+        "test_non_resident_on_demand_installed_but_not_pointed",
+        """    return entry.get("resident", True)""",
+        """    return True""",
+    ),
+    (
+        "org-index installed path validation disabled",
+        "test_org_index_path_validation_pass_and_fail",
+        """                if installed not in org_index_text:""",
+        """                if False:""",
     ),
     (
         "deleted group mirrors included in active check",

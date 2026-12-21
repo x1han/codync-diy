@@ -101,11 +101,49 @@ def base_manifest(role="worker", bot_id="worker-one", includes=None, **extra):
         else ["builtin:templates/roles/worker.md"],
         "on_demand": [],
         "overrides": [],
-        "budget": {"warn_chars": 2600, "max_chars": 3800},
+        "budget": {"warn_chars": 1600, "max_chars": 3800},
         "deploy": {"target": bot_id, "via": "updateBot"},
     }
     data.update(extra)
     return data
+
+
+def compact_profile():
+    return {
+        "schema": "bpc.manage/v1",
+        "organization": {"id": "acme-corp", "name": "Acme Labs"},
+        "company": {"id": "acme-corp", "name": "Acme Labs"},
+        "members": {
+            "admin-one": {
+                "name": "Avery",
+                "title": "Admin",
+                "governance_role": "admin",
+                "capabilities": [],
+                "identity_anchor": "Maintain.",
+            },
+            "lead-one": {
+                "name": "Briar",
+                "title": "Lead",
+                "governance_role": "lead",
+                "capabilities": [],
+                "identity_anchor": "Coordinate.",
+            },
+            "worker-one": {
+                "name": "Casey",
+                "title": "Worker",
+                "governance_role": "member",
+                "capabilities": ["worker:code"],
+                "identity_anchor": "Execute.",
+            },
+            "lens-one": {
+                "name": "Drew",
+                "title": "Lens",
+                "governance_role": "member",
+                "capabilities": ["lens:verdict_only"],
+                "identity_anchor": "Review.",
+            },
+        },
+    }
 
 
 class Workspace:
@@ -274,9 +312,19 @@ class ExampleAndTemplateTests(unittest.TestCase):
         self.assertIn("Example Organization", text)
         self.assertIn("Governance role: member", text)
         self.assertIn("Capabilities: worker:code", text)
-        self.assertIn("## 硬红线", text)
+        self.assertIn("# Identity", text)
+        self.assertIn("# Core Reflexes (WHEN -> DO)", text)
+        self.assertIn("# Hard Prohibitions (NEVER)", text)
+        self.assertIn("# On-Demand Pointers", text)
+        self.assertNotIn("## 硬红线", text)
         self.assertNotIn("## Hard red lines", text)
+        self.assertNotIn("identity-anchor", text)
+        self.assertNotIn("format-and-aesthetic-ruler", text)
         self.assertIn(str(installed), text)
+        self.assertIn(
+            "- deep-review: WHEN deep review, verification plan -> Read ",
+            text,
+        )
         self.assertNotIn("local:", text)
         self.assertNotIn("builtin:", text)
         self.assertNotIn("{{", text)
@@ -308,7 +356,7 @@ class ExampleAndTemplateTests(unittest.TestCase):
                     "includes": ["builtin:templates/roles/worker.md"],
                     "on_demand": [],
                     "overrides": [],
-                    "budget": {"warn_chars": 2600, "max_chars": 3800},
+                    "budget": {"warn_chars": 1600, "max_chars": 3800},
                     "deploy": {"target": "example-worker-one", "via": "updateBot"},
                 },
                 indent=2,
@@ -334,30 +382,62 @@ class ExampleAndTemplateTests(unittest.TestCase):
         self.assertIn("Governance role: member", text)
         self.assertIn("Capabilities: (none)", text)
 
-    def test_all_four_role_templates_under_warn_chars(self):
+    def test_all_four_role_templates_four_headings_under_1000_chars(self):
+        expected_headings = [
+            "# Identity",
+            "# Core Reflexes (WHEN -> DO)",
+            "# Hard Prohibitions (NEVER)",
+            "# On-Demand Pointers",
+        ]
         cases = [
-            ("admin", "admin-one", "admin.md", "Admin One"),
-            ("lead", "lead-one", "lead.md", "Lead One"),
-            ("worker", "worker-one", "worker.md", "Worker One"),
-            ("lens", "lens-one", "lens.md", "Lens One"),
+            ("admin", "admin-one", "admin.md", "Avery"),
+            ("lead", "lead-one", "lead.md", "Briar"),
+            ("worker", "worker-one", "worker.md", "Casey"),
+            ("lens", "lens-one", "lens.md", "Drew"),
         ]
         for role, bot_id, template, expected_name in cases:
             with self.subTest(role=role):
                 ws = Workspace(self)
-                ws.profile = base_profile()
+                ws.profile = compact_profile()
+                ws.write_local("orgs/index.md", "# Org index\n")
                 ws.manifest = base_manifest(
                     role=role,
                     bot_id=bot_id,
                     includes=[f"builtin:templates/roles/{template}"],
+                    company="acme-corp",
+                    on_demand=[
+                        {
+                            "id": "org-index",
+                            "ref": "local:orgs/index.md",
+                            "triggers": ["org index"],
+                        }
+                    ],
+                    deploy={"target": bot_id, "via": "updateBot"},
                 )
                 ws.setup_files()
+                install = run_cli(ws.compile_args("install-on-demand"))
+                self.assertEqual(install.returncode, 0, install.stderr)
                 out = ws.root / f"{role}.md"
                 proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertNotIn("WARNING", proc.stderr)
                 text = out.read_text(encoding="utf-8")
                 self.assertIn(expected_name, text)
-                self.assertLessEqual(len(text), 2600)
+                self.assertLessEqual(len(text), 1000)
+                headings = [
+                    line for line in text.splitlines() if line.startswith("# ")
+                ]
+                self.assertEqual(headings, expected_headings)
+                for forbidden in (
+                    "identity-anchor",
+                    "hard-red-lines",
+                    "format-and-aesthetic-ruler",
+                    "codync_outreach",
+                    "speak_in_group",
+                    "post_room_line",
+                    "outreach",
+                ):
+                    self.assertNotIn(forbidden, text)
                 summary = parse_summary(proc.stdout)
                 self.assertEqual(summary["budget"], "ok")
 
@@ -532,7 +612,7 @@ class ValidateTests(unittest.TestCase):
         proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         text = out.read_text(encoding="utf-8")
-        self.assertIn("Default mode: facilitating", text)
+        self.assertIn("DO facilitating; mix", text)
         self.assertIn(
             "x-as-a-service 60% / collaboration 30% / facilitating 10%", text
         )
@@ -545,7 +625,7 @@ class ValidateTests(unittest.TestCase):
         proc2 = run_cli(ws.compile_args("build") + ["--out", str(out2)])
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         text2 = out2.read_text(encoding="utf-8")
-        self.assertIn("Default mode: facilitating", text2)
+        self.assertIn("DO facilitating; mix", text2)
         self.assertIn(
             "x-as-a-service 70% / collaboration 20% / facilitating 10%", text2
         )
@@ -805,16 +885,23 @@ class LockAndOverrideTests(unittest.TestCase):
     def test_override_locked_section_exit1(self):
         ws = Workspace(self)
         ws.write_local(
+            "legacy.md",
+            "---\nid: legacy-role\nrole: worker\nlocked: false\n---\n"
+            "<!-- bpc.manage:section id=locked-sec locked=true -->\n"
+            "## Locked sec\n\nLocked body.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
             "patch.md",
             "---\nid: worker-format-patch\n---\n## Patched\n\nNew text.\n",
         )
         ws.manifest = base_manifest(
-            includes=["builtin:templates/roles/worker.md"],
+            includes=["local:legacy.md"],
             overrides=[
                 {
-                    "target": "role-worker#hard-red-lines",
+                    "target": "legacy-role#locked-sec",
                     "with": "local:patch.md",
-                    "reason": "try to replace locked red lines",
+                    "reason": "try to replace locked legacy section",
                 }
             ],
         )
@@ -826,17 +913,25 @@ class LockAndOverrideTests(unittest.TestCase):
     def test_override_reason_required_non_blank(self):
         ws = Workspace(self)
         ws.write_local(
+            "legacy.md",
+            "---\nid: legacy-role\nrole: worker\nlocked: false\n---\n"
+            "<!-- bpc.manage:section id=format locked=false -->\n"
+            "## Format\n\nLegacy format.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
             "patch.md",
             "---\nid: worker-format-patch\n---\n## Format\n\nNew.\n",
         )
         ws.manifest = base_manifest(
+            includes=["local:legacy.md"],
             overrides=[
                 {
-                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "target": "legacy-role#format",
                     "with": "local:patch.md",
                     "reason": "   ",
                 }
-            ]
+            ],
         )
         ws.setup_files()
         self.assertEqual(run_cli(ws.compile_args("validate")).returncode, 1)
@@ -915,16 +1010,23 @@ class LockAndOverrideTests(unittest.TestCase):
     def test_whole_fragment_override_cannot_drop_locked_sections(self):
         ws = Workspace(self)
         ws.write_local(
+            "legacy.md",
+            "---\nid: legacy-role\nrole: worker\nlocked: false\n---\n"
+            "<!-- bpc.manage:section id=locked-sec locked=true -->\n"
+            "## Locked\n\nKeep this.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
             "replacement.md",
             "---\nid: replacement-frag\n---\nReplacement without locks.\n",
         )
         ws.manifest = base_manifest(
-            includes=["builtin:templates/roles/worker.md"],
+            includes=["local:legacy.md"],
             overrides=[
                 {
-                    "target": "role-worker",
+                    "target": "legacy-role",
                     "with": "local:replacement.md",
-                    "reason": "try to replace whole template",
+                    "reason": "try to replace whole legacy fragment",
                 }
             ],
         )
@@ -975,17 +1077,25 @@ class LockAndOverrideTests(unittest.TestCase):
     def test_override_replacement_locked_content_exit1(self):
         ws = Workspace(self)
         ws.write_local(
+            "legacy.md",
+            "---\nid: legacy-role\nrole: worker\nlocked: false\n---\n"
+            "<!-- bpc.manage:section id=format locked=false -->\n"
+            "## Format\n\nLegacy format.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
             "locked-patch.md",
             "---\nid: locked-patch\nlocked: true\n---\nLocked patch.\n",
         )
         ws.manifest = base_manifest(
+            includes=["local:legacy.md"],
             overrides=[
                 {
-                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "target": "legacy-role#format",
                     "with": "local:locked-patch.md",
                     "reason": "locked replacement",
                 }
-            ]
+            ],
         )
         ws.setup_files()
         proc = run_cli(ws.compile_args("validate"))
@@ -995,19 +1105,30 @@ class LockAndOverrideTests(unittest.TestCase):
     def test_override_replacement_redefining_locked_id_exit1(self):
         ws = Workspace(self)
         ws.write_local(
+            "legacy.md",
+            "---\nid: legacy-role\nrole: worker\nlocked: false\n---\n"
+            "<!-- bpc.manage:section id=format locked=false -->\n"
+            "## Format\n\nLegacy format.\n"
+            "<!-- /bpc.manage:section -->\n"
+            "<!-- bpc.manage:section id=guard locked=true -->\n"
+            "## Guard\n\nLocked guard.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
             "repl.md",
-            "---\nid: role-worker\n---\n"
-            "<!-- bpc.manage:section id=hard-red-lines locked=false -->\n"
-            "## Hard red lines\n\nFake red lines.\n",
+            "---\nid: legacy-role\n---\n"
+            "<!-- bpc.manage:section id=guard locked=false -->\n"
+            "## Guard\n\nFake guard.\n",
         )
         ws.manifest = base_manifest(
+            includes=["local:legacy.md"],
             overrides=[
                 {
-                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "target": "legacy-role#format",
                     "with": "local:repl.md",
                     "reason": "replacement redefines locked id",
                 }
-            ]
+            ],
         )
         ws.setup_files()
         proc = run_cli(ws.compile_args("validate"))
@@ -1017,18 +1138,26 @@ class LockAndOverrideTests(unittest.TestCase):
     def test_override_replaces_non_locked_section(self):
         ws = Workspace(self)
         ws.write_local(
+            "legacy.md",
+            "---\nid: legacy-role\nrole: worker\nlocked: false\n---\n"
+            "<!-- bpc.manage:section id=format locked=false -->\n"
+            "## Format\n\nLegacy ruler text.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
             "patch.md",
             "---\nid: worker-format-patch\n---\n"
-            "## Format and aesthetic ruler\n\nPatched ruler.\n",
+            "## Format\n\nPatched ruler.\n",
         )
         ws.manifest = base_manifest(
+            includes=["local:legacy.md"],
             overrides=[
                 {
-                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "target": "legacy-role#format",
                     "with": "local:patch.md",
                     "reason": "shorter format ruler",
                 }
-            ]
+            ],
         )
         ws.setup_files()
         out = ws.root / "out.md"
@@ -1036,7 +1165,7 @@ class LockAndOverrideTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         text = out.read_text(encoding="utf-8")
         self.assertIn("Patched ruler.", text)
-        self.assertNotIn("Lead with the outcome: done", text)
+        self.assertNotIn("Legacy ruler text.", text)
         self.assertNotIn("bpc.manage:section", text)
         self.assertNotIn("worker-format-patch", text)
 
@@ -1129,24 +1258,32 @@ class LockAndOverrideTests(unittest.TestCase):
     def test_conflicting_override_declarations_exit2(self):
         ws = Workspace(self)
         ws.write_local(
+            "legacy.md",
+            "---\nid: legacy-role\nrole: worker\nlocked: false\n---\n"
+            "<!-- bpc.manage:section id=format locked=false -->\n"
+            "## Format\n\nLegacy format.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
             "patch-a.md", "---\nid: patch-a\n---\n## Format\n\nA.\n"
         )
         ws.write_local(
             "patch-b.md", "---\nid: patch-b\n---\n## Format\n\nB.\n"
         )
         ws.manifest = base_manifest(
+            includes=["local:legacy.md"],
             overrides=[
                 {
-                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "target": "legacy-role#format",
                     "with": "local:patch-a.md",
                     "reason": "first",
                 },
                 {
-                    "target": "role-worker#format-and-aesthetic-ruler",
+                    "target": "legacy-role#format",
                     "with": "local:patch-b.md",
                     "reason": "second",
                 },
-            ]
+            ],
         )
         ws.setup_files()
         proc = run_cli(ws.compile_args("validate"))
@@ -1867,7 +2004,7 @@ class LiveTests(unittest.TestCase):
         drift = run_cli(ws.compile_args("diff") + ["--live"], env=env)
         self.assertEqual(drift.returncode, 1)
         self.assertIn("diff: changed", drift.stdout)
-        self.assertIn("+## Identity anchor", drift.stdout)
+        self.assertIn("+# Identity", drift.stdout)
 
 
 class ApplyTests(unittest.TestCase):
@@ -2299,7 +2436,7 @@ class OnDemandTests(unittest.TestCase):
         self.assertEqual(build.returncode, 0, build.stderr)
         text = out.read_text(encoding="utf-8")
         self.assertIn(str(installed), text)
-        self.assertIn("deep-review: triggers [deep review, verification plan]", text)
+        self.assertIn("deep-review: WHEN deep review, verification plan -> Read ", text)
         self.assertNotIn("local:", text)
         self.assertNotIn("builtin:", text)
         self.assertIn("on_demand=1", run_cli(ws.compile_args("validate")).stdout)
@@ -2828,12 +2965,12 @@ def new_shape_profile():
 class SchemaUpgradeTests(unittest.TestCase):
     def test_member_profile_compiles_and_selects_templates(self):
         cases = [
-            ("admin-one", [], "Own team profile", "admin", "(none)"),
-            ("lead-one", [], "Turn goals into bounded tasks", "lead", "(none)"),
-            ("worker-code", [], "Execute assigned work directly", "member", "worker:code"),
-            ("lens-verdict", [], "Review independently against external criteria", "member", "lens:verdict_only"),
-            ("worker-design", [], "Execute assigned work directly", "member", "worker:design, lens:direct_patch"),
-            ("worker-design", ["builtin:templates/roles/lens.md"], "Review independently against external criteria", "member", "worker:design, lens:direct_patch"),
+            ("admin-one", [], "own profile, locks, budgets.", "admin", "(none)"),
+            ("lead-one", [], "bound tasks with acceptance criteria", "lead", "(none)"),
+            ("worker-code", [], "execute and report outcome", "member", "worker:code"),
+            ("lens-verdict", [], "external criteria, not proposer framing", "member", "lens:verdict_only"),
+            ("worker-design", [], "execute and report outcome", "member", "worker:design, lens:direct_patch"),
+            ("worker-design", ["builtin:templates/roles/lens.md"], "external criteria, not proposer framing", "member", "worker:design, lens:direct_patch"),
         ]
         for bot_id, includes, expected_text, governance, caps in cases:
             with self.subTest(bot_id=bot_id, includes=includes):
@@ -2992,13 +3129,22 @@ class SchemaUpgradeTests(unittest.TestCase):
     def test_policy_replacement_requires_locked_fragment(self):
         ws = Workspace(self)
         ws.write_local(
+            "legacy.md",
+            "---\nid: legacy-role\nrole: worker\nlocked: false\n---\n"
+            "<!-- bpc.manage:section id=hard-red-lines locked=true -->\n"
+            "## Hard red lines\n\nLegacy locked red lines.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
             "shared/policy.md",
             "---\nid: shared-policy\nlocked: true\n---\n"
             "<!-- bpc.manage:section id=hard-red-lines locked=true -->\n"
             "## 硬红线\n\n- 只经宿主公开 updateBot 下发。\n"
             "<!-- /bpc.manage:section -->\n",
         )
-        ws.manifest = base_manifest(policy="local:shared/policy.md")
+        ws.manifest = base_manifest(
+            includes=["local:legacy.md"], policy="local:shared/policy.md"
+        )
         ws.setup_files()
         out = ws.root / "out.md"
         proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
@@ -3006,7 +3152,7 @@ class SchemaUpgradeTests(unittest.TestCase):
         text = out.read_text(encoding="utf-8")
         self.assertIn("## 硬红线", text)
         self.assertNotIn("## Hard red lines", text)
-        self.assertNotIn("Never put private names", text)
+        self.assertNotIn("Legacy locked red lines", text)
 
         ws.write_local(
             "shared/policy.md",
@@ -3022,24 +3168,29 @@ class SchemaUpgradeTests(unittest.TestCase):
             "<!-- bpc.manage:section id=hard-red-lines locked=true -->\n"
             "## 硬红线\n\nX\n<!-- /bpc.manage:section -->\n",
         )
-        ws.manifest = base_manifest(policy="local:shared/policy.md#hard-red-lines")
+        ws.manifest = base_manifest(
+            includes=["local:legacy.md"],
+            policy="local:shared/policy.md#hard-red-lines",
+        )
         ws.write_manifest()
         section_ref = run_cli(ws.compile_args("validate"))
         self.assertEqual(section_ref.returncode, 1)
         self.assertIn("whole fragment", section_ref.stderr)
 
-        ws.manifest = base_manifest()
+        ws.manifest = base_manifest(includes=["local:legacy.md"])
         ws.write_manifest()
         default_out = ws.root / "default.md"
         default = run_cli(ws.compile_args("build") + ["--out", str(default_out)])
         self.assertEqual(default.returncode, 0, default.stderr)
-        self.assertIn("## Hard red lines", default_out.read_text(encoding="utf-8"))
+        default_text = default_out.read_text(encoding="utf-8")
+        self.assertIn("## Hard red lines", default_text)
+        self.assertIn("Legacy locked red lines.", default_text)
 
-    def test_warn_chars_default_2600_and_max_3800(self):
+    def test_warn_chars_default_1600_and_max_3800(self):
         ws = Workspace(self)
         ws.write_local("body.md", "---\nid: body-frag\n---\n")
         body = ws.deploy_dir / "body.md"
-        body.write_text("---\nid: body-frag\n---\n" + "A" * 2599 + "\n", encoding="utf-8")
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 1599 + "\n", encoding="utf-8")
         ws.manifest = base_manifest(includes=["local:body.md"])
         del ws.manifest["budget"]
         ws.setup_files()
@@ -3047,21 +3198,717 @@ class SchemaUpgradeTests(unittest.TestCase):
         ok = run_cli(ws.compile_args("build") + ["--out", str(out)])
         self.assertEqual(ok.returncode, 0, ok.stderr)
         summary = parse_summary(ok.stdout)
-        self.assertEqual(int(summary["chars"]), 2600)
+        self.assertEqual(int(summary["chars"]), 1600)
         self.assertEqual(summary["budget"], "ok")
         self.assertNotIn("WARNING", ok.stderr)
 
-        body.write_text("---\nid: body-frag\n---\n" + "A" * 2600 + "\n", encoding="utf-8")
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 1600 + "\n", encoding="utf-8")
         warn = run_cli(ws.compile_args("build") + ["--out", str(out)])
         self.assertEqual(warn.returncode, 0, warn.stderr)
         self.assertEqual(parse_summary(warn.stdout)["budget"], "warn")
         self.assertIn("WARNING", warn.stderr)
-        self.assertIn("warn_chars 2600", warn.stderr)
+        self.assertIn("warn_chars 1600", warn.stderr)
 
         body.write_text("---\nid: body-frag\n---\n" + "A" * 3800 + "\n", encoding="utf-8")
         fail = run_cli(ws.compile_args("build") + ["--out", str(out)])
         self.assertEqual(fail.returncode, 1)
         self.assertIn("max_chars 3800", fail.stderr)
+
+
+class ReservedSectionTests(unittest.TestCase):
+    def test_reserved_sections_merge_order_multiple_contributors(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "id.md",
+            "---\nid: frag-id\n---\n"
+            "<!-- bpc.manage:section id=identity locked=true -->\n"
+            "# Identity\n\nYou are {{bot.name}}.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
+            "a.md",
+            "---\nid: frag-a\n---\n"
+            "<!-- bpc.manage:section id=core-reflexes locked=false -->\n"
+            "# Core Reflexes (WHEN -> DO)\n\n"
+            "- WHEN alpha -> DO first.\n"
+            "<!-- /bpc.manage:section -->\n"
+            "<!-- bpc.manage:section id=hard-prohibitions locked=true -->\n"
+            "# Hard Prohibitions (NEVER)\n\n"
+            "- NEVER alpha ban.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
+            "b.md",
+            "---\nid: frag-b\n---\n"
+            "<!-- bpc.manage:section id=core-reflexes locked=false -->\n"
+            "# Core Reflexes (WHEN -> DO)\n\n"
+            "- WHEN beta -> DO second.\n"
+            "<!-- /bpc.manage:section -->\n"
+            "<!-- bpc.manage:section id=hard-prohibitions locked=true -->\n"
+            "# Hard Prohibitions (NEVER)\n\n"
+            "- NEVER beta ban.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.manifest = base_manifest(
+            includes=["local:id.md", "local:a.md", "local:b.md"]
+        )
+        ws.setup_files()
+        out = ws.root / "out.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertEqual(text.count("# Identity"), 1)
+        self.assertEqual(text.count("# Core Reflexes (WHEN -> DO)"), 1)
+        self.assertEqual(text.count("# Hard Prohibitions (NEVER)"), 1)
+        order = [
+            "You are Worker One.",
+            "- WHEN alpha -> DO first.",
+            "- WHEN beta -> DO second.",
+            "- NEVER alpha ban.",
+            "- NEVER beta ban.",
+        ]
+        positions = [text.index(item) for item in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertLess(
+            text.index("# Identity"), text.index("# Core Reflexes (WHEN -> DO)")
+        )
+        self.assertLess(
+            text.index("# Core Reflexes (WHEN -> DO)"),
+            text.index("# Hard Prohibitions (NEVER)"),
+        )
+
+    def test_reserved_override_and_template_whole_override_rejected(self):
+        targets = [
+            "role-worker#identity",
+            "role-worker#core-reflexes",
+            "role-worker#hard-prohibitions",
+            "role-worker",
+        ]
+        for target in targets:
+            with self.subTest(target=target):
+                ws = Workspace(self)
+                ws.write_local(
+                    "patch.md", "---\nid: patch-frag\n---\nPatch body.\n"
+                )
+                ws.manifest = base_manifest(
+                    includes=["builtin:templates/roles/worker.md"],
+                    overrides=[
+                        {
+                            "target": target,
+                            "with": "local:patch.md",
+                            "reason": "try to override reserved template content",
+                        }
+                    ],
+                )
+                ws.setup_files()
+                proc = run_cli(ws.compile_args("validate"))
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("reserved", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+
+    def test_identity_duplicate_unlocked_and_empty_body_errors(self):
+        # Two distinct fragments contributing identity -> exit 1.
+        ws = Workspace(self)
+        for name in ("id-a.md", "id-b.md"):
+            ws.write_local(
+                name,
+                f"---\nid: {name[:-3]}\n---\n"
+                "<!-- bpc.manage:section id=identity locked=true -->\n"
+                "# Identity\n\nIdentity body.\n"
+                "<!-- /bpc.manage:section -->\n",
+            )
+        ws.manifest = base_manifest(includes=["local:id-a.md", "local:id-b.md"])
+        ws.setup_files()
+        duplicate = run_cli(ws.compile_args("validate"))
+        self.assertEqual(duplicate.returncode, 1, duplicate.stderr)
+        self.assertIn("identity", duplicate.stderr)
+        self.assertIn("exactly one contributor", duplicate.stderr)
+        self.assertNotIn("Traceback", duplicate.stderr)
+
+        # Unlocked identity -> exit 1.
+        ws = Workspace(self)
+        ws.write_local(
+            "id.md",
+            "---\nid: frag-id\n---\n"
+            "<!-- bpc.manage:section id=identity locked=false -->\n"
+            "# Identity\n\nIdentity body.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.manifest = base_manifest(includes=["local:id.md"])
+        ws.setup_files()
+        unlocked = run_cli(ws.compile_args("validate"))
+        self.assertEqual(unlocked.returncode, 1, unlocked.stderr)
+        self.assertIn("identity", unlocked.stderr)
+        self.assertIn("locked", unlocked.stderr)
+
+        # Same fragment address included twice -> duplicate address exit 1.
+        ws = Workspace(self)
+        ws.write_local(
+            "id.md",
+            "---\nid: frag-id\n---\n"
+            "<!-- bpc.manage:section id=identity locked=true -->\n"
+            "# Identity\n\nIdentity body.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.manifest = base_manifest(
+            includes=["local:id.md", "local:id.md#identity"]
+        )
+        ws.setup_files()
+        duplicate_address = run_cli(ws.compile_args("validate"))
+        self.assertEqual(duplicate_address.returncode, 1, duplicate_address.stderr)
+        self.assertIn("duplicate address", duplicate_address.stderr)
+
+        # Empty reserved section body -> exit 1.
+        ws = Workspace(self)
+        ws.write_local(
+            "empty.md",
+            "---\nid: empty-frag\n---\n"
+            "<!-- bpc.manage:section id=core-reflexes locked=false -->\n"
+            "# Core Reflexes (WHEN -> DO)\n\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.manifest = base_manifest(includes=["local:empty.md"])
+        ws.setup_files()
+        empty = run_cli(ws.compile_args("validate"))
+        self.assertEqual(empty.returncode, 1, empty.stderr)
+        self.assertIn("empty body", empty.stderr)
+        self.assertNotIn("Traceback", empty.stderr)
+
+    def test_compiler_owned_on_demand_pointers_section_rejected(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "owned.md",
+            "---\nid: owned-frag\n---\n"
+            "<!-- bpc.manage:section id=on-demand-pointers locked=false -->\n"
+            "## Pointers\n\nFake pointers.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.manifest = base_manifest(includes=["local:owned.md"])
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("compiler-owned", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_policy_with_reserved_template_rejected(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "shared/policy.md",
+            "---\nid: shared-policy\nlocked: true\n---\n"
+            "<!-- bpc.manage:section id=hard-red-lines locked=true -->\n"
+            "## 硬红线\n\n- 只经宿主公开 updateBot 下发。\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.manifest = base_manifest(policy="local:shared/policy.md")
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("policy", proc.stderr)
+        self.assertIn("reserved", proc.stderr)
+        self.assertIn("local org layer", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
+class DuplicateLineTests(unittest.TestCase):
+    def test_duplicate_rule_detection_and_normalization(self):
+        # Same section: list marker, case, whitespace, trailing punctuation.
+        ws = Workspace(self)
+        ws.write_local(
+            "dup.md",
+            "---\nid: dup-frag\n---\n"
+            "<!-- bpc.manage:section id=rules locked=false -->\n"
+            "## Rules\n\n"
+            "- WHEN Check -> DO Verify.\n"
+            "* when   check  ->  do verify。\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.manifest = base_manifest(includes=["local:dup.md"])
+        ws.setup_files()
+        same = run_cli(ws.compile_args("validate"))
+        self.assertEqual(same.returncode, 1, same.stderr)
+        self.assertIn("duplicate instruction line", same.stderr)
+        self.assertIn("when check -> do verify", same.stderr)
+        self.assertIn("Rules", same.stderr)
+        self.assertNotIn("Traceback", same.stderr)
+
+        # Cross-section duplicate with numbered list marker.
+        ws = Workspace(self)
+        ws.write_local(
+            "one.md",
+            "---\nid: frag-one\n---\n"
+            "<!-- bpc.manage:section id=one locked=false -->\n"
+            "## One\n\n- Rule X.\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.write_local(
+            "two.md",
+            "---\nid: frag-two\n---\n"
+            "<!-- bpc.manage:section id=two locked=false -->\n"
+            "## Two\n\n1) rule x\n"
+            "<!-- /bpc.manage:section -->\n",
+        )
+        ws.manifest = base_manifest(includes=["local:one.md", "local:two.md"])
+        ws.setup_files()
+        cross = run_cli(ws.compile_args("validate"))
+        self.assertEqual(cross.returncode, 1, cross.stderr)
+        self.assertIn("duplicate instruction line", cross.stderr)
+        self.assertIn("rule x", cross.stderr)
+        self.assertIn("One", cross.stderr)
+        self.assertIn("Two", cross.stderr)
+
+    def test_duplicate_generated_pointer_and_code_fences_ignored(self):
+        # Generated pointer bullet duplicates a fragment line.
+        ws = Workspace(self)
+        target = str(
+            ws.install_root / "bpc.manage" / "on_demand" / "org-index.md"
+        )
+        ws.write_local("on_demand/index.md", "# Org index\n")
+        ws.write_local(
+            "ptr.md",
+            "---\nid: ptr-frag\n---\n"
+            f"- org-index: WHEN org index -> Read {target}\n",
+        )
+        ws.manifest = base_manifest(
+            includes=["local:ptr.md"],
+            on_demand=[
+                {
+                    "id": "org-index",
+                    "ref": "local:on_demand/index.md",
+                    "triggers": ["org index"],
+                }
+            ],
+        )
+        ws.setup_files()
+        generated = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(generated.returncode, 1, generated.stderr)
+        self.assertIn("duplicate instruction line", generated.stderr)
+        self.assertIn("On-Demand Pointers", generated.stderr)
+        self.assertNotIn("Traceback", generated.stderr)
+
+        # Duplicate lines inside fenced code and punctuation-only lines ignored.
+        ws = Workspace(self)
+        ws.write_local(
+            "fenced.md",
+            "---\nid: fence-frag\n---\n"
+            "Outside one.\n"
+            "```md\n"
+            "- Duplicate fence line.\n"
+            "* duplicate   fence line。\n"
+            "```\n"
+            "Outside two.\n"
+            "---\n"
+            "---\n",
+        )
+        ws.manifest = base_manifest(includes=["local:fenced.md"])
+        ws.setup_files()
+        out = ws.root / "out.md"
+        ok = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("Outside one.", text)
+        self.assertIn("Outside two.", text)
+
+
+class OnDemandResidentTests(unittest.TestCase):
+    def test_non_resident_on_demand_installed_but_not_pointed(self):
+        ws = Workspace(self)
+        ws.write_local("on_demand/deep-review.md", "# Deep review\n")
+        ws.write_local("on_demand/layer3-note.md", "# Layer3 note\n")
+        ws.manifest = base_manifest(
+            on_demand=[
+                {
+                    "id": "deep-review",
+                    "ref": "local:on_demand/deep-review.md",
+                    "triggers": ["deep review"],
+                },
+                {
+                    "id": "layer3-note",
+                    "ref": "local:on_demand/layer3-note.md",
+                    "triggers": ["layer3"],
+                    "resident": False,
+                },
+            ]
+        )
+        ws.setup_files()
+        install = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(install.returncode, 0, install.stderr)
+        resident_target = ws.install_root / "bpc.manage" / "on_demand" / "deep-review.md"
+        layer3_target = ws.install_root / "bpc.manage" / "on_demand" / "layer3-note.md"
+        self.assertTrue(resident_target.is_file())
+        self.assertTrue(layer3_target.is_file())
+
+        validate = run_cli(ws.compile_args("validate"))
+        self.assertEqual(validate.returncode, 0, validate.stderr)
+        self.assertIn("on_demand=2", validate.stdout)
+        out = ws.root / "out.md"
+        build = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(build.returncode, 0, build.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("# On-Demand Pointers", text)
+        self.assertIn("deep-review: WHEN deep review -> Read ", text)
+        self.assertNotIn("layer3-note", text)
+        self.assertNotIn(str(layer3_target), text)
+
+        # Non-resident targets are still hash/mode verified.
+        os.chmod(layer3_target, 0o644)
+        layer3_target.write_text("tampered\n", encoding="utf-8")
+        os.chmod(layer3_target, 0o444)
+        drift = run_cli(ws.compile_args("validate"))
+        self.assertEqual(drift.returncode, 1, drift.stderr)
+        self.assertIn("hash mismatch", drift.stderr)
+        os.chmod(layer3_target, 0o644)
+        layer3_target.unlink()
+        missing = run_cli(ws.compile_args("validate"))
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertIn("not installed", missing.stderr)
+
+        # All non-resident entries -> no pointer section emitted.
+        ws2 = Workspace(self)
+        ws2.write_local("on_demand/only-layer3.md", "# Layer3 only\n")
+        ws2.manifest = base_manifest(
+            on_demand=[
+                {
+                    "id": "only-layer3",
+                    "ref": "local:on_demand/only-layer3.md",
+                    "triggers": ["layer3"],
+                    "resident": False,
+                }
+            ]
+        )
+        ws2.setup_files()
+        install2 = run_cli(ws2.compile_args("install-on-demand"))
+        self.assertEqual(install2.returncode, 0, install2.stderr)
+        out2 = ws2.root / "out2.md"
+        build2 = run_cli(ws2.compile_args("build") + ["--out", str(out2)])
+        self.assertEqual(build2.returncode, 0, build2.stderr)
+        self.assertNotIn("# On-Demand Pointers", out2.read_text(encoding="utf-8"))
+
+    def test_org_index_path_validation_pass_and_fail(self):
+        ws = Workspace(self)
+        ws.write_local("orgs/Staff.md", "# Staff\n")
+        staff_target = str(
+            ws.install_root / "bpc.manage" / "on_demand" / "staff.md"
+        )
+        ws.write_local("orgs/index.md", f"# Org index\n- Staff: {staff_target}\n")
+        ws.manifest = base_manifest(
+            on_demand=[
+                {
+                    "id": "org-index",
+                    "ref": "local:orgs/index.md",
+                    "triggers": ["org index"],
+                },
+                {
+                    "id": "staff",
+                    "ref": "local:orgs/Staff.md",
+                    "triggers": ["staff"],
+                    "resident": False,
+                },
+            ]
+        )
+        ws.setup_files()
+        install = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(install.returncode, 0, install.stderr)
+        validate = run_cli(ws.compile_args("validate"))
+        self.assertEqual(validate.returncode, 0, validate.stderr)
+        out = ws.root / "out.md"
+        build = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(build.returncode, 0, build.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("org-index: WHEN org index -> Read ", text)
+        self.assertNotIn("staff: WHEN", text)
+
+        # Remove the installed path from org-index -> compile fails exit 1
+        # before any write during install-on-demand.
+        ws.write_local("orgs/index.md", "# Org index\n- Staff: missing path\n")
+        failure = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(failure.returncode, 1, failure.stderr)
+        self.assertIn("org-index", failure.stderr)
+        self.assertIn("not listed", failure.stderr)
+        self.assertNotIn("Traceback", failure.stderr)
+
+
+def strict_workspace(
+    testcase,
+    role="worker",
+    bot_id="worker-one",
+    extra_text=None,
+    deploy_target=None,
+    on_demand=None,
+):
+    ws = Workspace(testcase)
+    ws.profile = compact_profile()
+    ws.write_local("orgs/index.md", "# Org index\n")
+    includes = [f"builtin:templates/roles/{role}.md"]
+    if extra_text is not None:
+        ws.write_local(
+            "extra.md", "---\nid: extra-frag\n---\n" + extra_text
+        )
+        includes.append("local:extra.md")
+    if on_demand is None:
+        on_demand = [
+            {
+                "id": "org-index",
+                "ref": "local:orgs/index.md",
+                "triggers": ["org index"],
+            }
+        ]
+    ws.manifest = base_manifest(
+        role=role,
+        bot_id=bot_id,
+        company="acme-corp",
+        includes=includes,
+        on_demand=on_demand,
+        deploy={"target": deploy_target or bot_id, "via": "updateBot"},
+    )
+    ws.setup_files()
+    return ws
+
+
+class StrictLayersTests(unittest.TestCase):
+    def test_strict_layers_passes_clean_fixture_and_public_templates(self):
+        cases = [
+            ("admin", "admin-one", "admin.md"),
+            ("lead", "lead-one", "lead.md"),
+            ("worker", "worker-one", "worker.md"),
+            ("lens", "lens-one", "lens.md"),
+        ]
+        for role, bot_id, _template in cases:
+            with self.subTest(role=role):
+                ws = strict_workspace(self, role=role, bot_id=bot_id)
+                install = run_cli(ws.compile_args("install-on-demand"))
+                self.assertEqual(install.returncode, 0, install.stderr)
+                validate = run_cli(
+                    ws.compile_args("validate") + ["--strict-layers"]
+                )
+                self.assertEqual(validate.returncode, 0, validate.stderr)
+                out = ws.root / f"{role}-strict.md"
+                build = run_cli(
+                    ws.compile_args("build")
+                    + ["--strict-layers", "--out", str(out)]
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                headings = [
+                    line for line in out.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("# ")
+                ]
+                self.assertEqual(
+                    headings,
+                    [
+                        "# Identity",
+                        "# Core Reflexes (WHEN -> DO)",
+                        "# Hard Prohibitions (NEVER)",
+                        "# On-Demand Pointers",
+                    ],
+                )
+
+        # Non-resident Layer3 docs and their content are not scanned.
+        ws = Workspace(self)
+        ws.profile = compact_profile()
+        ws.write_local("orgs/StaffNote.md", "# Staff note\n\nAcme Labs Avery.\n")
+        staff_target = str(
+            ws.install_root / "bpc.manage" / "on_demand" / "staff-note.md"
+        )
+        ws.write_local(
+            "orgs/index.md", f"# Org index\n- Staff note: {staff_target}\n"
+        )
+        ws.manifest = base_manifest(
+            role="worker",
+            bot_id="worker-one",
+            company="acme-corp",
+            includes=["builtin:templates/roles/worker.md"],
+            on_demand=[
+                {
+                    "id": "org-index",
+                    "ref": "local:orgs/index.md",
+                    "triggers": ["org index"],
+                },
+                {
+                    "id": "staff-note",
+                    "ref": "local:orgs/StaffNote.md",
+                    "triggers": ["staff"],
+                    "resident": False,
+                },
+            ],
+            deploy={"target": "worker-one", "via": "updateBot"},
+        )
+        ws.setup_files()
+        install = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(install.returncode, 0, install.stderr)
+        validate = run_cli(ws.compile_args("validate") + ["--strict-layers"])
+        self.assertEqual(validate.returncode, 0, validate.stderr)
+
+    def test_strict_layers_rejects_forbidden_terms(self):
+        cases = [
+            ("company name", "Contact Acme Labs.\n", None, "Acme Labs", None),
+            ("company id", "Org acme-corp.\n", None, "acme-corp", None),
+            ("member name", "Owner Avery.\n", None, "Avery", None),
+            ("member key", "Member admin-one.\n", None, "admin-one", None),
+            ("manifest id", "Bot worker-one.\n", None, "worker-one", None),
+            (
+                "manifest target",
+                "Deploy deploy-bot.\n",
+                "deploy-bot",
+                "deploy-bot",
+                None,
+            ),
+            ("posix home path", "Path /home/demo/secret.\n", None, "/home/", None),
+            ("windows drive path", "Path D:\\secret\\file.\n", None, "D:\\", None),
+            (
+                "retired tool id",
+                "Use codync_outreach.\n",
+                None,
+                "codync_outreach",
+                None,
+            ),
+        ]
+        for label, extra_text, deploy_target, needle, _ in cases:
+            with self.subTest(label=label):
+                ws = strict_workspace(
+                    self,
+                    extra_text=extra_text,
+                    deploy_target=deploy_target,
+                )
+                install = run_cli(ws.compile_args("install-on-demand"))
+                self.assertEqual(install.returncode, 0, install.stderr)
+                proc = run_cli(ws.compile_args("validate") + ["--strict-layers"])
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(needle, proc.stderr)
+                self.assertIn("local org layer", proc.stderr)
+                self.assertIn("local:extra.md", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+
+        # Layer3 org stem is derived from local:orgs/ refs and matched
+        # case-insensitively across resident content.
+        ws = Workspace(self)
+        ws.profile = compact_profile()
+        ws.write_local("orgs/AcmeStaff.md", "# Acme staff\n")
+        staff_target = str(
+            ws.install_root / "bpc.manage" / "on_demand" / "staff.md"
+        )
+        ws.write_local(
+            "orgs/index.md", f"# Org index\n- Staff: {staff_target}\n"
+        )
+        ws.write_local(
+            "extra.md",
+            "---\nid: extra-frag\n---\nRoster acmestaff data.\n",
+        )
+        ws.manifest = base_manifest(
+            role="worker",
+            bot_id="worker-one",
+            company="acme-corp",
+            includes=[
+                "builtin:templates/roles/worker.md",
+                "local:extra.md",
+            ],
+            on_demand=[
+                {
+                    "id": "org-index",
+                    "ref": "local:orgs/index.md",
+                    "triggers": ["org index"],
+                },
+                {
+                    "id": "staff",
+                    "ref": "local:orgs/AcmeStaff.md",
+                    "triggers": ["staff"],
+                    "resident": False,
+                },
+            ],
+            deploy={"target": "worker-one", "via": "updateBot"},
+        )
+        ws.setup_files()
+        install = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(install.returncode, 0, install.stderr)
+        stem = run_cli(ws.compile_args("validate") + ["--strict-layers"])
+        self.assertEqual(stem.returncode, 1, stem.stderr)
+        self.assertIn("AcmeStaff", stem.stderr)
+        self.assertIn("local:extra.md", stem.stderr)
+        self.assertNotIn("Traceback", stem.stderr)
+
+        # Resident on_demand compiled metadata is scanned.
+        ws = strict_workspace(
+            self,
+            on_demand=[
+                {
+                    "id": "org-index",
+                    "ref": "local:orgs/index.md",
+                    "triggers": ["Acme Labs index"],
+                }
+            ],
+        )
+        install = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(install.returncode, 0, install.stderr)
+        metadata = run_cli(ws.compile_args("validate") + ["--strict-layers"])
+        self.assertEqual(metadata.returncode, 1, metadata.stderr)
+        self.assertIn("manifest.on_demand[org-index].triggers[0]", metadata.stderr)
+        self.assertIn("Acme Labs", metadata.stderr)
+
+    def test_strict_layers_requires_exact_four_headings(self):
+        # Missing On-Demand Pointers (no resident pointer) -> exit 1.
+        ws = strict_workspace(self, on_demand=[])
+        missing = run_cli(ws.compile_args("validate") + ["--strict-layers"])
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertIn("H1 headings", missing.stderr)
+        self.assertIn("# On-Demand Pointers", missing.stderr)
+        self.assertNotIn("Traceback", missing.stderr)
+
+        # Extra H1 heading -> exit 1.
+        ws = strict_workspace(self, extra_text="# Extra\n\nExtra body.\n")
+        install = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(install.returncode, 0, install.stderr)
+        extra = run_cli(ws.compile_args("validate") + ["--strict-layers"])
+        self.assertEqual(extra.returncode, 1, extra.stderr)
+        self.assertIn("H1 headings", extra.stderr)
+        self.assertIn("# Extra", extra.stderr)
+
+        # Exact four headings but one empty body -> exit 1.
+        ws = Workspace(self)
+        ws.profile = compact_profile()
+        ws.write_local(
+            "headings.md",
+            "---\nid: headings-frag\n---\n"
+            "# Identity\n\nIdentity body.\n\n"
+            "# Core Reflexes (WHEN -> DO)\n\n"
+            "# Hard Prohibitions (NEVER)\n\nHard body.\n\n"
+            "# On-Demand Pointers\n\nPointer body.\n",
+        )
+        ws.manifest = base_manifest(
+            role="worker",
+            bot_id="worker-one",
+            company="acme-corp",
+            includes=["local:headings.md"],
+            deploy={"target": "worker-one", "via": "updateBot"},
+        )
+        ws.setup_files()
+        empty = run_cli(ws.compile_args("validate") + ["--strict-layers"])
+        self.assertEqual(empty.returncode, 1, empty.stderr)
+        self.assertIn("empty body", empty.stderr)
+        self.assertIn("# Core Reflexes (WHEN -> DO)", empty.stderr)
+        self.assertNotIn("Traceback", empty.stderr)
+
+    def test_strict_layers_enforced_across_compile_commands(self):
+        ws = strict_workspace(self, extra_text="Leak Acme Labs.\n")
+        install = run_cli(ws.compile_args("install-on-demand"))
+        self.assertEqual(install.returncode, 0, install.stderr)
+        out = ws.root / "strict-out.md"
+        against = ws.root / "against.md"
+        against.write_text("old\n", encoding="utf-8")
+        commands = [
+            ws.compile_args("validate") + ["--strict-layers"],
+            ws.compile_args("build")
+            + ["--strict-layers", "--out", str(out)],
+            ws.compile_args("install-on-demand") + ["--strict-layers"],
+            ws.compile_args("diff")
+            + ["--strict-layers", "--against", str(against)],
+            ws.compile_args("check-live") + ["--strict-layers"],
+            ws.compile_args("apply") + ["--strict-layers"],
+        ]
+        for args in commands:
+            with self.subTest(command=args[0]):
+                proc = run_cli(args)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("Acme Labs", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+        self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

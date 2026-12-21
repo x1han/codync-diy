@@ -95,7 +95,7 @@ class SchemaTests(unittest.TestCase):
 
         bpc_manage = data["modules"][2]
         self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
-        self.assertEqual(bpc_manage["version"], "0.3.0")
+        self.assertEqual(bpc_manage["version"], "0.4.0")
         self.assertEqual(bpc_manage["layer"], "L2 instruction compiler")
         self.assertEqual(bpc_manage["entry"], "extensions/bpc.manage/scripts")
         self.assertIs(bpc_manage["frozen"], False)
@@ -112,7 +112,7 @@ class SchemaTests(unittest.TestCase):
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
         root = data["root"]
-        self.assertEqual(root["version"], "0.5.3")
+        self.assertEqual(root["version"], "0.5.4")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertTrue((ROOT / root["entry"]).is_file())
@@ -157,7 +157,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIsInstance(blackboard["requirements"], list)
         self.assertTrue(blackboard["requirements"])
         bpc_manage = data["modules"]["bpc.manage"]
-        self.assertEqual(bpc_manage["version"], "0.3.0")
+        self.assertEqual(bpc_manage["version"], "0.4.0")
         self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
         self.assertNotIn("pinned_tag", bpc_manage)
         self.assertNotIn("pinned_commit", bpc_manage)
@@ -166,7 +166,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("rollback", " ".join(bpc_manage["requirements"]))
         self.assertIn("on_demand", " ".join(bpc_manage["requirements"]))
         root = data["root"]
-        self.assertEqual(root["version"], "0.5.3")
+        self.assertEqual(root["version"], "0.5.4")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertIsInstance(root["requirements"], list)
@@ -926,7 +926,7 @@ class RootCliTests(unittest.TestCase):
     def test_cli_help_version_and_usage_exit_code(self):
         version = self.run_cli(["--version"], direct=True)
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.5.3")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.5.4")
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
         for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc"):
@@ -1579,7 +1579,7 @@ class RootCliTests(unittest.TestCase):
         self.assertIn("[ok] blackboard-hash:", ok_doctor.stdout)
 
 
-# --- shared core modules (v0.5.3) ------------------------------------------
+# --- shared core modules (v0.5.4) ------------------------------------------
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -2004,7 +2004,7 @@ class SharedCoreTests(unittest.TestCase):
 
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["name"], "codync-diy")
-        self.assertEqual(data["project"]["version"], "0.5.3")
+        self.assertEqual(data["project"]["version"], "0.5.4")
         self.assertEqual(data["project"]["requires-python"], ">=3.12")
         self.assertEqual(data["project"]["dependencies"], [])
         self.assertEqual(
@@ -2019,5 +2019,5 @@ class SharedCoreTests(unittest.TestCase):
         from core import projection
         from tools import cli
 
-        self.assertEqual(projection.VERSION, "0.5.3")
-        self.assertEqual(cli.VERSION, "0.5.3")
+        self.assertEqual(projection.VERSION, "0.5.4")
+        self.assertEqual(cli.VERSION, "0.5.4")

@@ -23,10 +23,9 @@
       "summary": "Deeper review checklist loaded only when a trigger matches."
     }
   ],
-  "policy": "local:shared/policy.md",
   "overrides": [],
   "budget": {
-    "warn_chars": 2600,
+    "warn_chars": 1600,
     "max_chars": 3800
   },
   "deploy": {

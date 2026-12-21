@@ -39,7 +39,7 @@ MANIFEST_ROLES = ("admin", "lead", "worker", "lens", "member")
 MODE_NAMES = ("x-as-a-service", "collaboration", "facilitating")
 MIX_KEYS = ("x_as_a_service", "collaboration", "facilitating")
 DEFAULT_MIX = {"x_as_a_service": 80, "collaboration": 15, "facilitating": 5}
-DEFAULT_WARN_CHARS = 2600
+DEFAULT_WARN_CHARS = 1600
 DEFAULT_MAX_CHARS = 3800
 APPLY_HARD_MAX_CHARS = 3800
 HOST_UPDATEBOT_LIMIT = 4000
@@ -102,7 +102,32 @@ FRAGMENT_REF_RE = re.compile(
 )
 ON_DEMAND_SUBDIR = Path("bpc.manage") / "on_demand"
 HARD_RED_LINES_SECTION = "hard-red-lines"
+RESERVED_SECTION_ORDER = ("identity", "core-reflexes", "hard-prohibitions")
+RESERVED_SECTION_HEADINGS = {
+    "identity": "# Identity",
+    "core-reflexes": "# Core Reflexes (WHEN -> DO)",
+    "hard-prohibitions": "# Hard Prohibitions (NEVER)",
+}
+ON_DEMAND_SECTION_ID = "on-demand-pointers"
+ON_DEMAND_HEADING = "# On-Demand Pointers"
+STRICT_EXPECTED_HEADINGS = (
+    "Identity",
+    "Core Reflexes (WHEN -> DO)",
+    "Hard Prohibitions (NEVER)",
+    "On-Demand Pointers",
+)
+GENERIC_LAYER_KEYS = frozenset({"admin", "lead", "worker", "lens"})
+STRICT_RETIRED_TOOL_IDS = (
+    "codync_outreach",
+    "speak_in_group",
+    "post_room_line",
+)
+STRICT_PATH_SUBSTRINGS = ("/home/", "/Users/", "/root/")
+STRICT_WINDOWS_DRIVE_RE = re.compile(r"[A-Za-z]:\\")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+H1_RE = re.compile(r"^#\s+(.+?)\s*$")
+LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+PUNCTUATION_ONLY_RE = re.compile(r"^[\W_]+$")
 OPEN_SECTION_RE = re.compile(r"^<!--\s*bpc\.manage:section\s+(.*?)\s*-->$")
 CLOSE_SECTION_RE = re.compile(r"^<!--\s*/bpc\.manage:section\s*-->$")
 FRONT_MATTER_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*?)\s*$")
@@ -311,7 +336,14 @@ def validate_manifest(manifest) -> None:
     for index, entry in enumerate(on_demand):
         where = f"manifest.on_demand[{index}]"
         check_dict(entry, where)
-        check_keys(entry, {"id", "ref", "triggers", "summary"}, ("id", "ref", "triggers"), where)
+        check_keys(
+            entry,
+            {"id", "ref", "triggers", "summary", "resident"},
+            ("id", "ref", "triggers"),
+            where,
+        )
+        if "resident" in entry and not isinstance(entry["resident"], bool):
+            raise BpcError(1, f"{where}.resident: expected boolean")
         check_slug(entry["id"], f"{where}.id")
         if entry["id"] in seen_on_demand_ids:
             raise BpcError(1, f"{where}.id: duplicate on_demand id {entry['id']!r}")
@@ -694,6 +726,7 @@ class Fragment:
     locked: bool
     items: list  # TextItem | Section
     sections: dict[str, Section]
+    raw_text: str = ""
 
 
 def _fence_marker(line: str):
@@ -832,6 +865,11 @@ def parse_fragment(path: Path, ref: str) -> Fragment:
             section_id = attrs["id"]
             if not SECTION_ID_RE.fullmatch(section_id):
                 raise BpcError(2, f"{ref}:{lineno}: malformed section id {section_id!r}")
+            if section_id == ON_DEMAND_SECTION_ID:
+                raise BpcError(
+                    1,
+                    f"{ref}:{lineno}: section id '{ON_DEMAND_SECTION_ID}' is compiler-owned and cannot be defined",
+                )
             if attrs["locked"] not in ("true", "false"):
                 raise BpcError(
                     2, f"{ref}:{lineno}: invalid section locked value {attrs['locked']!r}"
@@ -899,6 +937,7 @@ def parse_fragment(path: Path, ref: str) -> Fragment:
         locked=fragment_locked,
         items=items,
         sections=sections,
+        raw_text=raw,
     )
 
 
@@ -993,6 +1032,22 @@ class Definition:
 
 
 @dataclass
+class ReservedContribution:
+    ref: str
+    fragment: Fragment
+    section: Section
+
+
+@dataclass
+class CompilePlan:
+    units: list[Unit]
+    definitions: dict
+    overrides: dict
+    reserved: dict[str, list[ReservedContribution]]
+    scanned_fragments: list[tuple[str, Fragment]]
+
+
+@dataclass
 class OverridePlan:
     target: str
     with_ref: str
@@ -1035,6 +1090,12 @@ def build_compile_plan(
 ):
     units: list[Unit] = []
     definitions: dict[str, list[Definition]] = {}
+    reserved: dict[str, list[ReservedContribution]] = {
+        section_id: [] for section_id in RESERVED_SECTION_ORDER
+    }
+    reserved_addresses: set[str] = set()
+    reserved_fragment_ids: set[str] = set()
+    scanned_fragments: list[tuple[str, Fragment]] = []
 
     def skip_template_section(fragment: Fragment, section: Section) -> bool:
         return (
@@ -1047,6 +1108,7 @@ def build_compile_plan(
         fragment, section = load_fragment_ref(
             ref, local_root, builtin_root, manifest["role"], allowed_templates
         )
+        scanned_fragments.append((f"fragment {ref}", fragment))
         if section is None:
             unit = Unit(ref=ref, fragment=fragment, section=None, kind="whole")
             defs = [
@@ -1059,6 +1121,13 @@ def build_compile_plan(
                 )
             ]
             for sec in fragment.sections.values():
+                if sec.id in RESERVED_SECTION_ORDER:
+                    reserved[sec.id].append(
+                        ReservedContribution(ref=ref, fragment=fragment, section=sec)
+                    )
+                    reserved_addresses.add(f"{fragment.id}#{sec.id}")
+                    reserved_fragment_ids.add(fragment.id)
+                    continue
                 if skip_template_section(fragment, sec):
                     continue
                 defs.append(
@@ -1072,7 +1141,14 @@ def build_compile_plan(
                 )
         else:
             unit = Unit(ref=ref, fragment=fragment, section=section, kind="section")
-            if skip_template_section(fragment, section):
+            if section.id in RESERVED_SECTION_ORDER:
+                reserved[section.id].append(
+                    ReservedContribution(ref=ref, fragment=fragment, section=section)
+                )
+                reserved_addresses.add(f"{fragment.id}#{section.id}")
+                reserved_fragment_ids.add(fragment.id)
+                defs = []
+            elif skip_template_section(fragment, section):
                 defs = []
             else:
                 defs = [
@@ -1088,6 +1164,40 @@ def build_compile_plan(
         for definition in defs:
             definitions.setdefault(definition.address, []).append(definition)
         check_fragment_variables(fragment, values)
+
+    if policy_fragment is not None and any(
+        reserved[section_id] for section_id in RESERVED_SECTION_ORDER
+    ):
+        raise BpcError(
+            1,
+            "manifest.policy cannot be combined with reserved 4-section templates; move company rules to the local org layer",
+        )
+
+    for section_id in RESERVED_SECTION_ORDER:
+        seen_addresses: set[str] = set()
+        for contribution in reserved[section_id]:
+            address = f"{contribution.fragment.id}#{contribution.section.id}"
+            if address in seen_addresses:
+                raise BpcError(
+                    1,
+                    f"duplicate address '{address}' without a declared override",
+                )
+            seen_addresses.add(address)
+
+    identity_contributions = reserved["identity"]
+    if len(identity_contributions) > 1:
+        names = ", ".join(
+            f"{item.fragment.id}#{item.section.id}"
+            for item in identity_contributions
+        )
+        raise BpcError(
+            1,
+            f"reserved section 'identity' must have exactly one contributor (found: {names})",
+        )
+    if len(identity_contributions) == 1:
+        only = identity_contributions[0]
+        if not section_locked(only.fragment, only.section):
+            raise BpcError(1, "reserved section 'identity' must be locked: true")
 
     policy_ref = manifest.get("policy")
     if policy_fragment is not None:
@@ -1131,6 +1241,16 @@ def build_compile_plan(
                 2, f"conflicting override declarations for target '{target}'"
             )
         entry = entries[0]
+        if target in reserved_addresses:
+            raise BpcError(
+                1,
+                f"override target '{target}' is a reserved merged section and cannot be overridden",
+            )
+        if "#" not in target and target in reserved_fragment_ids:
+            raise BpcError(
+                1,
+                f"override target '{target}' is a fragment containing reserved sections and cannot be overridden",
+            )
         if target not in definitions:
             raise BpcError(
                 1, f"override target '{target}' is dangling (not defined by includes)"
@@ -1151,6 +1271,17 @@ def build_compile_plan(
             builtin_root,
             manifest["role"],
             allowed_templates,
+        )
+        if any(
+            sec.id in RESERVED_SECTION_ORDER
+            for sec in replacement_fragment.sections.values()
+        ):
+            raise BpcError(
+                1,
+                f"override replacement '{entry['with']}' cannot define reserved merged sections",
+            )
+        scanned_fragments.append(
+            (f"override replacement {entry['with']}", replacement_fragment)
         )
         check_fragment_variables(replacement_fragment, values)
         if replacement_section is not None:
@@ -1226,7 +1357,13 @@ def build_compile_plan(
                     f"duplicate address '{address}' without a declared override",
                 )
 
-    return units, definitions, overrides
+    return CompilePlan(
+        units=units,
+        definitions=definitions,
+        overrides=overrides,
+        reserved=reserved,
+        scanned_fragments=scanned_fragments,
+    )
 
 
 def _trim_rendered(lines: list[str]) -> list[str]:
@@ -1239,6 +1376,10 @@ def _trim_rendered(lines: list[str]) -> list[str]:
     return lines[start:end]
 
 
+def on_demand_is_resident(entry: dict) -> bool:
+    return entry.get("resident", True)
+
+
 def render_compiled(
     units: list[Unit],
     overrides: dict[str, OverridePlan],
@@ -1246,10 +1387,35 @@ def render_compiled(
     manifest: dict,
     policy_fragment: Fragment | None = None,
     installed_paths: dict[str, str] | None = None,
+    reserved: dict[str, list[ReservedContribution]] | None = None,
 ) -> str:
     blocks: list[str] = []
     emitted: set[str] = set()
     policy_emitted = False
+
+    if reserved:
+        for section_id in RESERVED_SECTION_ORDER:
+            contributions = reserved.get(section_id, [])
+            if not contributions:
+                continue
+            bodies: list[str] = []
+            for contribution in contributions:
+                fragment = contribution.fragment
+                section = contribution.section
+                rendered_body = [
+                    substitute_line(line, values, fragment.ref, lineno)
+                    for lineno, line in section.lines[1:]
+                ]
+                trimmed = _trim_rendered(rendered_body)
+                if not trimmed:
+                    raise BpcError(
+                        1,
+                        f"{fragment.ref}: reserved section '{section.id}' has an empty body",
+                    )
+                bodies.append("\n".join(trimmed))
+            blocks.append(
+                f"{RESERVED_SECTION_HEADINGS[section_id]}\n\n" + "\n".join(bodies)
+            )
 
     def emit_lines(fragment: Fragment, raw_lines: list[tuple[int, str]]) -> None:
         rendered = [
@@ -1297,6 +1463,8 @@ def render_compiled(
                 if isinstance(item, TextItem):
                     emit_lines(fragment, item.lines)
                 else:
+                    if item.id in RESERVED_SECTION_ORDER:
+                        continue
                     if (
                         policy_fragment is not None
                         and fragment.role is not None
@@ -1314,6 +1482,8 @@ def render_compiled(
                         emit_section(fragment, item)
         else:
             section = unit.section
+            if section.id in RESERVED_SECTION_ORDER:
+                continue
             if (
                 policy_fragment is not None
                 and fragment.role is not None
@@ -1334,17 +1504,20 @@ def render_compiled(
         emit_policy()
 
     on_demand = manifest.get("on_demand", [])
-    if on_demand:
+    resident_entries = [
+        entry for entry in on_demand if on_demand_is_resident(entry)
+    ]
+    if resident_entries:
         paths = installed_paths or {}
-        lines = ["## On-demand pointers", ""]
-        for entry in on_demand:
+        lines = [ON_DEMAND_HEADING, ""]
+        for entry in resident_entries:
             triggers = ", ".join(entry["triggers"])
             installed = paths.get(entry["id"])
             if not installed:
                 raise BpcError(
                     2, f"on_demand pointer '{entry['id']}' has no resolved install path"
                 )
-            line = f"- {entry['id']}: triggers [{triggers}] -> {installed}"
+            line = f"- {entry['id']}: WHEN {triggers} -> Read {installed}"
             if entry.get("summary"):
                 line += f" - {entry['summary']}"
             lines.append(line)
@@ -1354,6 +1527,248 @@ def render_compiled(
     if compiled:
         compiled += "\n"
     return compiled
+
+
+def normalize_rule_line(line: str) -> str:
+    text = LIST_MARKER_RE.sub("", line, count=1)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = text.rstrip("。.;；,，").strip()
+    if not text or PUNCTUATION_ONLY_RE.match(text):
+        return ""
+    return text.casefold()
+
+
+def check_duplicate_lines(text: str) -> None:
+    seen: dict[str, tuple[int, str]] = {}
+    current_heading = ""
+    fence_char: str | None = None
+    fence_len = 0
+    for lineno, line in enumerate(text.splitlines(), 1):
+        fence = _fence_marker(line)
+        if fence_char is not None:
+            if (
+                fence
+                and fence[0][0] == fence_char
+                and len(fence[0]) >= fence_len
+                and not fence[1].strip()
+            ):
+                fence_char = None
+                fence_len = 0
+            continue
+        if fence:
+            fence_char = fence[0][0]
+            fence_len = len(fence[0])
+            continue
+        stripped = line.strip()
+        if not stripped:
+            continue
+        heading = HEADING_RE.match(stripped)
+        if heading:
+            current_heading = heading.group(2)
+            continue
+        normalized = normalize_rule_line(line)
+        if not normalized:
+            continue
+        previous = seen.get(normalized)
+        if previous is not None:
+            first_line, first_heading = previous
+            raise BpcError(
+                1,
+                f"duplicate instruction line '{normalized}' "
+                f"(sections: '{first_heading}' line {first_line}, "
+                f"'{current_heading}' line {lineno})",
+            )
+        seen[normalized] = (lineno, current_heading)
+
+
+def derive_strict_terms(profile: dict, manifest: dict) -> set[str]:
+    terms: set[str] = set()
+
+    def add(value) -> None:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                terms.add(stripped)
+
+    organization = profile.get("organization")
+    if isinstance(organization, dict):
+        add(organization.get("id"))
+        add(organization.get("name"))
+    company = profile.get("company")
+    if isinstance(company, dict):
+        add(company.get("id"))
+        add(company.get("name"))
+    for item in profile.get("companies", []) or []:
+        if isinstance(item, dict):
+            add(item.get("id"))
+            add(item.get("name"))
+    for slot in ("admin", "lead"):
+        entry = profile.get(slot)
+        if isinstance(entry, dict):
+            add(entry.get("name"))
+    for mapping_key in ("workers", "lenses"):
+        mapping = profile.get(mapping_key) or {}
+        if isinstance(mapping, dict):
+            for key, entry in mapping.items():
+                if key.lower() not in GENERIC_LAYER_KEYS:
+                    add(key)
+                if isinstance(entry, dict):
+                    add(entry.get("name"))
+    members = profile.get("members") or {}
+    if isinstance(members, dict):
+        for key, entry in members.items():
+            if key.lower() not in GENERIC_LAYER_KEYS:
+                add(key)
+            if isinstance(entry, dict):
+                add(entry.get("name"))
+    add(manifest.get("id"))
+    deploy = manifest.get("deploy")
+    if isinstance(deploy, dict):
+        add(deploy.get("target"))
+
+    refs: list[str] = []
+    for ref in manifest.get("includes", []) or []:
+        if isinstance(ref, str):
+            refs.append(ref)
+    for entry in manifest.get("on_demand", []) or []:
+        if isinstance(entry, dict) and isinstance(entry.get("ref"), str):
+            refs.append(entry["ref"])
+    for ref in refs:
+        target_ref = ref.split("#", 1)[0]
+        if target_ref.startswith("local:orgs/"):
+            path_part = target_ref[len("local:") :]
+            filename = path_part.rsplit("/", 1)[-1]
+            stem = filename.split(".", 1)[0] if "." in filename else filename
+            if stem and stem.lower() not in ("index", "org"):
+                add(stem)
+
+    return terms
+
+
+def build_strict_sources(
+    plan: CompilePlan,
+    manifest: dict,
+    policy_fragment: Fragment | None,
+    policy_ref: str | None,
+) -> list[tuple[str, str]]:
+    sources: list[tuple[str, str]] = [
+        (label, fragment.raw_text)
+        for label, fragment in plan.scanned_fragments
+    ]
+    if policy_fragment is not None:
+        sources.append(
+            (
+                f"policy {policy_ref or policy_fragment.ref}",
+                policy_fragment.raw_text,
+            )
+        )
+    for entry in manifest.get("on_demand", []) or []:
+        if not on_demand_is_resident(entry):
+            continue
+        entry_id = entry["id"]
+        sources.append((f"manifest.on_demand[{entry_id}].id", entry_id))
+        for index, trigger in enumerate(entry["triggers"]):
+            sources.append(
+                (f"manifest.on_demand[{entry_id}].triggers[{index}]", trigger)
+            )
+        if entry.get("summary"):
+            sources.append(
+                (f"manifest.on_demand[{entry_id}].summary", entry["summary"])
+            )
+    return sources
+
+
+def check_strict_layers(
+    sources: list[tuple[str, str]], terms: set[str]
+) -> None:
+    ordered_terms = sorted(terms, key=lambda item: (item.casefold(), item))
+    ascii_patterns = [
+        (
+            term,
+            re.compile(
+                r"(?<![A-Za-z0-9])"
+                + re.escape(term)
+                + r"(?![A-Za-z0-9])",
+                re.IGNORECASE,
+            ),
+        )
+        for term in ordered_terms
+        if term.isascii()
+    ]
+    non_ascii_terms = [term for term in ordered_terms if not term.isascii()]
+
+    def fail(source_label: str, term_text: str) -> None:
+        raise BpcError(
+            1,
+            f"strict-layers: forbidden term '{term_text}' found in {source_label}; "
+            "move company- or org-specific content to the local org layer",
+        )
+
+    for source_label, source_text in sources:
+        for term, pattern in ascii_patterns:
+            if pattern.search(source_text):
+                fail(source_label, term)
+        folded = source_text.casefold()
+        for term in non_ascii_terms:
+            if term.casefold() in folded:
+                fail(source_label, term)
+        for substring in STRICT_PATH_SUBSTRINGS:
+            if substring in source_text:
+                fail(source_label, substring)
+        drive_match = STRICT_WINDOWS_DRIVE_RE.search(source_text)
+        if drive_match:
+            fail(source_label, drive_match.group(0))
+        for tool_id in STRICT_RETIRED_TOOL_IDS:
+            pattern = re.compile(
+                r"(?<![A-Za-z0-9])"
+                + re.escape(tool_id)
+                + r"(?![A-Za-z0-9])",
+                re.IGNORECASE,
+            )
+            if pattern.search(source_text):
+                fail(source_label, tool_id)
+
+
+def check_strict_headings(text: str) -> None:
+    headings: list[list] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines():
+        fence = _fence_marker(line)
+        if fence_char is not None:
+            if (
+                fence
+                and fence[0][0] == fence_char
+                and len(fence[0]) >= fence_len
+                and not fence[1].strip()
+            ):
+                fence_char = None
+                fence_len = 0
+            continue
+        if fence:
+            fence_char = fence[0][0]
+            fence_len = len(fence[0])
+            continue
+        stripped = line.strip()
+        h1 = H1_RE.match(stripped)
+        if h1:
+            headings.append([h1.group(1), False])
+        elif headings and stripped:
+            headings[-1][1] = True
+    titles = tuple(item[0] for item in headings)
+    if titles != STRICT_EXPECTED_HEADINGS:
+        expected = ", ".join(f"# {title}" for title in STRICT_EXPECTED_HEADINGS)
+        found = ", ".join(f"# {title}" for title in titles) or "(none)"
+        raise BpcError(
+            1,
+            f"strict-layers: compiled H1 headings must be exactly {expected} in order (found: {found})",
+        )
+    for title, has_body in headings:
+        if not has_body:
+            raise BpcError(
+                1,
+                f"strict-layers: compiled section '# {title}' has an empty body",
+            )
 
 
 def resolve_on_demand_install_root(
@@ -1490,6 +1905,7 @@ def compile_project(
     install_root: str | None = None,
     codync_home: str | None = None,
     verify_installed: bool = True,
+    strict_layers: bool = False,
 ) -> CompileResult:
     profile = load_json(Path(profile_path), "team_profile")
     manifest = load_json(Path(manifest_path), "manifest")
@@ -1556,7 +1972,8 @@ def compile_project(
             )
 
     policy_fragment = None
-    if manifest.get("policy"):
+    policy_ref = manifest.get("policy")
+    if policy_ref:
         policy_ref = manifest["policy"]
         policy_path, policy_section = resolve_fragment_path(
             policy_ref, local_path, builtin_path
@@ -1578,7 +1995,7 @@ def compile_project(
             )
         check_fragment_variables(policy_fragment, values)
 
-    units, _definitions, overrides = build_compile_plan(
+    plan = build_compile_plan(
         manifest,
         values,
         local_path,
@@ -1595,12 +2012,14 @@ def compile_project(
         resolved_install_root = resolve_on_demand_install_root(
             install_root, manifest, local_path, codync_home
         )
+        on_demand_sources: dict[str, str] = {}
         for entry in manifest["on_demand"]:
             source_path, section_id, data, source_sha = read_on_demand_source(
                 entry["ref"], local_path, builtin_path
             )
             target = safe_installed_path(resolved_install_root, entry["id"])
             installed_paths[entry["id"]] = str(target)
+            on_demand_sources[entry["id"]] = data.decode("utf-8")
             on_demand_plan.append(
                 {
                     "id": entry["id"],
@@ -1610,19 +2029,52 @@ def compile_project(
                     "source_bytes": data,
                     "source_sha256": source_sha,
                     "target_path": target,
+                    "resident": on_demand_is_resident(entry),
                 }
             )
             if verify_installed:
                 verify_on_demand_installed(entry["id"], source_sha, target)
+        org_index_entry = next(
+            (
+                entry
+                for entry in manifest["on_demand"]
+                if entry["id"] == "org-index" and on_demand_is_resident(entry)
+            ),
+            None,
+        )
+        if org_index_entry is not None:
+            org_index_text = on_demand_sources["org-index"]
+            for entry in manifest["on_demand"]:
+                if on_demand_is_resident(entry):
+                    continue
+                if not entry["ref"].startswith("local:orgs/"):
+                    continue
+                installed = installed_paths[entry["id"]]
+                if installed not in org_index_text:
+                    raise BpcError(
+                        1,
+                        f"on_demand entry '{entry['id']}' installed path '{installed}' "
+                        "is not listed in the resident org-index source; check the on_demand install root",
+                    )
 
     text = render_compiled(
-        units,
-        overrides,
+        plan.units,
+        plan.overrides,
         values,
         manifest,
         policy_fragment=policy_fragment,
         installed_paths=installed_paths,
+        reserved=plan.reserved,
     )
+    check_duplicate_lines(text)
+    if strict_layers:
+        strict_sources = build_strict_sources(
+            plan, manifest, policy_fragment, policy_ref
+        )
+        check_strict_layers(
+            strict_sources, derive_strict_terms(profile, manifest)
+        )
+        check_strict_headings(text)
     chars = len(text)
     if chars > max_chars:
         raise BpcError(
@@ -1917,6 +2369,7 @@ def _compile_from_args(args, **kwargs) -> CompileResult:
         args.builtin_root,
         install_root=getattr(args, "install_root", None),
         codync_home=getattr(args, "codync_home", None),
+        strict_layers=getattr(args, "strict_layers", False),
         **kwargs,
     )
 
@@ -2365,6 +2818,11 @@ def add_compile_options(parser: argparse.ArgumentParser, required: bool = True) 
     )
     parser.add_argument(
         "--codync-home", help="Codync home directory (default: CODYNC_HOME or ~/.codync)"
+    )
+    parser.add_argument(
+        "--strict-layers",
+        action="store_true",
+        help="reject org-specific terms in resident public-layer content and require the exact 4 H1 sections",
     )
 
 

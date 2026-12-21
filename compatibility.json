@@ -41,21 +41,22 @@
       ]
     },
     "bpc.manage": {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "path": "extensions/bpc.manage",
       "requirements": [
         "Python 3.12 (stdlib only; no third-party runtime dependencies)",
         "validate-profile, validate, build, install-on-demand, and offline diff (--against, --left/--right) require no codync-host runtime dependency; tested baseline codync-host 2.64.3",
         "install-on-demand and compiled commands resolve the on_demand install root via --install-root, manifest on_demand_install_root, the host bot config.cwd read from $CODYNC_HOME/codync.db, or $CODYNC_HOME/bots/<bot-id>/workspace; installed documents are read-only (0444) and hash-verified",
         "check-live and diff --live read $CODYNC_HOME/codync.db read-only and require a readable non-empty $CODYNC_HOME/token",
-        "apply and rollback write only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions are hard-capped at 3800 characters (host updateBot limit is 4000); rollback consumes existing bpc.manage/rollback/v1 snapshots and verifies readback hash",
+        "apply and rollback write only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions use 4-section templates (identity/core-reflexes/hard-prohibitions + generated on-demand-pointers), warn at 1600 chars by default, and are hard-capped at 3800 characters (host updateBot limit is 4000); rollback consumes existing bpc.manage/rollback/v1 snapshots and verifies readback hash",
+        "on_demand entries support resident true/false (Layer3 non-resident docs are installed/hash-verified but omitted from compiled pointers); --strict-layers scans resident public-layer content for dynamic org/company/member/manifest/Layer3-stem terms, private paths, and retired tool ids",
         "shared team_profile.json schema bpc.manage/v1 supports the new organization/companies/members shape and remains backward compatible with admin/workers/lenses profiles",
         "Uses repository-root core/profile.py, core/storage.py, and core/host.py; check-live and apply validate all deleted=0 active group mirror rows against the main bot record by default"
       ]
     }
   },
   "root": {
-    "version": "0.5.3",
+    "version": "0.5.4",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "requirements": [

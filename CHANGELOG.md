@@ -5,6 +5,41 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.5.4 — 2026-12-21
+
+- `bpc.manage` 3-layer + WHEN->DO/NEVER redesign (compiler 0.4.0):
+  - Public 4-section role templates (`admin`, `lead`, `lens`, `worker`) now
+    declare only three reserved sections (`identity`, `core-reflexes`,
+    `hard-prohibitions`) with fixed headings; legacy sections
+    `identity-anchor`, `hard-red-lines`, and `format-and-aesthetic-ruler` are
+    removed. Templates are dense (~1000 chars compiled with one `org-index`
+    pointer), generic, and free of private names/paths/retired tool ids.
+  - Compiler merges reserved sections globally in canonical order
+    (`# Identity`, `# Core Reflexes (WHEN -> DO)`, `# Hard Prohibitions
+    (NEVER)`), enforces single locked `identity` contributor, allows
+    cross-fragment merge for `core-reflexes`/`hard-prohibitions`, rejects
+    overrides targeting reserved sections or templates, rejects `policy`
+    combined with reserved sections, rejects compiler-owned
+    `on-demand-pointers` fragments, and renders legacy non-reserved fragments
+    after reserved sections.
+  - Generated `# On-Demand Pointers` section only includes resident
+    `on_demand` entries; new optional `on_demand[].resident` (default true)
+    lets Layer3 docs be installed/verified while omitted from compiled
+    pointers. Non-resident `local:orgs/*` entries are checked against the
+    resident `org-index` source path list.
+  - Compiler always detects duplicate normalized rule lines (list markers,
+    whitespace, case, trailing punctuation) across sections and generated
+    pointers, ignoring headings and fenced code blocks.
+  - New global `--strict-layers` compile option scans resident included
+    fragments, legacy policy, and resident on_demand metadata for dynamic
+    org/company/member/manifest/Layer3-stem terms plus fixed private path
+    prefixes and retired tool ids, and requires exact 4 H1 headings with
+    non-empty bodies.
+  - Default `warn_chars` lowered to 1600 (max stays 3800); schema/example/
+    SPEC/README updated, including the legacy-only `policy` note.
+- Root version 0.5.4; `bpc.manage` 0.4.0; blackboard 0.5.0 and outreach
+  1.0.0 unchanged.
+
 ## 0.5.3 — 2026-12-21
 
 - `codync-diy collab run`: adds a per-repo non-blocking lock at

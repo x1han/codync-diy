@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:bpc.manage:schema:manifest:v1",
   "title": "bpc.manage per-bot manifest",
-  "description": "Minimal per-bot manifest for bpc.manage. Binds one bot to the team profile and declares role, interaction-mode defaults, included fragments, on-demand pointers, optional locked policy replacement, optional install root, declared overrides, budget, and deploy target. The document schema identifier is 'bpc.manage/v1'.",
+  "description": "Minimal per-bot manifest for bpc.manage. Binds one bot to the team profile and declares role, interaction-mode defaults, included fragments, resident/non-resident on-demand pointers, optional legacy locked policy replacement, optional install root, declared overrides, budget, and deploy target. New manifests use the 4-section public role templates (identity, core-reflexes, hard-prohibitions, generated on-demand-pointers) and omit policy; company- or org-specific rules belong in non-resident Layer3 on_demand documents. The document schema identifier is 'bpc.manage/v1'.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -57,7 +57,7 @@
       "items": {
         "$ref": "#/$defs/onDemandEntry"
       },
-      "description": "Progressive-disclosure pointers to deeper md/skill files. Entries are referenced by trigger words and are not inlined into standing instructions. Sources are copied read-only by install-on-demand to <install-root>/bpc.manage/on_demand/<id>.md and compiled pointers print that real readable path, never a local:/builtin: symbol. They must not duplicate MCP Tool Schema parameters."
+      "description": "Progressive-disclosure pointers to deeper md/skill files. Entries are referenced by trigger words and are not inlined into standing instructions. Sources are copied read-only by install-on-demand to <install-root>/bpc.manage/on_demand/<id>.md, hash- and mode-verified, and resident entries print that real readable path in the generated '# On-Demand Pointers' section, never a local:/builtin: symbol. Non-resident entries are still installed and verified but omitted from compiled pointers (Layer3 local org docs). They must not duplicate MCP Tool Schema parameters."
     },
     "overrides": {
       "type": "array",
@@ -65,13 +65,13 @@
       "items": {
         "$ref": "#/$defs/overrideEntry"
       },
-      "description": "Explicitly declared overrides for non-locked fragment or section targets. Any conflicting duplicate id without a matching declared override fails compilation with exit 1; any override targeting a locked: true fragment or section fails with exit 1."
+      "description": "Explicitly declared overrides for non-locked legacy fragment or section targets. Any conflicting duplicate id without a matching declared override fails compilation with exit 1; any override targeting a locked: true fragment or section fails with exit 1. Overrides cannot target reserved merged sections (identity, core-reflexes, hard-prohibitions) or whole fragments containing them."
     },
     "budget": {
       "type": "object",
       "additionalProperties": false,
       "default": {
-        "warn_chars": 2600,
+        "warn_chars": 1600,
         "max_chars": 3800
       },
       "properties": {
@@ -79,8 +79,8 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 3800,
-          "default": 2600,
-          "description": "Warn threshold for compiled standing-instruction length in characters. Recommended compiled range is 1500-2600 characters; crossing warn_chars emits a warning but does not fail."
+          "default": 1600,
+          "description": "Warn threshold for compiled standing-instruction length in characters. Recommended compiled range is about 1000-1600 characters for the 4-section templates; crossing warn_chars emits a warning but does not fail."
         },
         "max_chars": {
           "type": "integer",
@@ -120,7 +120,7 @@
     },
     "policy": {
       "$ref": "#/$defs/fragmentRef",
-      "description": "Optional fragment reference (whole fragment) to a locked policy document that replaces the built-in hard-red-lines section of the selected role template. The referenced fragment must be locked: true."
+      "description": "Legacy only: optional fragment reference (whole fragment) to a locked policy document that replaces the legacy hard-red-lines section of a non-reserved fragment. The referenced fragment must be locked: true. Do not combine policy with the reserved 4-section templates; company rules belong in non-resident Layer3 local org documents."
     }
   },
   "$defs": {
@@ -173,6 +173,11 @@
           "minLength": 1,
           "maxLength": 400,
           "description": "Optional one-line purpose of the pointer."
+        },
+        "resident": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether the compiled '# On-Demand Pointers' section includes this entry. Default true. Resident false entries are still read, planned, installed read-only, and hash/mode verified, but are omitted from compiled pointers (used for Layer3 local org documents such as non-resident local:orgs/* docs indexed by a resident org-index)."
         }
       }
     },
