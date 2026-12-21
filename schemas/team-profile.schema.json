@@ -16,7 +16,7 @@
     },
     "company": {
       "$ref": "#/$defs/company",
-      "description": "Active company identity (legacy single-company shape). Must match manifest.company."
+      "description": "Active company identity (legacy single-company shape) and default for manifests that omit an explicit declared company selection; manifest.company may select this active company or any id declared in companies[]."
     },
     "admin": {
       "$ref": "#/$defs/roleEntry",
@@ -242,7 +242,7 @@
       "properties": {
         "id": {
           "$ref": "#/$defs/slug",
-          "description": "Company profile key referenced by manifest.company."
+          "description": "Company profile key; manifest.company may reference the active company or any id declared in companies[]."
         },
         "name": {
           "type": "string",

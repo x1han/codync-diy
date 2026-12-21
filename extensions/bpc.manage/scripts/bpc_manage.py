@@ -83,6 +83,7 @@ from core.storage import (
 from core.host import (
     HostError,
     HostMirrorDrift,
+    active_group_mirrors as _shared_active_group_mirrors,
     check_active_group_mirrors as _shared_check_active_group_mirrors,
     connect_ro as _shared_connect_ro,
     fetch_bot_config as _shared_fetch_bot_config,
@@ -90,6 +91,7 @@ from core.host import (
     host_api as _shared_host_api,
     load_bot_rows as _shared_load_bot_rows,
     load_token as _shared_load_token,
+    mirror_config_differences as _shared_mirror_config_differences,
     readback_description as _shared_readback_description,
     resolve_codync_home as _shared_resolve_codync_home,
 )
@@ -122,8 +124,30 @@ STRICT_RETIRED_TOOL_IDS = (
     "speak_in_group",
     "post_room_line",
 )
-STRICT_PATH_SUBSTRINGS = ("/home/", "/Users/", "/root/")
-STRICT_WINDOWS_DRIVE_RE = re.compile(r"[A-Za-z]:\\")
+STRICT_PATH_SUBSTRINGS = ("/home/", "/Users/", "/root/", "/opt/", "/srv/")
+STRICT_WINDOWS_DRIVE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]")
+STRICT_UNC_BACKSLASH_RE = re.compile(
+    r"(?<![A-Za-z0-9:])\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+"
+)
+STRICT_UNC_SLASH_RE = re.compile(
+    r"(?<![A-Za-z0-9:])//[A-Za-z0-9._-]+/[A-Za-z0-9._$-]+"
+)
+STRICT_TILDE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])~(?:[\\/]|[A-Za-z_][A-Za-z0-9._-]*[\\/])"
+)
+RULE_ID_RE = re.compile(r"^[a-z][a-z0-9._-]{1,63}$")
+RULE_MARKER_TEXT = "bpc.manage:rule"
+RULE_MARKER_RE = re.compile(
+    r"^(?P<line>\s*(?:[-*+]|\d+[.)])\s+(?P<body>.+?))\s*"
+    r"<!--\s*bpc\.manage:rule\s+id=(?P<id>\S+)\s*-->\s*$"
+)
+RULE_MARKER_SECTIONS = ("core-reflexes", "hard-prohibitions")
+STRICT_BASE_HEADINGS = (
+    "Identity",
+    "Core Reflexes (WHEN -> DO)",
+    "Hard Prohibitions (NEVER)",
+)
+ON_DEMAND_POINTERS_TITLE = "On-Demand Pointers"
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 H1_RE = re.compile(r"^#\s+(.+?)\s*$")
 LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
@@ -442,6 +466,22 @@ def resolve_interaction(manifest: dict, role_entry: dict) -> dict:
     return {"default": default_mode, "mix": mix}
 
 
+def resolve_company_entry(profile: dict, manifest: dict) -> dict:
+    """Resolve manifest.company against the active company or declared companies."""
+    active = profile["company"]
+    declared: dict[str, dict] = {active["id"]: active}
+    for item in profile.get("companies", []) or []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            declared.setdefault(item["id"], item)
+    company_id = manifest["company"]
+    if company_id not in declared:
+        raise BpcError(
+            1,
+            f"manifest.company '{company_id}' is not declared in team_profile.company or team_profile.companies",
+        )
+    return declared[company_id]
+
+
 def scan_profile_source_values(profile: dict) -> None:
     """Reject variable syntax in every injected source value."""
     def check_value(value, where):
@@ -617,12 +657,13 @@ def build_variables(
         f"facilitating {mix['facilitating']}%"
     )
     organization = profile.get("organization") or profile["company"]
+    company = resolve_company_entry(profile, manifest)
     capabilities = binding["capabilities"]
     values = {
         "organization.id": organization["id"],
         "organization.name": organization["name"],
-        "company.id": profile["company"]["id"],
-        "company.name": profile["company"]["name"],
+        "company.id": company["id"],
+        "company.name": company["name"],
         "bot.id": manifest["id"],
         "bot.name": role_entry["name"],
         "bot.governance_role": binding["governance_role"],
@@ -734,6 +775,100 @@ def _fence_marker(line: str):
     if not match:
         return None
     return match.group(1), match.group(2)
+
+
+def iter_lines_with_fence(lines: list[tuple[int, str]]):
+    """Yield (lineno, line, in_fence) with CommonMark-style fence tracking."""
+    fence_char: str | None = None
+    fence_len = 0
+    for lineno, line in lines:
+        fence = _fence_marker(line)
+        if fence_char is not None:
+            yield lineno, line, True
+            if (
+                fence
+                and fence[0][0] == fence_char
+                and len(fence[0]) >= fence_len
+                and not fence[1].strip()
+            ):
+                fence_char = None
+                fence_len = 0
+            continue
+        if fence:
+            fence_char = fence[0][0]
+            fence_len = len(fence[0])
+            yield lineno, line, True
+            continue
+        yield lineno, line, False
+
+
+def parse_rule_marker_line(line: str) -> tuple[str, str] | None:
+    """Parse a trailing inline rule marker.
+
+    Returns (rendered_line_without_marker, rule_id) or None when the line does
+    not contain a rule marker.  Raises BpcError(1) for any malformed marker.
+    """
+    if RULE_MARKER_TEXT not in line:
+        return None
+    if line.count(RULE_MARKER_TEXT) != 1:
+        raise BpcError(1, "malformed bpc.manage:rule marker (multiple markers on one line)")
+    match = RULE_MARKER_RE.match(line)
+    if not match:
+        raise BpcError(
+            1,
+            "malformed bpc.manage:rule marker (expected trailing '<!-- bpc.manage:rule id=<slug> -->' on a bullet line)",
+        )
+    rule_id = match.group("id")
+    if not RULE_ID_RE.fullmatch(rule_id):
+        raise BpcError(
+            1,
+            f"malformed bpc.manage:rule id {rule_id!r} (expected {RULE_ID_RE.pattern})",
+        )
+    body = match.group("body")
+    if not body.strip() or not normalize_rule_line(body):
+        raise BpcError(1, "malformed bpc.manage:rule marker (empty bullet rule text)")
+    return match.group("line").rstrip(), rule_id
+
+
+def validate_fragment_rule_markers(fragment: "Fragment") -> None:
+    """Validate rule-marker placement and uniqueness in one fragment."""
+    for item in fragment.items:
+        if isinstance(item, TextItem):
+            for lineno, line, in_fence in iter_lines_with_fence(item.lines):
+                if in_fence:
+                    continue
+                if RULE_MARKER_TEXT in line:
+                    raise BpcError(
+                        1,
+                        f"{fragment.ref}:{lineno}: rule marker is not allowed outside reserved core-reflexes/hard-prohibitions sections",
+                    )
+            continue
+        section = item
+        allowed = section.id in RULE_MARKER_SECTIONS
+        seen_ids: set[str] = set()
+        for lineno, line, in_fence in iter_lines_with_fence(section.lines[1:]):
+            if in_fence:
+                continue
+            if RULE_MARKER_TEXT not in line:
+                continue
+            if not allowed:
+                raise BpcError(
+                    1,
+                    f"{fragment.ref}:{lineno}: rule marker is not allowed in section '{section.id}'",
+                )
+            try:
+                parsed = parse_rule_marker_line(line)
+            except BpcError as error:
+                raise BpcError(
+                    1, f"{fragment.ref}:{lineno}: {error.message}"
+                ) from error
+            rule_id = parsed[1]
+            if rule_id in seen_ids:
+                raise BpcError(
+                    1,
+                    f"{fragment.ref}:{lineno}: duplicate rule id '{rule_id}' in one contribution",
+                )
+            seen_ids.add(rule_id)
 
 
 def parse_fragment(path: Path, ref: str) -> Fragment:
@@ -929,7 +1064,7 @@ def parse_fragment(path: Path, ref: str) -> Fragment:
 
     flush_section()
     flush_text()
-    return Fragment(
+    fragment = Fragment(
         ref=ref,
         path=path,
         id=fragment_id,
@@ -939,6 +1074,8 @@ def parse_fragment(path: Path, ref: str) -> Fragment:
         sections=sections,
         raw_text=raw,
     )
+    validate_fragment_rule_markers(fragment)
+    return fragment
 
 
 def parse_fragment_ref(ref: str) -> tuple[str, str, str | None]:
@@ -1380,6 +1517,119 @@ def on_demand_is_resident(entry: dict) -> bool:
     return entry.get("resident", True)
 
 
+def render_reserved_section(
+    section_id: str,
+    contributions: list[ReservedContribution],
+    values: dict,
+) -> str:
+    entries: list[dict] = []
+    for contribution in contributions:
+        fragment = contribution.fragment
+        section = contribution.section
+        scheme = contribution.ref.split(":", 1)[0]
+        rendered: list[dict] = []
+        for lineno, line, in_fence in iter_lines_with_fence(section.lines[1:]):
+            if in_fence:
+                rendered.append(
+                    {"body": substitute_line(line, values, fragment.ref, lineno), "rule_id": None}
+                )
+                continue
+            parsed = parse_rule_marker_line(line)
+            if parsed is None:
+                body = substitute_line(line, values, fragment.ref, lineno)
+                rendered.append({"body": body, "rule_id": None})
+            else:
+                body_raw, rule_id = parsed
+                body = substitute_line(body_raw, values, fragment.ref, lineno)
+                rendered.append({"body": body, "rule_id": rule_id})
+        seen_ids: set[str] = set()
+        for item in rendered:
+            rule_id = item["rule_id"]
+            if rule_id is None:
+                continue
+            if rule_id in seen_ids:
+                raise BpcError(
+                    1,
+                    f"{fragment.ref}: duplicate rule id '{rule_id}' in one contribution",
+                )
+            seen_ids.add(rule_id)
+        start = 0
+        end = len(rendered)
+        while start < end and rendered[start]["body"].strip() == "":
+            start += 1
+        while end > start and rendered[end - 1]["body"].strip() == "":
+            end -= 1
+        trimmed = rendered[start:end]
+        if not trimmed:
+            raise BpcError(
+                1,
+                f"{fragment.ref}: reserved section '{section.id}' has an empty body",
+            )
+        for item in trimmed:
+            item["scheme"] = scheme
+            entries.append(item)
+
+    groups: dict[str, list[dict]] = {}
+    for entry in entries:
+        rule_id = entry["rule_id"]
+        if rule_id is None:
+            continue
+        body = entry["body"]
+        key = normalize_rule_line(body) or body.strip().casefold()
+        entry["_key"] = key
+        groups.setdefault(rule_id, []).append(entry)
+
+    chosen: dict[str, str] = {}
+    for rule_id, group in groups.items():
+        if section_id == "hard-prohibitions":
+            keys = {entry["_key"] for entry in group}
+            if len(keys) > 1:
+                refs = ", ".join(sorted({entry["scheme"] for entry in group}))
+                raise BpcError(
+                    1,
+                    f"locked conflict for rule id '{rule_id}' in reserved section "
+                    f"'hard-prohibitions' ({refs} contributors); locked rules require identical bodies",
+                )
+            chosen[rule_id] = group[0]["body"]
+            continue
+        builtin = [entry for entry in group if entry["scheme"] == "builtin"]
+        local = [entry for entry in group if entry["scheme"] == "local"]
+        if len({entry["_key"] for entry in builtin}) > 1:
+            raise BpcError(
+                1,
+                f"rule id conflict '{rule_id}': multiple builtin contributors have different bodies",
+            )
+        if len({entry["_key"] for entry in local}) > 1:
+            raise BpcError(
+                1,
+                f"rule id conflict '{rule_id}': multiple local contributors have different bodies",
+            )
+        if builtin and local:
+            if builtin[0]["_key"] != local[0]["_key"]:
+                chosen[rule_id] = local[0]["body"]
+            else:
+                chosen[rule_id] = group[0]["body"]
+        elif local:
+            chosen[rule_id] = local[0]["body"]
+        elif builtin:
+            chosen[rule_id] = builtin[0]["body"]
+        else:
+            chosen[rule_id] = group[0]["body"]
+
+    out: list[str] = []
+    emitted_ids: set[str] = set()
+    for entry in entries:
+        rule_id = entry["rule_id"]
+        if rule_id is None:
+            out.append(entry["body"])
+            continue
+        if rule_id in emitted_ids:
+            continue
+        emitted_ids.add(rule_id)
+        out.append(chosen[rule_id])
+    return "\n".join(out)
+
+
 def render_compiled(
     units: list[Unit],
     overrides: dict[str, OverridePlan],
@@ -1398,24 +1648,8 @@ def render_compiled(
             contributions = reserved.get(section_id, [])
             if not contributions:
                 continue
-            bodies: list[str] = []
-            for contribution in contributions:
-                fragment = contribution.fragment
-                section = contribution.section
-                rendered_body = [
-                    substitute_line(line, values, fragment.ref, lineno)
-                    for lineno, line in section.lines[1:]
-                ]
-                trimmed = _trim_rendered(rendered_body)
-                if not trimmed:
-                    raise BpcError(
-                        1,
-                        f"{fragment.ref}: reserved section '{section.id}' has an empty body",
-                    )
-                bodies.append("\n".join(trimmed))
-            blocks.append(
-                f"{RESERVED_SECTION_HEADINGS[section_id]}\n\n" + "\n".join(bodies)
-            )
+            body = render_reserved_section(section_id, contributions, values)
+            blocks.append(f"{RESERVED_SECTION_HEADINGS[section_id]}\n\n{body}")
 
     def emit_lines(fragment: Fragment, raw_lines: list[tuple[int, str]]) -> None:
         rendered = [
@@ -1536,6 +1770,14 @@ def normalize_rule_line(line: str) -> str:
     if not text or PUNCTUATION_ONLY_RE.match(text):
         return ""
     return text.casefold()
+
+
+def path_token_present(path_text: str, haystack: str) -> bool:
+    """True when path_text occurs as a boundary-delimited real path token."""
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9._/\\-])" + re.escape(path_text) + r"(?![A-Za-z0-9._/\\-])"
+    )
+    return pattern.search(haystack) is not None
 
 
 def check_duplicate_lines(text: str) -> None:
@@ -1718,6 +1960,14 @@ def check_strict_layers(
         drive_match = STRICT_WINDOWS_DRIVE_RE.search(source_text)
         if drive_match:
             fail(source_label, drive_match.group(0))
+        for path_re in (
+            STRICT_UNC_BACKSLASH_RE,
+            STRICT_UNC_SLASH_RE,
+            STRICT_TILDE_PATH_RE,
+        ):
+            path_match = path_re.search(source_text)
+            if path_match:
+                fail(source_label, path_match.group(0))
         for tool_id in STRICT_RETIRED_TOOL_IDS:
             pattern = re.compile(
                 r"(?<![A-Za-z0-9])"
@@ -1729,7 +1979,7 @@ def check_strict_layers(
                 fail(source_label, tool_id)
 
 
-def check_strict_headings(text: str) -> None:
+def check_strict_headings(text: str, has_resident_pointers: bool = False) -> None:
     headings: list[list] = []
     fence_char: str | None = None
     fence_len = 0
@@ -1756,12 +2006,20 @@ def check_strict_headings(text: str) -> None:
         elif headings and stripped:
             headings[-1][1] = True
     titles = tuple(item[0] for item in headings)
-    if titles != STRICT_EXPECTED_HEADINGS:
-        expected = ", ".join(f"# {title}" for title in STRICT_EXPECTED_HEADINGS)
+    base_titles = STRICT_BASE_HEADINGS
+    with_pointers = base_titles + (ON_DEMAND_POINTERS_TITLE,)
+    if has_resident_pointers:
+        valid_sequences = (with_pointers,)
+    else:
+        valid_sequences = (base_titles, with_pointers)
+    if titles not in valid_sequences:
+        expected_titles = with_pointers if has_resident_pointers else base_titles
+        expected = ", ".join(f"# {title}" for title in expected_titles)
+        optional = "" if has_resident_pointers else f" (optional fourth: # {ON_DEMAND_POINTERS_TITLE})"
         found = ", ".join(f"# {title}" for title in titles) or "(none)"
         raise BpcError(
             1,
-            f"strict-layers: compiled H1 headings must be exactly {expected} in order (found: {found})",
+            f"strict-layers: compiled H1 headings must be {expected} in order{optional} (found: {found})",
         )
     for title, has_body in headings:
         if not has_body:
@@ -1879,6 +2137,330 @@ def verify_on_demand_installed(entry_id: str, source_sha: str, target: Path) -> 
         )
 
 
+ON_DEMAND_REGISTRY_SCHEMA = "bpc.manage/on_demand-registry/v1"
+ON_DEMAND_REGISTRY_FILENAME = "on_demand-registry.json"
+
+
+def resolve_install_state_dir(args) -> Path | None:
+    explicit = getattr(args, "state_dir", None)
+    if explicit:
+        return Path(explicit)
+    codync_home_arg = getattr(args, "codync_home", None)
+    if codync_home_arg is not None and codync_home_arg != "":
+        return resolve_codync_home(codync_home_arg) / "bpc.manage" / "state"
+    env_home = os.environ.get("CODYNC_HOME")
+    if env_home:
+        return resolve_codync_home(None) / "bpc.manage" / "state"
+    return None
+
+
+def checked_registry_state_dir(state_dir: Path) -> Path:
+    if os.path.islink(state_dir):
+        raise BpcError(
+            2, f"on_demand registry state dir is a symlink (refused): {state_dir}"
+        )
+    resolved = resolve_path_checked(state_dir, "on_demand registry state")
+    ensure_outside_repo(resolved, "on_demand registry state")
+    if resolved.exists() and not resolved.is_dir():
+        raise BpcError(
+            2, f"on_demand registry state dir is not a directory: {state_dir}"
+        )
+    return resolved
+
+
+def validate_on_demand_registry(doc, label: str) -> dict:
+    if not isinstance(doc, dict):
+        raise BpcError(1, f"{label}: on_demand registry must be a JSON object")
+    if doc.get("schema") != ON_DEMAND_REGISTRY_SCHEMA:
+        raise BpcError(
+            1,
+            f"{label}: on_demand registry schema must be '{ON_DEMAND_REGISTRY_SCHEMA}'",
+        )
+    extra = set(doc) - {"schema", "roots"}
+    if extra:
+        raise BpcError(
+            1,
+            f"{label}: on_demand registry has unknown field(s): {', '.join(sorted(extra))}",
+        )
+    roots = doc.get("roots")
+    if not isinstance(roots, dict):
+        raise BpcError(1, f"{label}: on_demand registry roots must be an object")
+    for root_key, root_bucket in roots.items():
+        if not isinstance(root_key, str) or not root_key:
+            raise BpcError(1, f"{label}: on_demand registry root key must be a non-empty string")
+        if not isinstance(root_bucket, dict):
+            raise BpcError(1, f"{label}: on_demand registry root bucket must be an object")
+        for target_key, bucket in root_bucket.items():
+            if not isinstance(target_key, str) or not target_key:
+                raise BpcError(
+                    1, f"{label}: on_demand registry target key must be a non-empty string"
+                )
+            if not isinstance(bucket, dict):
+                raise BpcError(1, f"{label}: on_demand registry target bucket must be an object")
+            if set(bucket) != {"last_manifest_id", "targets"}:
+                raise BpcError(
+                    1,
+                    f"{label}: on_demand registry target bucket for '{target_key}' must contain exactly last_manifest_id and targets",
+                )
+            if not isinstance(bucket["last_manifest_id"], str) or not bucket["last_manifest_id"]:
+                raise BpcError(
+                    1, f"{label}: on_demand registry last_manifest_id must be a non-empty string"
+                )
+            targets = bucket["targets"]
+            if not isinstance(targets, dict):
+                raise BpcError(
+                    1, f"{label}: on_demand registry targets must be an object"
+                )
+            for entry_id, record in targets.items():
+                if not isinstance(entry_id, str) or not entry_id:
+                    raise BpcError(
+                        1, f"{label}: on_demand registry entry id must be a non-empty string"
+                    )
+                if not isinstance(record, dict) or set(record) != {"path", "sha256"}:
+                    raise BpcError(
+                        1,
+                        f"{label}: on_demand registry entry '{entry_id}' must contain exactly path and sha256",
+                    )
+                if not isinstance(record["path"], str) or not record["path"]:
+                    raise BpcError(
+                        1, f"{label}: on_demand registry entry '{entry_id}' path must be a non-empty string"
+                    )
+                if not isinstance(record["sha256"], str) or not record["sha256"]:
+                    raise BpcError(
+                        1, f"{label}: on_demand registry entry '{entry_id}' sha256 must be a non-empty string"
+                    )
+    return doc
+
+
+def empty_on_demand_registry() -> dict:
+    return {"schema": ON_DEMAND_REGISTRY_SCHEMA, "roots": {}}
+
+
+def load_on_demand_registry(state_dir: Path) -> tuple[Path, dict]:
+    resolved_state = checked_registry_state_dir(state_dir)
+    registry_path = resolved_state / ON_DEMAND_REGISTRY_FILENAME
+    if os.path.islink(registry_path):
+        raise BpcError(
+            2, f"on_demand registry file is a symlink (refused): {registry_path}"
+        )
+    if registry_path.exists():
+        if not registry_path.is_file():
+            raise BpcError(
+                2,
+                f"on_demand registry is not a regular file: {registry_path}",
+            )
+        try:
+            raw = registry_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as error:
+            raise BpcError(
+                1, f"on_demand registry is not valid UTF-8 ({registry_path}): {error}"
+            )
+        except OSError as error:
+            raise BpcError(
+                2, f"cannot read on_demand registry {registry_path}: {error}"
+            )
+        try:
+            doc = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise BpcError(
+                1, f"on_demand registry is not valid JSON ({registry_path}): {error}"
+            )
+        validate_on_demand_registry(doc, f"on_demand registry {registry_path}")
+        return resolved_state, doc
+    return resolved_state, empty_on_demand_registry()
+
+
+def write_on_demand_registry(state_dir: Path, doc: dict) -> None:
+    resolved_state = checked_registry_state_dir(state_dir)
+    registry_path = resolved_state / ON_DEMAND_REGISTRY_FILENAME
+    if os.path.islink(registry_path):
+        raise BpcError(
+            2, f"on_demand registry file is a symlink (refused): {registry_path}"
+        )
+    if registry_path.exists() and not registry_path.is_file():
+        raise BpcError(
+            2, f"on_demand registry is not a regular file: {registry_path}"
+        )
+    try:
+        resolved_state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(resolved_state, 0o700)
+    except OSError as error:
+        raise BpcError(
+            2, f"cannot prepare on_demand registry state directory {resolved_state}: {error}"
+        )
+    data = (
+        json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    atomic_write_file(registry_path, data, 0o600)
+
+
+def validate_prune_candidate(
+    install_root: Path, path_str: str, entry_id: str
+) -> Path:
+    raw = Path(path_str)
+    if not raw.is_absolute():
+        raise BpcError(
+            2,
+            f"prune: recorded path for '{entry_id}' is not absolute (refused): {path_str}",
+        )
+    if ".." in raw.parts:
+        raise BpcError(
+            2,
+            f"prune: recorded path for '{entry_id}' contains '..' (refused): {path_str}",
+        )
+    root_abs = Path(os.path.abspath(str(install_root)))
+    lexical = Path(os.path.abspath(path_str))
+    try:
+        rel = lexical.relative_to(root_abs)
+    except ValueError:
+        raise BpcError(
+            2,
+            f"prune: recorded path for '{entry_id}' escapes the install root (refused): {path_str}",
+        )
+    if len(rel.parts) < 3 or rel.parts[0] != "bpc.manage" or rel.parts[1] != "on_demand":
+        raise BpcError(
+            2,
+            f"prune: recorded path for '{entry_id}' is not inside {root_abs / 'bpc.manage' / 'on_demand'} (refused): {path_str}",
+        )
+    current = root_abs
+    for part in rel.parts:
+        current = current / part
+        if os.path.islink(current):
+            raise BpcError(
+                2,
+                f"prune: recorded path for '{entry_id}' contains a symlink (refused): {current}",
+            )
+    resolved = resolve_path_checked(lexical, f"prune candidate for '{entry_id}'")
+    base = root_abs / "bpc.manage" / "on_demand"
+    base_resolved = resolve_path_checked(base, "on_demand install directory")
+    try:
+        resolved.relative_to(base_resolved)
+    except ValueError:
+        raise BpcError(
+            2,
+            f"prune: recorded path for '{entry_id}' escapes the on_demand directory (refused): {path_str}",
+        )
+    return lexical
+
+
+def remove_readonly_file(path: Path) -> None:
+    try:
+        path.unlink()
+        return
+    except PermissionError:
+        pass
+    except OSError as error:
+        raise BpcError(2, f"cannot prune on_demand file {path}: {error}")
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        path.unlink()
+    except OSError as error:
+        raise BpcError(2, f"cannot prune on_demand file {path}: {error}")
+
+
+def prune_on_demand_files(
+    install_root: Path,
+    root_key: str,
+    target_key: str,
+    registry: dict,
+    current_target_paths: set[str],
+    *,
+    dry_run: bool,
+) -> tuple[list[str], dict]:
+    counts = {
+        "would_prune": 0,
+        "removed": 0,
+        "skipped_modified": 0,
+        "skipped_unowned": 0,
+        "skipped_shared": 0,
+    }
+    logs: list[str] = []
+    roots = registry.get("roots", {})
+    root_bucket = roots.get(root_key, {}) if isinstance(roots, dict) else {}
+    target_bucket = (
+        root_bucket.get(target_key, {}) if isinstance(root_bucket, dict) else {}
+    )
+    recorded = target_bucket.get("targets", {}) if isinstance(target_bucket, dict) else {}
+    shared_paths: set[str] = set()
+    recorded_paths_this_root: set[str] = set()
+    for other_target, bucket in root_bucket.items():
+        if not isinstance(bucket, dict):
+            continue
+        targets = bucket.get("targets", {})
+        if not isinstance(targets, dict):
+            continue
+        for record in targets.values():
+            if not isinstance(record, dict):
+                continue
+            path_value = record.get("path")
+            if not isinstance(path_value, str):
+                continue
+            recorded_paths_this_root.add(path_value)
+            if other_target != target_key:
+                shared_paths.add(path_value)
+
+    candidates: list[tuple[str, str, Path]] = []
+    for entry_id in sorted(recorded):
+        record = recorded[entry_id]
+        path_str = record["path"]
+        if path_str in current_target_paths:
+            continue
+        if path_str in shared_paths:
+            counts["skipped_shared"] += 1
+            logs.append(
+                f"install-on-demand: prune skipped_shared id={entry_id} path={path_str}"
+            )
+            continue
+        candidate = validate_prune_candidate(install_root, path_str, entry_id)
+        if not candidate.exists():
+            continue
+        if not candidate.is_file():
+            raise BpcError(
+                2,
+                f"prune: recorded path for '{entry_id}' is not a regular file (refused): {candidate}",
+            )
+        try:
+            data = candidate.read_bytes()
+        except OSError as error:
+            raise BpcError(
+                2, f"cannot read on_demand prune candidate {candidate}: {error}"
+            )
+        if sha256_bytes(data) != record["sha256"]:
+            counts["skipped_modified"] += 1
+            logs.append(
+                f"install-on-demand: prune skipped_modified id={entry_id} path={path_str}"
+            )
+            continue
+        candidates.append((entry_id, path_str, candidate))
+
+    base_dir = install_root / "bpc.manage" / "on_demand"
+    if base_dir.exists() and not os.path.islink(base_dir) and base_dir.is_dir():
+        for path in sorted(base_dir.iterdir()):
+            if path.is_symlink() or not path.is_file():
+                continue
+            path_str = str(path)
+            if path_str in current_target_paths or path_str in recorded_paths_this_root:
+                continue
+            counts["skipped_unowned"] += 1
+            logs.append(
+                f"install-on-demand: prune skipped_unowned path={path_str}"
+            )
+
+    for entry_id, path_str, candidate in candidates:
+        if dry_run:
+            counts["would_prune"] += 1
+            logs.append(
+                f"install-on-demand: prune dry-run id={entry_id} path={path_str} status=would_prune"
+            )
+        else:
+            remove_readonly_file(candidate)
+            counts["removed"] += 1
+            logs.append(
+                f"install-on-demand: prune removed id={entry_id} path={path_str}"
+            )
+    return logs, counts
+
+
 def load_json(path: Path, label: str) -> dict:
     try:
         raw = Path(path).read_text(encoding="utf-8")
@@ -1905,18 +2487,14 @@ def compile_project(
     install_root: str | None = None,
     codync_home: str | None = None,
     verify_installed: bool = True,
-    strict_layers: bool = False,
+    strict_layers: bool | None = None,
 ) -> CompileResult:
     profile = load_json(Path(profile_path), "team_profile")
     manifest = load_json(Path(manifest_path), "manifest")
     validate_profile(profile)
     validate_manifest(manifest)
 
-    if manifest["company"] != profile["company"]["id"]:
-        raise BpcError(
-            1,
-            f"manifest.company '{manifest['company']}' does not match team_profile.company.id '{profile['company']['id']}'",
-        )
+    resolve_company_entry(profile, manifest)
 
     binding = select_role_binding(profile, manifest)
     role_entry = binding["role_entry"]
@@ -2007,6 +2585,7 @@ def compile_project(
 
     on_demand_plan: list[dict] = []
     installed_paths: dict[str, str] = {}
+    resident_on_demand_sources: list[str] = []
     resolved_install_root = None
     if manifest.get("on_demand"):
         resolved_install_root = resolve_on_demand_install_root(
@@ -2019,7 +2598,10 @@ def compile_project(
             )
             target = safe_installed_path(resolved_install_root, entry["id"])
             installed_paths[entry["id"]] = str(target)
-            on_demand_sources[entry["id"]] = data.decode("utf-8")
+            source_text = data.decode("utf-8")
+            on_demand_sources[entry["id"]] = source_text
+            if on_demand_is_resident(entry):
+                resident_on_demand_sources.append(source_text)
             on_demand_plan.append(
                 {
                     "id": entry["id"],
@@ -2034,28 +2616,6 @@ def compile_project(
             )
             if verify_installed:
                 verify_on_demand_installed(entry["id"], source_sha, target)
-        org_index_entry = next(
-            (
-                entry
-                for entry in manifest["on_demand"]
-                if entry["id"] == "org-index" and on_demand_is_resident(entry)
-            ),
-            None,
-        )
-        if org_index_entry is not None:
-            org_index_text = on_demand_sources["org-index"]
-            for entry in manifest["on_demand"]:
-                if on_demand_is_resident(entry):
-                    continue
-                if not entry["ref"].startswith("local:orgs/"):
-                    continue
-                installed = installed_paths[entry["id"]]
-                if installed not in org_index_text:
-                    raise BpcError(
-                        1,
-                        f"on_demand entry '{entry['id']}' installed path '{installed}' "
-                        "is not listed in the resident org-index source; check the on_demand install root",
-                    )
 
     text = render_compiled(
         plan.units,
@@ -2066,15 +2626,43 @@ def compile_project(
         installed_paths=installed_paths,
         reserved=plan.reserved,
     )
+    if RULE_MARKER_TEXT in text:
+        raise BpcError(1, "compiler metadata leak: rendered output contains rule marker")
     check_duplicate_lines(text)
-    if strict_layers:
+    if manifest.get("on_demand"):
+        for entry in manifest["on_demand"]:
+            if on_demand_is_resident(entry):
+                continue
+            installed = installed_paths[entry["id"]]
+            if path_token_present(installed, text):
+                continue
+            if any(
+                path_token_present(installed, source_text)
+                for source_text in resident_on_demand_sources
+            ):
+                continue
+            raise BpcError(
+                1,
+                f"on_demand entry '{entry['id']}' installed path '{installed}' "
+                "is not referenced as a boundary-delimited path token in compiled "
+                "output or any resident on_demand source; check the on_demand install root",
+            )
+    has_resident_pointers = any(
+        on_demand_is_resident(entry) for entry in manifest.get("on_demand", [])
+    )
+    effective_strict = (
+        strict_layers
+        if strict_layers is not None
+        else any(plan.reserved.values())
+    )
+    if effective_strict:
         strict_sources = build_strict_sources(
             plan, manifest, policy_fragment, policy_ref
         )
         check_strict_layers(
             strict_sources, derive_strict_terms(profile, manifest)
         )
-        check_strict_headings(text)
+        check_strict_headings(text, has_resident_pointers=has_resident_pointers)
     chars = len(text)
     if chars > max_chars:
         raise BpcError(
@@ -2166,12 +2754,26 @@ def _row_to_live(row: dict, target: str, label: str) -> tuple[str, str, str]:
     return row["id"], name, description
 
 
+def _is_group_mirror_target_row(row: dict) -> bool:
+    row_id = row.get("id")
+    if isinstance(row_id, str) and (
+        row_id.startswith("groupchat-") or row_id.startswith("thread-room-")
+    ):
+        return True
+    config = row.get("config")
+    return isinstance(config, dict) and bool(config.get("threadOf"))
+
+
 def resolve_live_target(db_path: Path, target: str, label: str) -> tuple[str, str, str]:
     rows = load_bot_rows(db_path)
     wanted = (target or "").strip().lower()
     if not wanted:
         raise BpcError(2, f"{label}: deploy.target is empty")
-    exact_id = [row for row in rows if row["id"].lower() == wanted]
+    exact_id = [
+        row
+        for row in rows
+        if row["id"].lower() == wanted and not _is_group_mirror_target_row(row)
+    ]
     if exact_id:
         if len(exact_id) > 1:
             raise BpcError(2, f"{label}: target '{target}' is ambiguous")
@@ -2179,6 +2781,8 @@ def resolve_live_target(db_path: Path, target: str, label: str) -> tuple[str, st
     candidates = []
     for row in rows:
         if row["deleted"] or row["malformed"]:
+            continue
+        if _is_group_mirror_target_row(row):
             continue
         config = row["config"]
         if config.get("kind") == "group" or config.get("hidden"):
@@ -2229,6 +2833,7 @@ def _validate_active_mirrors(
     expected_description: str,
     label: str,
     snapshot: Path | None = None,
+    hint: str | None = None,
 ) -> int:
     """Validate all deleted=0 group mirrors; return mirror count on success."""
     try:
@@ -2241,12 +2846,25 @@ def _validate_active_mirrors(
         )
     except HostMirrorDrift as error:
         message = str(error)
+        if hint:
+            message += f"; {hint}"
         if snapshot is not None:
             message += f" (rollback snapshot: {snapshot})"
         raise BpcError(1, message) from error
     except HostError as error:
         raise BpcError(2, str(error)) from error
     return len(mirrors)
+
+
+def active_group_mirrors(db_path: Path, bot_id: str) -> list[dict]:
+    try:
+        return _shared_active_group_mirrors(db_path, bot_id)
+    except HostError as error:
+        raise BpcError(2, str(error)) from error
+
+
+def mirror_config_differences(main_config: dict, mirror_config: dict) -> list[str]:
+    return _shared_mirror_config_differences(main_config, mirror_config)
 
 
 def host_api(port: int, token: str, method: str, body: dict, timeout: int = UPDATE_TIMEOUT) -> dict:
@@ -2369,7 +2987,7 @@ def _compile_from_args(args, **kwargs) -> CompileResult:
         args.builtin_root,
         install_root=getattr(args, "install_root", None),
         codync_home=getattr(args, "codync_home", None),
-        strict_layers=getattr(args, "strict_layers", False),
+        strict_layers=getattr(args, "strict_layers", None),
         **kwargs,
     )
 
@@ -2417,13 +3035,92 @@ def cmd_build(args) -> int:
     return 0
 
 
+def _print_prune_summary(counts: dict, *, dry_run: bool) -> None:
+    if dry_run:
+        print(
+            f"install-on-demand: prune dry-run would_prune={counts['would_prune']} "
+            f"skipped_modified={counts['skipped_modified']} "
+            f"skipped_unowned={counts['skipped_unowned']} "
+            f"skipped_shared={counts['skipped_shared']}"
+        )
+    else:
+        print(
+            f"install-on-demand: prune removed={counts['removed']} "
+            f"skipped_modified={counts['skipped_modified']} "
+            f"skipped_unowned={counts['skipped_unowned']} "
+            f"skipped_shared={counts['skipped_shared']}"
+        )
+
+
 def cmd_install_on_demand(args) -> int:
     result = _compile_from_args(args, verify_installed=False)
     emit_warnings(result.warnings)
     plan = result.on_demand_plan
-    if not plan:
+    prune = bool(getattr(args, "prune", False))
+    dry_run = bool(args.dry_run)
+    raw_state_dir = resolve_install_state_dir(args)
+    if prune and raw_state_dir is None:
+        raise BpcError(
+            2,
+            "install-on-demand: --prune requires a registry state directory; "
+            "pass --state-dir or --codync-home/CODYNC_HOME",
+        )
+
+    if not plan and not prune:
         print("install-on-demand: nothing to install")
         return 0
+
+    install_root = result.install_root
+    if install_root is None and prune:
+        install_root = resolve_on_demand_install_root(
+            getattr(args, "install_root", None),
+            result.manifest,
+            result.local_root,
+            getattr(args, "codync_home", None),
+        )
+
+    state_dir: Path | None = None
+    registry = empty_on_demand_registry()
+    if raw_state_dir is not None:
+        state_dir, registry = load_on_demand_registry(raw_state_dir)
+
+    root_key = str(install_root) if install_root is not None else ""
+    target_key = result.target
+    current_targets: dict[str, dict] = {}
+    current_target_paths: set[str] = set()
+    for item in plan:
+        current_target_paths.add(str(item["target_path"]))
+        current_targets[item["id"]] = {
+            "path": str(item["target_path"]),
+            "sha256": item["source_sha256"],
+        }
+
+    if not plan:
+        print("install-on-demand: nothing to install")
+        prune_logs, prune_counts = prune_on_demand_files(
+            install_root,
+            root_key,
+            target_key,
+            registry,
+            current_target_paths,
+            dry_run=dry_run,
+        )
+        for line in prune_logs:
+            print(line)
+        _print_prune_summary(prune_counts, dry_run=dry_run)
+        if not dry_run and state_dir is not None:
+            new_doc = {
+                "schema": ON_DEMAND_REGISTRY_SCHEMA,
+                "roots": registry.get("roots", {}),
+            }
+            roots = new_doc["roots"]
+            roots.setdefault(root_key, {})[target_key] = {
+                "last_manifest_id": result.manifest["id"],
+                "targets": {},
+            }
+            write_on_demand_registry(state_dir, new_doc)
+        return 0
+
     statuses = []
     for item in plan:
         target = item["target_path"]
@@ -2443,7 +3140,7 @@ def cmd_install_on_demand(args) -> int:
             )
             unchanged = existing == item["source_bytes"] and mode_ok
         statuses.append(unchanged)
-    if args.dry_run:
+    if dry_run:
         would_install = sum(1 for unchanged in statuses if not unchanged)
         for item, unchanged in zip(plan, statuses):
             status = "unchanged" if unchanged else "install"
@@ -2455,6 +3152,18 @@ def cmd_install_on_demand(args) -> int:
             f"install-on-demand: dry-run would_install={would_install} "
             f"unchanged={len(plan) - would_install}"
         )
+        if prune:
+            prune_logs, prune_counts = prune_on_demand_files(
+                install_root,
+                root_key,
+                target_key,
+                registry,
+                current_target_paths,
+                dry_run=True,
+            )
+            for line in prune_logs:
+                print(line)
+            _print_prune_summary(prune_counts, dry_run=True)
         return 0
     installed = 0
     unchanged_count = 0
@@ -2468,15 +3177,42 @@ def cmd_install_on_demand(args) -> int:
             )
         else:
             atomic_write_file(target, item["source_bytes"], 0o444)
-            verify_on_demand_installed(item["id"], item["source_sha256"], target)
             installed += 1
             print(
                 f"install-on-demand: installed id={item['id']} path={target} "
                 f"sha256={item['source_sha256']} mode=0444"
             )
+        verify_on_demand_installed(
+            item["id"], item["source_sha256"], target
+        )
+    prune_counts = None
+    if prune:
+        prune_logs, prune_counts = prune_on_demand_files(
+            install_root,
+            root_key,
+            target_key,
+            registry,
+            current_target_paths,
+            dry_run=False,
+        )
+        for line in prune_logs:
+            print(line)
+    if state_dir is not None:
+        new_doc = {
+            "schema": ON_DEMAND_REGISTRY_SCHEMA,
+            "roots": registry.get("roots", {}),
+        }
+        roots = new_doc["roots"]
+        roots.setdefault(root_key, {})[target_key] = {
+            "last_manifest_id": result.manifest["id"],
+            "targets": current_targets,
+        }
+        write_on_demand_registry(state_dir, new_doc)
     print(
         f"install-on-demand: ok installed={installed} unchanged={unchanged_count}"
     )
+    if prune_counts is not None:
+        _print_prune_summary(prune_counts, dry_run=False)
     return 0
 
 
@@ -2668,12 +3404,180 @@ def cmd_apply(args) -> int:
         expected_description=result.text,
         label="apply",
         snapshot=snapshot,
+        hint="main record already written; mirror-only drift remains; run repair-mirrors or rollback",
     )
     print(
         f"apply: updated target={result.target} bot_id={bot_id} "
         f"chars={result.chars} sha256={result.bundle_sha256} "
         f"previous_sha256={sha256_text(previous)} snapshot={snapshot} "
         f"mirrors={mirror_count}"
+    )
+    return 0
+
+
+def cmd_repair_mirrors(args) -> int:
+    result = _compile_from_args(args)
+    emit_warnings(result.warnings)
+    codync_home = resolve_codync_home(args.codync_home)
+    token = load_token(codync_home)
+    port = get_port()
+    db_path = codync_home / "codync.db"
+    bot_id, _name, main_description = resolve_live_target(
+        db_path, result.target, "repair-mirrors"
+    )
+    main_config = fetch_bot_config(db_path, bot_id)
+    if main_config is None:
+        raise BpcError(
+            2, f"repair-mirrors: cannot read bot {bot_id} from host database"
+        )
+    if main_description != result.text:
+        raise BpcError(
+            1,
+            f"repair-mirrors: main bot '{bot_id}' description does not match compiled "
+            f"instructions; run apply or rollback first "
+            f"(expected_sha256={result.bundle_sha256} "
+            f"live_sha256={sha256_text(main_description)})",
+        )
+
+    mirrors = active_group_mirrors(db_path, bot_id)
+    drifted: list[dict] = []
+    for mirror in mirrors:
+        mirror_id = mirror["id"]
+        if mirror["malformed"]:
+            raise BpcError(
+                2,
+                f"repair-mirrors: active group mirror config is malformed: {mirror_id}",
+            )
+        config = mirror["config"]
+        old_description = config.get("description", "")
+        if old_description is None:
+            old_description = ""
+        if not isinstance(old_description, str):
+            raise BpcError(
+                2,
+                f"repair-mirrors: active group mirror description is not a string: {mirror_id}",
+            )
+        fields = mirror_config_differences(main_config, config)
+        if old_description != result.text and "description" not in fields:
+            fields = sorted(fields + ["description"])
+        non_description = [field for field in fields if field != "description"]
+        if non_description:
+            raise BpcError(
+                1,
+                f"repair-mirrors: active group mirror '{mirror_id}' has non-description "
+                f"drift fields={','.join(non_description)}; cannot repair via updateBot",
+            )
+        if old_description != result.text:
+            drifted.append(
+                {
+                    "id": mirror_id,
+                    "previous_description": old_description,
+                    "fields": ["description"],
+                }
+            )
+
+    if not drifted:
+        print(
+            f"repair-mirrors: already clean target={result.target} bot_id={bot_id} "
+            f"mirrors={len(mirrors)}"
+        )
+        return 0
+
+    if not args.apply:
+        for item in drifted:
+            print(
+                f"repair-mirrors: dry-run mirror={item['id']} fields=description "
+                f"previous_chars={len(item['previous_description'])} "
+                f"would_apply description_chars={result.chars} "
+                f"compiled_sha256={result.bundle_sha256}"
+            )
+        print(
+            f"repair-mirrors: dry-run target={result.target} bot_id={bot_id} "
+            f"mirrors={len(mirrors)} drifted={len(drifted)} "
+            f"would_apply={len(drifted)}"
+        )
+        return 0
+
+    state_dir = (
+        Path(args.state_dir)
+        if args.state_dir
+        else codync_home / "bpc.manage" / "state"
+    )
+    for item in drifted:
+        item["snapshot"] = write_snapshot_values(
+            state_dir,
+            result.target,
+            item["id"],
+            item["previous_description"],
+            result.text,
+            result.chars,
+            result.bundle_sha256,
+        )
+    for item in drifted:
+        try:
+            host_api(
+                port,
+                token,
+                UPDATE_METHOD,
+                {"id": item["id"], "description": result.text},
+            )
+        except BpcError as error:
+            raise BpcError(
+                error.code,
+                f"{error.message} (rollback snapshot: {item['snapshot']})",
+            )
+    for item in drifted:
+        try:
+            observed = readback_description(db_path, item["id"], "repair-mirrors")
+        except BpcError as error:
+            raise BpcError(
+                error.code,
+                f"{error.message} (rollback snapshot: {item['snapshot']})",
+            )
+        if observed != result.text:
+            raise BpcError(
+                1,
+                f"repair-mirrors: readback mismatch after updateBot for mirror "
+                f"{item['id']}: expected_sha256={result.bundle_sha256} "
+                f"observed_sha256={sha256_text(observed)} "
+                f"(rollback snapshot: {item['snapshot']})",
+            )
+    main_after = fetch_bot_config(db_path, bot_id)
+    if main_after is None:
+        raise BpcError(
+            2,
+            f"repair-mirrors: cannot read back main bot {bot_id} from host database",
+        )
+    main_after_description = main_after.get("description", "")
+    if main_after_description is None:
+        main_after_description = ""
+    snapshot_list = ", ".join(str(item["snapshot"]) for item in drifted)
+    if main_after_description != result.text:
+        raise BpcError(
+            1,
+            f"repair-mirrors: main bot '{bot_id}' description changed during mirror "
+            f"repair: expected_sha256={result.bundle_sha256} "
+            f"observed_sha256={sha256_text(str(main_after_description))} "
+            f"(rollback snapshots: {snapshot_list})",
+        )
+    try:
+        mirrors_after = _shared_check_active_group_mirrors(
+            db_path,
+            bot_id,
+            main_after,
+            expected_description=result.text,
+            label="repair-mirrors",
+        )
+    except HostMirrorDrift as error:
+        raise BpcError(
+            1, f"{error} (rollback snapshots: {snapshot_list})"
+        ) from error
+    except HostError as error:
+        raise BpcError(2, str(error)) from error
+    print(
+        f"repair-mirrors: repaired target={result.target} bot_id={bot_id} "
+        f"mirrors={len(mirrors_after)} repaired={len(drifted)} "
+        f"snapshots={snapshot_list}"
     )
     return 0
 
@@ -2819,10 +3723,19 @@ def add_compile_options(parser: argparse.ArgumentParser, required: bool = True) 
     parser.add_argument(
         "--codync-home", help="Codync home directory (default: CODYNC_HOME or ~/.codync)"
     )
-    parser.add_argument(
+    strict_group = parser.add_mutually_exclusive_group()
+    strict_group.add_argument(
         "--strict-layers",
+        dest="strict_layers",
         action="store_true",
-        help="reject org-specific terms in resident public-layer content and require the exact 4 H1 sections",
+        default=None,
+        help="force strict layering scan even for legacy fragments",
+    )
+    strict_group.add_argument(
+        "--no-strict-layers",
+        dest="strict_layers",
+        action="store_false",
+        help="disable the automatic strict-layers scan for reserved-section templates",
     )
 
 
@@ -2857,6 +3770,15 @@ def build_parser() -> argparse.ArgumentParser:
     install_on_demand.add_argument(
         "--dry-run", action="store_true", help="show planned installs without writing"
     )
+    install_on_demand.add_argument(
+        "--state-dir",
+        help="on_demand registry state directory (default only when --codync-home/CODYNC_HOME is explicit: <codync-home>/bpc.manage/state)",
+    )
+    install_on_demand.add_argument(
+        "--prune",
+        action="store_true",
+        help="remove previously recorded on_demand files owned by this install root and deploy target that are no longer in the manifest",
+    )
 
     diff = subparsers.add_parser(
         "diff", help="deterministically diff compiled output against a snapshot, live bot, or file pair"
@@ -2884,6 +3806,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     apply.add_argument(
         "--dry-run", action="store_true", help="validate and show planned change without writing"
+    )
+
+    repair_mirrors = subparsers.add_parser(
+        "repair-mirrors",
+        help="repair active group mirror description drift after the main bot was updated",
+    )
+    add_compile_options(repair_mirrors)
+    repair_mirrors.add_argument(
+        "--state-dir",
+        help="local rollback snapshot directory (default: <codync-home>/bpc.manage/state)",
+    )
+    repair_mirrors.add_argument(
+        "--apply",
+        action="store_true",
+        help="write snapshots and send updateBot to drifted mirrors (default: dry-run)",
     )
 
     rollback = subparsers.add_parser(
@@ -2923,6 +3860,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_check_live(args)
         if args.command == "apply":
             return cmd_apply(args)
+        if args.command == "repair-mirrors":
+            return cmd_repair_mirrors(args)
         if args.command == "rollback":
             return cmd_rollback(args)
         raise BpcError(2, f"unknown command: {args.command}")

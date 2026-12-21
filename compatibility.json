@@ -41,22 +41,22 @@
       ]
     },
     "bpc.manage": {
-      "version": "0.4.0",
+      "version": "0.5.0",
       "path": "extensions/bpc.manage",
       "requirements": [
         "Python 3.12 (stdlib only; no third-party runtime dependencies)",
         "validate-profile, validate, build, install-on-demand, and offline diff (--against, --left/--right) require no codync-host runtime dependency; tested baseline codync-host 2.64.3",
-        "install-on-demand and compiled commands resolve the on_demand install root via --install-root, manifest on_demand_install_root, the host bot config.cwd read from $CODYNC_HOME/codync.db, or $CODYNC_HOME/bots/<bot-id>/workspace; installed documents are read-only (0444) and hash-verified",
+        "install-on-demand and compiled commands resolve the on_demand install root via --install-root, manifest on_demand_install_root, the host bot config.cwd read from $CODYNC_HOME/codync.db, or $CODYNC_HOME/bots/<bot-id>/workspace; installed documents are read-only (0444) and hash-verified; optional on_demand registry at <state-dir>/on_demand-registry.json (enabled by explicit --state-dir, --codync-home, or non-empty CODYNC_HOME; state dir 0700/file 0600) plus --prune removes only owned unmodified orphan paths for the same root+deploy target",
         "check-live and diff --live read $CODYNC_HOME/codync.db read-only and require a readable non-empty $CODYNC_HOME/token",
-        "apply and rollback write only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions use 4-section templates (identity/core-reflexes/hard-prohibitions + generated on-demand-pointers), warn at 1600 chars by default, and are hard-capped at 3800 characters (host updateBot limit is 4000); rollback consumes existing bpc.manage/rollback/v1 snapshots and verifies readback hash",
-        "on_demand entries support resident true/false (Layer3 non-resident docs are installed/hash-verified but omitted from compiled pointers); --strict-layers scans resident public-layer content for dynamic org/company/member/manifest/Layer3-stem terms, private paths, and retired tool ids",
-        "shared team_profile.json schema bpc.manage/v1 supports the new organization/companies/members shape and remains backward compatible with admin/workers/lenses profiles",
-        "Uses repository-root core/profile.py, core/storage.py, and core/host.py; check-live and apply validate all deleted=0 active group mirror rows against the main bot record by default"
+        "apply, rollback, and repair-mirrors write only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions use 4-section templates (identity/core-reflexes/hard-prohibitions + generated on-demand-pointers), rule_id inline markers in reserved bullets (local overrides builtin for core reflexes; locked prohibitions require identical bodies), real WHEN routine task/scope ambiguous mode wording, warn at 1600 chars by default, and are hard-capped at 3800 characters (host updateBot limit is 4000); rollback consumes existing bpc.manage/rollback/v1 snapshots including group mirror snapshots and verifies readback hash; repair-mirrors repairs description-only drift on active group mirrors after main apply",
+        "on_demand entries support resident true/false (Layer3 non-resident docs are installed/hash-verified but omitted from compiled pointers, and every non-resident installed path must be referenced as a boundary-delimited path token in compiled text or a resident on_demand source); --strict-layers is automatic when reserved-section contributions exist and can be forced with --strict-layers or disabled with --no-strict-layers; it scans resident public-layer content for dynamic org/company/member/manifest/Layer3-stem terms, private paths (/home/, /Users/, /root/, /opt/, /srv/, drive, UNC, tilde paths), and retired tool ids, and requires the base H1 headings in order with non-empty bodies plus On-Demand Pointers when resident pointers exist",
+        "shared team_profile.json schema bpc.manage/v1 supports the new organization/companies/members shape and remains backward compatible with admin/workers/lenses profiles; manifest.company may select the active company or any declared companies[] id (selected company drives {{company.id}}/{{company.name}} while organization.* remains organization-level)",
+        "Uses repository-root core/profile.py, core/storage.py, and core/host.py; check-live and apply validate all deleted=0 active group mirror rows against the main bot record by default; resolve_live_target excludes group mirror rows for name-based main resolution; repair-mirrors inspects active mirrors via active_group_mirrors/mirror_config_differences"
       ]
     }
   },
   "root": {
-    "version": "0.5.4",
+    "version": "0.5.5",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "requirements": [

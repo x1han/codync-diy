@@ -95,7 +95,7 @@ class SchemaTests(unittest.TestCase):
 
         bpc_manage = data["modules"][2]
         self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
-        self.assertEqual(bpc_manage["version"], "0.4.0")
+        self.assertEqual(bpc_manage["version"], "0.5.0")
         self.assertEqual(bpc_manage["layer"], "L2 instruction compiler")
         self.assertEqual(bpc_manage["entry"], "extensions/bpc.manage/scripts")
         self.assertIs(bpc_manage["frozen"], False)
@@ -112,7 +112,7 @@ class SchemaTests(unittest.TestCase):
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
         root = data["root"]
-        self.assertEqual(root["version"], "0.5.4")
+        self.assertEqual(root["version"], "0.5.5")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertTrue((ROOT / root["entry"]).is_file())
@@ -157,7 +157,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIsInstance(blackboard["requirements"], list)
         self.assertTrue(blackboard["requirements"])
         bpc_manage = data["modules"]["bpc.manage"]
-        self.assertEqual(bpc_manage["version"], "0.4.0")
+        self.assertEqual(bpc_manage["version"], "0.5.0")
         self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
         self.assertNotIn("pinned_tag", bpc_manage)
         self.assertNotIn("pinned_commit", bpc_manage)
@@ -166,7 +166,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("rollback", " ".join(bpc_manage["requirements"]))
         self.assertIn("on_demand", " ".join(bpc_manage["requirements"]))
         root = data["root"]
-        self.assertEqual(root["version"], "0.5.4")
+        self.assertEqual(root["version"], "0.5.5")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertIsInstance(root["requirements"], list)
@@ -926,7 +926,7 @@ class RootCliTests(unittest.TestCase):
     def test_cli_help_version_and_usage_exit_code(self):
         version = self.run_cli(["--version"], direct=True)
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.5.4")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.5.5")
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
         for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc"):
@@ -1109,6 +1109,40 @@ class RootCliTests(unittest.TestCase):
         )
         self.assertEqual(preflight_fail.returncode, 1)
         self.assertIn("[FAIL] outreach-preflight:", preflight_fail.stdout)
+
+    def test_sync_supports_declared_non_active_company_under_organization(self):
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        manifest["company"] = "example-org-labs"
+        self.manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        mock = MockHostServer(self.db_path)
+        self.addCleanup(mock.close)
+        proc = self.run_cli(
+            self.sync_args("--apply"), extra_env={"CODYNC_PORT": str(mock.port)}
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        connection = sqlite3.connect(str(self.db_path))
+        try:
+            config = json.loads(
+                connection.execute(
+                    "select config from bots where id = 'example-worker-code'"
+                ).fetchone()[0]
+            )
+        finally:
+            connection.close()
+        self.assertIn("You are Example Worker Code", config["description"])
+        self.assertIn("in Example Organization Labs.", config["description"])
+        bindings = json.loads(
+            (self.home / "blackboard" / "team_bindings.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            bindings["organization"],
+            {"id": "example-org", "name": "Example Organization"},
+        )
 
     def test_check_undecidable_without_projection_state(self):
         mock = MockHostServer(self.db_path)
@@ -1579,7 +1613,7 @@ class RootCliTests(unittest.TestCase):
         self.assertIn("[ok] blackboard-hash:", ok_doctor.stdout)
 
 
-# --- shared core modules (v0.5.4) ------------------------------------------
+# --- shared core modules (v0.5.5) ------------------------------------------
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -2004,7 +2038,7 @@ class SharedCoreTests(unittest.TestCase):
 
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["name"], "codync-diy")
-        self.assertEqual(data["project"]["version"], "0.5.4")
+        self.assertEqual(data["project"]["version"], "0.5.5")
         self.assertEqual(data["project"]["requires-python"], ">=3.12")
         self.assertEqual(data["project"]["dependencies"], [])
         self.assertEqual(
@@ -2019,5 +2053,5 @@ class SharedCoreTests(unittest.TestCase):
         from core import projection
         from tools import cli
 
-        self.assertEqual(projection.VERSION, "0.5.4")
-        self.assertEqual(cli.VERSION, "0.5.4")
+        self.assertEqual(projection.VERSION, "0.5.5")
+        self.assertEqual(cli.VERSION, "0.5.5")

@@ -325,10 +325,15 @@ MUTANTS = [
         """    return True""",
     ),
     (
-        "org-index installed path validation disabled",
+        "resident on_demand source path validation disabled",
         "test_org_index_path_validation_pass_and_fail",
-        """                if installed not in org_index_text:""",
-        """                if False:""",
+        """            if any(
+                path_token_present(installed, source_text)
+                for source_text in resident_on_demand_sources
+            ):
+                continue""",
+        """            if False:
+                continue""",
     ),
     (
         "deleted group mirrors included in active check",
@@ -350,6 +355,146 @@ MUTANTS = [
         """        if fields:""",
         """        if False:""",
         "core/host.py",
+    ),
+    (
+        "multi-company declared selection disabled",
+        "test_multi_company_selection_and_organization_variables",
+        """    company_id = manifest["company"]
+    if company_id not in declared:""",
+        """    company_id = manifest["company"]
+    if company_id != active["id"]:""",
+    ),
+    (
+        "rule id local precedence over builtin disabled",
+        "test_local_replaces_builtin_regardless_of_include_order",
+        """        if builtin and local:
+            if builtin[0]["_key"] != local[0]["_key"]:
+                chosen[rule_id] = local[0]["body"]""",
+        """        if builtin and local:
+            if builtin[0]["_key"] != local[0]["_key"]:
+                chosen[rule_id] = builtin[0]["body"]""",
+    ),
+    (
+        "locked prohibition differing rule bodies allowed",
+        "test_locked_prohibition_replacement_rejected",
+        """        if section_id == "hard-prohibitions":
+            keys = {entry["_key"] for entry in group}
+            if len(keys) > 1:""",
+        """        if section_id == "hard-prohibitions":
+            keys = {entry["_key"] for entry in group}
+            if False:""",
+    ),
+    (
+        "strict-layers auto default disabled",
+        "test_strict_layers_path_scan_patterns",
+        """    effective_strict = (
+        strict_layers
+        if strict_layers is not None
+        else any(plan.reserved.values())
+    )""",
+        """    effective_strict = (
+        strict_layers
+        if strict_layers is not None
+        else False
+    )""",
+    ),
+    (
+        "strict-layers no-strict escape disabled",
+        "test_strict_layers_path_scan_patterns",
+        """    effective_strict = (
+        strict_layers
+        if strict_layers is not None
+        else any(plan.reserved.values())
+    )""",
+        """    effective_strict = bool(strict_layers) or any(plan.reserved.values())""",
+    ),
+    (
+        "non-resident orphan path validation disabled",
+        "test_non_resident_on_demand_installed_but_not_pointed",
+        """            if path_token_present(installed, text):
+                continue""",
+        """            if True:
+                continue""",
+    ),
+    (
+        "strict-layers /opt and /srv path scan disabled",
+        "test_strict_layers_path_scan_patterns",
+        """STRICT_PATH_SUBSTRINGS = ("/home/", "/Users/", "/root/", "/opt/", "/srv/")""",
+        """STRICT_PATH_SUBSTRINGS = ("/home/", "/Users/", "/root/")""",
+    ),
+    (
+        "strict-layers UNC and tilde path scan disabled",
+        "test_strict_layers_path_scan_patterns",
+        """        for path_re in (
+            STRICT_UNC_BACKSLASH_RE,
+            STRICT_UNC_SLASH_RE,
+            STRICT_TILDE_PATH_RE,
+        ):""",
+        """        for path_re in ():""",
+    ),
+    (
+        "repair-mirrors main description precondition disabled",
+        "test_repair_non_description_drift_and_main_drift_fail_closed",
+        '''    if main_description != result.text:
+        raise BpcError(
+            1,
+            f"repair-mirrors: main bot '{bot_id}' description does not match compiled "''',
+        '''    if False:
+        raise BpcError(
+            1,
+            f"repair-mirrors: main bot '{bot_id}' description does not match compiled "''',
+    ),
+    (
+        "repair-mirrors dry-run performs updates",
+        "test_repair_dry_run_and_already_clean",
+        """    if not args.apply:
+        for item in drifted:""",
+        """    if False:
+        for item in drifted:""",
+    ),
+    (
+        "repair-mirrors post readback verification disabled",
+        "test_repair_post_readback_mismatch_and_mirror_rollback",
+        '''        if observed != result.text:
+            raise BpcError(
+                1,
+                f"repair-mirrors: readback mismatch after updateBot for mirror "''',
+        '''        if False:
+            raise BpcError(
+                1,
+                f"repair-mirrors: readback mismatch after updateBot for mirror "''',
+    ),
+    (
+        "prune ownership sha256 proof disabled",
+        "test_prune_preserves_unowned_and_modified_files",
+        """        if sha256_bytes(data) != record["sha256"]:""",
+        """        if False:""",
+    ),
+    (
+        "prune candidate symlink traversal refusal disabled",
+        "test_prune_refuses_symlink_and_escape",
+        """        if os.path.islink(current):
+            raise BpcError(
+                2,
+                f"prune: recorded path for '{entry_id}' contains a symlink (refused): {current}",
+            )""",
+        """        if False:
+            raise BpcError(
+                2,
+                f"prune: recorded path for '{entry_id}' contains a symlink (refused): {current}",
+            )""",
+    ),
+    (
+        "resolve_live_target group mirror exclusion disabled",
+        "test_repair_name_resolution_ignores_group_mirrors",
+        """        if _is_group_mirror_target_row(row):
+            continue
+        config = row["config"]
+        if config.get("kind") == "group" or config.get("hidden"):""",
+        """        if False:
+            continue
+        config = row["config"]
+        if config.get("kind") == "group" or config.get("hidden"):""",
     ),
 ]
 

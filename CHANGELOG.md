@@ -5,6 +5,92 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.5.5 — 2026-12-21
+
+- `bpc.manage` compiler 0.5.0:
+  - Multi-company manifest contract: `manifest.company` may be the active
+    `team_profile.company.id` or any id declared in `team_profile.companies[]`;
+    the selected entry drives `{{company.id}}` / `{{company.name}}` while
+    `organization.*` still comes from `team_profile.organization` (falling back
+    to the active company). Unknown companies and role-entry company mismatches
+    fail closed exit 1.
+  - Reserved-section `rule_id` markers: bullet lines in `core-reflexes` /
+    `hard-prohibitions` may end with `<!-- bpc.manage:rule id=<slug> -->`
+    (`^[a-z][a-z0-9._-]{1,63}$`). Markers are stripped from compiled output;
+    placement outside reserved sections, malformed/unsupported markers, and
+    duplicate ids in one contribution exit 1. Identical normalized bodies
+    dedupe by id. `core-reflexes` differing bodies are allowed only for
+    builtin+local regardless of include order (local wins); two builtin or two
+    local differing bodies conflict exit 1. Locked `hard-prohibitions` allow
+    only identical normalized bodies and reject any differing replacement exit
+    1. Merge happens before duplicate-line detection and output contains no
+    markers or duplicate rule ids. Legacy unmarked fragments are unchanged.
+  - Public templates now carry stable rule ids (`prohibition.*`, `admin.*`,
+    `lead.*`, `worker.*`, `lens.*`) and all four role templates use the real
+    condition wording `WHEN routine task -> DO {{interaction.mode}}; mix
+    {{interaction.mix}}; WHEN scope ambiguous -> DO collaboration.`
+  - `--strict-layers` is now tri-state for `validate`, `build`,
+    `install-on-demand`, `diff` (compile modes), `check-live`, `apply`, and
+    `repair-mirrors`: default `None` auto-enables strict scanning whenever the
+    compile plan has reserved-section contributions, with mutually exclusive
+    `--strict-layers` / `--no-strict-layers` to force true/false. Legacy
+    fragment-only compiles remain off by default.
+  - Strict heading contract: base H1s `Identity`, `Core Reflexes (WHEN -> DO)`,
+    `Hard Prohibitions (NEVER)` required in order with non-empty bodies;
+    `On-Demand Pointers` required when resident pointers exist, optional
+    otherwise; no extra H1.
+  - Expanded strict path scanning: substrings `/home/`, `/Users/`, `/root/`,
+    `/opt/`, `/srv/`; boundary-aware Windows drive `C:\`/`C:/` (no `http://`
+    false positive); UNC `\\server\share` and URL-safe `//server/share`;
+    tilde path shapes `~/`, `~\`, `~user/` without matching `~1000`.
+  - Orphan validation covers every non-resident `on_demand` entry (not only
+    `local:orgs/`): its installed path must appear as a boundary-delimited path
+    token in compiled text or any resident `on_demand` source, otherwise exit 1
+    naming the entry and path.
+- New `repair-mirrors` subcommand (dry-run default, `--apply`, `--state-dir`):
+  compiles with the same options as `apply`/`check-live`, resolves the main bot
+  excluding group mirror rows from candidates, requires the main live
+  description to equal compiled output (else exit 1 telling to run
+  apply/rollback first), inspects active group mirrors for the same bot, fails
+  closed exit 1 on non-description drift, reports already-clean exit 0, and in
+  apply mode writes a `bpc.manage/rollback/v1` snapshot per description-drifted
+  mirror before sending `updateBot` per mirror, reads back each mirror, verifies
+  the main record is untouched, and rechecks active mirrors. HTTP failures exit
+  2 and post-write mismatch exit 1 with snapshot paths. Apply post-write mirror
+  drift errors now say the main record was already written, mirror-only drift
+  remains, and suggest repair-mirrors or rollback. Rollback accepts mirror
+  snapshots (`resolve_live_bot_by_id` allows realistic `groupchat-*` agent
+  mirror rows with `threadOf` to the main bot while still rejecting real group
+  and hidden rows).
+- `install-on-demand` registry and `--prune`:
+  - Optional `--state-dir`; registry enabled by explicit `--state-dir`, else
+    `<codync-home>/bpc.manage/state` only when `--codync-home` was passed or
+    `CODYNC_HOME` is non-empty; otherwise disabled (legacy offline behavior, no
+    real `~/.codync` writes). `--prune` without a resolvable state dir exits 2.
+  - Registry file `<state-dir>/on_demand-registry.json` with schema
+    `bpc.manage/on_demand-registry/v1`, structure
+    `roots[<resolved install_root>][<deploy.target>] = {last_manifest_id,
+    targets: {<entry_id>: {path, sha256}}}`, state dir 0700/file 0600,
+    outside-repo and symlink/regular-file safety. Corrupt/malformed registries
+    fail closed before install/prune/overwrite.
+  - Order is read/validate registry -> install/verify all current entries ->
+    prune (only with `--prune`) -> write registry; install/verify failure skips
+    prune and registry write. Adoption records only current verified targets;
+    pre-registry unowned files are preserved (`skipped_unowned`, manual
+    one-time cleanup documented). Prune candidates are recorded orphans for the
+    same root+target, unshared by other target buckets at that root, inside
+    exact `<install_root>/bpc.manage/on_demand` with no symlink/escape on any
+    component, regular files whose current SHA-256 equals the recorded value;
+    modified files are preserved (`skipped_modified`). Dry-run writes/deletes
+    nothing. Zero-entry plans still prune with `--prune`. Old target buckets
+    are retained and documented for manual cleanup.
+- Schema/docs/SPEC/README wording updated for multi-company selection, rule_id
+  contracts, tri-state strict defaults, heading/path/orphan validation,
+  `repair-mirrors`, and registry/prune semantics. CI wheel smoke version updated
+  to 0.5.5; mutation tests extended for new safety paths.
+- Root version 0.5.5; `bpc.manage` 0.5.0; blackboard 0.5.0 and outreach
+  1.0.0 unchanged.
+
 ## 0.5.4 — 2026-12-21
 
 - `bpc.manage` 3-layer + WHEN->DO/NEVER redesign (compiler 0.4.0):

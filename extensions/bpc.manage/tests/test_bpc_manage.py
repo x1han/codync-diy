@@ -423,6 +423,14 @@ class ExampleAndTemplateTests(unittest.TestCase):
                 self.assertNotIn("WARNING", proc.stderr)
                 text = out.read_text(encoding="utf-8")
                 self.assertIn(expected_name, text)
+                self.assertIn(
+                    "WHEN routine task -> DO x-as-a-service; mix "
+                    "x-as-a-service 80% / collaboration 15% / facilitating 5%; "
+                    "WHEN scope ambiguous -> DO collaboration.",
+                    text,
+                )
+                self.assertNotIn("WHEN mode ->", text)
+                self.assertNotIn("bpc.manage:rule", text)
                 self.assertLessEqual(len(text), 1000)
                 headings = [
                     line for line in text.splitlines() if line.startswith("# ")
@@ -1632,6 +1640,9 @@ class FakeHostServer:
                     self.wfile.write(b"short")
                     return
                 description = (body or {}).get("description", "")
+                requested_id = (body or {}).get("id") if isinstance(body, dict) else None
+                if not isinstance(requested_id, str) or not requested_id:
+                    requested_id = outer.bot_id
                 if not isinstance(description, str) or len(description) > 4000:
                     self.send_response(400)
                     self.end_headers()
@@ -1640,9 +1651,9 @@ class FakeHostServer:
                 if outer.mode in ("delete_row", "corrupt_config"):
                     outer._mutate_db_after_write()
                 elif outer.mode == "mismatch":
-                    outer._update_db(description + " [different]")
+                    outer._update_db(description + " [different]", requested_id)
                 elif outer.mode != "no_store":
-                    outer._update_db(description)
+                    outer._update_db(description, requested_id)
                 answer = {"ok": True, "bot": {"description": description}}
                 payload = json.dumps(answer).encode("utf-8")
                 self.send_response(200)
@@ -1670,26 +1681,28 @@ class FakeHostServer:
         finally:
             conn.close()
 
-    def _update_db(self, description: str):
+    def _update_db(self, description: str, bot_id: str | None = None):
+        target_bot = bot_id or self.bot_id
         conn = sqlite3.connect(str(self.db_path))
         try:
             rows = conn.execute("select id, config from bots").fetchall()
-            target_ids = [self.bot_id]
-            for row_id, raw in rows:
-                if row_id == self.bot_id:
-                    continue
-                try:
-                    mirrored = json.loads(raw) if raw else {}
-                except (TypeError, ValueError):
-                    continue
-                if not isinstance(mirrored, dict):
-                    continue
-                is_group_mirror = (
-                    row_id.startswith("groupchat-")
-                    and row_id.endswith("." + self.bot_id)
-                ) or mirrored.get("threadOf") == self.bot_id
-                if is_group_mirror and self.mode != "no_mirror_sync":
-                    target_ids.append(row_id)
+            target_ids = [target_bot]
+            if target_bot == self.bot_id:
+                for row_id, raw in rows:
+                    if row_id == self.bot_id:
+                        continue
+                    try:
+                        mirrored = json.loads(raw) if raw else {}
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(mirrored, dict):
+                        continue
+                    is_group_mirror = (
+                        row_id.startswith("groupchat-")
+                        and row_id.endswith("." + self.bot_id)
+                    ) or mirrored.get("threadOf") == self.bot_id
+                    if is_group_mirror and self.mode != "no_mirror_sync":
+                        target_ids.append(row_id)
             for row_id in target_ids:
                 row = conn.execute(
                     "select config from bots where id = ?", (row_id,)
@@ -2176,6 +2189,10 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(nosync.returncode, 1)
         self.assertIn("active group mirror drift", nosync.stderr)
         self.assertIn("rollback snapshot", nosync.stderr)
+        self.assertIn("main record already written", nosync.stderr)
+        self.assertIn("mirror-only drift remains", nosync.stderr)
+        self.assertIn("repair-mirrors", nosync.stderr)
+        self.assertIn("rollback", nosync.stderr)
         self.assertEqual(len(server3.requests), 1)
 
     def test_apply_dry_run_no_request_no_snapshot(self):
@@ -2414,6 +2431,317 @@ def on_demand_ws(testcase, install_root=None):
     )
     ws.setup_files()
     return ws
+
+
+class RepairMirrorsTests(unittest.TestCase):
+    TOKEN = "secret-repair-token-555"
+
+    def _setup(
+        self,
+        *,
+        mirrors=None,
+        main_description=None,
+        mode="ok",
+        extra_bots=None,
+        main_extra=None,
+        ws=None,
+    ):
+        if ws is None:
+            ws = make_live_ws(self)
+        expected = build_compiled(ws)
+        home = ws.root / "codync-home"
+        main_config = {
+            "name": "Example Worker One",
+            "cwd": "/workspace/bot-1",
+            "kind": "agent",
+            "description": expected if main_description is None else main_description,
+        }
+        if main_extra:
+            main_config.update(main_extra)
+        if mirrors is None:
+            mirrors = [
+                {
+                    "id": "groupchat-group-1.bot-1",
+                    "config": {
+                        **main_config,
+                        "kind": "agent",
+                        "threadOf": "bot-1",
+                        "description": "stale mirror description",
+                    },
+                }
+            ]
+        bots = [{"id": "bot-1", "config": dict(main_config)}] + list(mirrors)
+        if extra_bots:
+            bots.extend(extra_bots)
+        db_path = write_fake_host(home, bots, token=self.TOKEN)
+        server = FakeHostServer(db_path, "bot-1", self.TOKEN, mode=mode).start()
+        self.addCleanup(server.stop)
+        env = {
+            "CODYNC_HOME": str(home),
+            "CODYNC_PORT": str(server.port),
+        }
+        return ws, home, db_path, server, env, expected, main_config
+
+    def test_repair_dry_run_and_already_clean(self):
+        ws, _home, db_path, server, env, expected, main_config = self._setup()
+        dry = run_cli(
+            ws.compile_args("repair-mirrors") + ["--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("repair-mirrors: dry-run", dry.stdout)
+        self.assertIn("groupchat-group-1.bot-1", dry.stdout)
+        self.assertIn("would_apply=1", dry.stdout)
+        self.assertEqual(server.requests, [])
+        self.assertFalse(ws.state_dir.exists())
+        self.assertEqual(
+            read_bot_description(db_path, "groupchat-group-1.bot-1"),
+            "stale mirror description",
+        )
+        self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
+
+        clean_ws, _home2, clean_db, clean_server, clean_env, clean_expected, _ = self._setup(
+            mirrors=[
+                {
+                    "id": "groupchat-group-1.bot-1",
+                    "config": {
+                        **main_config,
+                        "kind": "agent",
+                        "threadOf": "bot-1",
+                    },
+                }
+            ]
+        )
+        clean = run_cli(clean_ws.compile_args("repair-mirrors"), env=clean_env)
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertIn("already clean", clean.stdout)
+        self.assertEqual(clean_server.requests, [])
+        self.assertEqual(
+            read_bot_description(clean_db, "groupchat-group-1.bot-1"),
+            clean_expected,
+        )
+
+    def test_repair_description_drift_applies_with_snapshot(self):
+        base_mirror = {
+            "name": "Example Worker One",
+            "cwd": "/workspace/bot-1",
+            "kind": "agent",
+        }
+        ws, _home, db_path, server, env, expected, main_config = self._setup(
+            mirrors=[
+                {
+                    "id": "groupchat-group-1.bot-1",
+                    "config": {
+                        **base_mirror,
+                        "threadOf": "bot-1",
+                        "description": "stale mirror description",
+                    },
+                },
+                {
+                    "id": "groupchat-deleted.bot-1",
+                    "deleted": 1,
+                    "config": {
+                        **base_mirror,
+                        "threadOf": "bot-1",
+                        "description": "deleted mirror old",
+                    },
+                },
+                {
+                    "id": "groupchat-group-2.other-bot",
+                    "config": {
+                        **base_mirror,
+                        "threadOf": "other-bot",
+                        "description": "other bot mirror old",
+                    },
+                },
+            ]
+        )
+        proc = run_cli(
+            ws.compile_args("repair-mirrors")
+            + ["--apply", "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("repair-mirrors: repaired", proc.stdout)
+        self.assertIn("repaired=1", proc.stdout)
+        self.assertEqual(len(server.requests), 1)
+        request = server.requests[0]
+        self.assertEqual(request["path"], "/api/updateBot")
+        self.assertEqual(request["body"]["id"], "groupchat-group-1.bot-1")
+        self.assertEqual(request["body"]["description"], expected)
+        self.assertEqual(
+            read_bot_description(db_path, "groupchat-group-1.bot-1"), expected
+        )
+        self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
+        self.assertEqual(
+            read_bot_description(db_path, "groupchat-deleted.bot-1"),
+            "deleted mirror old",
+        )
+        self.assertEqual(
+            read_bot_description(db_path, "groupchat-group-2.other-bot"),
+            "other bot mirror old",
+        )
+        snapshots = sorted(ws.state_dir.glob("snapshot-*.json"))
+        self.assertEqual(len(snapshots), 1)
+        snapshot = json.loads(snapshots[0].read_text(encoding="utf-8"))
+        self.assertEqual(snapshot["schema"], "bpc.manage/rollback/v1")
+        self.assertEqual(snapshot["target"], "bot-1")
+        self.assertEqual(snapshot["bot_id"], "groupchat-group-1.bot-1")
+        self.assertEqual(snapshot["previous_description"], "stale mirror description")
+        self.assertEqual(
+            snapshot["compiled_sha256"],
+            hashlib.sha256(expected.encode("utf-8")).hexdigest(),
+        )
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(snapshots[0].stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(ws.state_dir.stat().st_mode), 0o700)
+
+    def test_repair_name_resolution_ignores_group_mirrors(self):
+        ws = make_live_ws(self, target="Example Worker One")
+        ws, _home, _db, server, env, expected, _main_config = self._setup(ws=ws)
+        proc = run_cli(ws.compile_args("repair-mirrors"), env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("bot_id=bot-1", proc.stdout)
+        self.assertIn("would_apply=1", proc.stdout)
+        self.assertEqual(server.requests, [])
+
+    def test_repair_non_description_drift_and_main_drift_fail_closed(self):
+        ws, _home, db_path, server, env, expected, main_config = self._setup(
+            mirrors=[
+                {
+                    "id": "groupchat-group-1.bot-1",
+                    "config": {
+                        "name": "Example Worker One",
+                        "cwd": "/workspace/bot-1",
+                        "kind": "agent",
+                        "threadOf": "bot-1",
+                        "description": "stale mirror description",
+                        "backend": "other-backend",
+                    },
+                }
+            ]
+        )
+        non_desc = run_cli(
+            ws.compile_args("repair-mirrors")
+            + ["--apply", "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(non_desc.returncode, 1, non_desc.stderr)
+        self.assertIn("non-description drift", non_desc.stderr)
+        self.assertIn("backend", non_desc.stderr)
+        self.assertEqual(server.requests, [])
+        self.assertFalse(ws.state_dir.exists())
+        self.assertEqual(
+            read_bot_description(db_path, "groupchat-group-1.bot-1"),
+            "stale mirror description",
+        )
+
+        ws2, _home2, db2, server2, env2, _expected2, _ = self._setup(
+            main_description="drifted main description"
+        )
+        main_drift = run_cli(
+            ws2.compile_args("repair-mirrors")
+            + ["--apply", "--state-dir", str(ws2.state_dir)],
+            env=env2,
+        )
+        self.assertEqual(main_drift.returncode, 1, main_drift.stderr)
+        self.assertIn("apply or rollback first", main_drift.stderr)
+        self.assertEqual(server2.requests, [])
+        self.assertFalse(ws2.state_dir.exists())
+        self.assertEqual(
+            read_bot_description(db2, "bot-1"), "drifted main description"
+        )
+
+    def test_repair_malformed_mirror_and_http_failure(self):
+        ws, home, db_path, server, env, expected, main_config = self._setup()
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "update bots set config = '{bad json' where id = 'groupchat-group-1.bot-1'"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        malformed = run_cli(
+            ws.compile_args("repair-mirrors")
+            + ["--apply", "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(malformed.returncode, 2, malformed.stderr)
+        self.assertIn("malformed", malformed.stderr)
+        self.assertEqual(server.requests, [])
+        self.assertFalse(ws.state_dir.exists())
+
+        ws_fail, home_fail, db_fail, server_fail, env_fail, expected_fail, _ = self._setup(
+            mode="error"
+        )
+        failed = run_cli(
+            ws_fail.compile_args("repair-mirrors")
+            + ["--apply", "--state-dir", str(ws_fail.state_dir)],
+            env=env_fail,
+        )
+        self.assertEqual(failed.returncode, 2, failed.stderr)
+        self.assertIn("rollback snapshot", failed.stderr)
+        self.assertEqual(len(server_fail.requests), 1)
+        self.assertEqual(
+            read_bot_description(db_fail, "groupchat-group-1.bot-1"),
+            "stale mirror description",
+        )
+        self.assertEqual(read_bot_description(db_fail, "bot-1"), expected_fail)
+        self.assertEqual(len(list(ws_fail.state_dir.glob("snapshot-*.json"))), 1)
+
+    def test_repair_post_readback_mismatch_and_mirror_rollback(self):
+        # Host API accepts but does not persist -> readback mismatch exit 1
+        # with snapshot path.
+        ws_no, _home_no, db_no, server_no, env_no, expected_no, _ = self._setup(
+            mode="no_store"
+        )
+        mismatch = run_cli(
+            ws_no.compile_args("repair-mirrors")
+            + ["--apply", "--state-dir", str(ws_no.state_dir)],
+            env=env_no,
+        )
+        self.assertEqual(mismatch.returncode, 1, mismatch.stderr)
+        self.assertIn("readback mismatch", mismatch.stderr)
+        self.assertIn("rollback snapshot", mismatch.stderr)
+        self.assertEqual(len(server_no.requests), 1)
+        self.assertEqual(
+            read_bot_description(db_no, "groupchat-group-1.bot-1"),
+            "stale mirror description",
+        )
+
+        # Realistic groupchat mirror row (kind=agent, threadOf main) can be
+        # restored from its rollback/v1 snapshot.
+        ws, _home, db_path, server, env, expected, _ = self._setup()
+        repair = run_cli(
+            ws.compile_args("repair-mirrors")
+            + ["--apply", "--state-dir", str(ws.state_dir)],
+            env=env,
+        )
+        self.assertEqual(repair.returncode, 0, repair.stderr)
+        snapshot_path = sorted(ws.state_dir.glob("snapshot-*.json"))[0]
+        before_requests = len(server.requests)
+        rollback = run_cli(
+            [
+                "rollback",
+                "--snapshot",
+                str(snapshot_path),
+                "--state-dir",
+                str(ws.state_dir),
+            ],
+            env=env,
+        )
+        self.assertEqual(rollback.returncode, 0, rollback.stderr)
+        self.assertIn("rollback: restored", rollback.stdout)
+        self.assertEqual(len(server.requests), before_requests + 1)
+        self.assertEqual(
+            server.requests[-1]["body"]["id"], "groupchat-group-1.bot-1"
+        )
+        self.assertEqual(
+            read_bot_description(db_path, "groupchat-group-1.bot-1"),
+            "stale mirror description",
+        )
+        self.assertEqual(read_bot_description(db_path, "bot-1"), expected)
 
 
 class OnDemandTests(unittest.TestCase):
@@ -2667,6 +2995,374 @@ class OnDemandTests(unittest.TestCase):
         )
         self.assertEqual(missing_root.returncode, 2)
         self.assertIn("install root", missing_root.stderr)
+
+
+class OnDemandPruneTests(unittest.TestCase):
+    def _entry(self, entry_id):
+        return {
+            "id": entry_id,
+            "ref": f"local:on_demand/{entry_id}.md",
+            "triggers": [entry_id],
+        }
+
+    def _make_ws(
+        self,
+        entries=(),
+        *,
+        deploy_target="bot-a",
+        install_root=None,
+        manifest_id="worker-one",
+    ):
+        ws = Workspace(self)
+        if install_root is not None:
+            ws.install_root = install_root
+        if manifest_id != "worker-one":
+            ws.profile["workers"][manifest_id] = dict(
+                ws.profile["workers"]["worker-one"], name="Worker Two"
+            )
+        for entry_id in entries:
+            ws.write_local(
+                f"on_demand/{entry_id}.md", f"# {entry_id}\n\nbody {entry_id}\n"
+            )
+        ws.manifest = base_manifest(
+            role="worker",
+            bot_id=manifest_id,
+            includes=["builtin:templates/roles/worker.md"],
+            on_demand=[self._entry(entry_id) for entry_id in entries],
+            deploy={"target": deploy_target, "via": "updateBot"},
+        )
+        ws.setup_files()
+        return ws
+
+    def _install(self, ws, state_dir=None, *extra, env=None):
+        args = ws.compile_args("install-on-demand")
+        if state_dir is not None:
+            args += ["--state-dir", str(state_dir)]
+        args += list(extra)
+        return run_cli(args, env=env)
+
+    def _registry_path(self, state_dir):
+        return Path(state_dir) / "on_demand-registry.json"
+
+    def _load_registry(self, state_dir):
+        return json.loads(self._registry_path(state_dir).read_text(encoding="utf-8"))
+
+    def _on_demand_dir(self, ws):
+        return ws.install_root / "bpc.manage" / "on_demand"
+
+    def test_prune_dry_run_writes_nothing(self):
+        ws = self._make_ws(["alpha"])
+        state = ws.state_dir
+        install = self._install(ws, state)
+        self.assertEqual(install.returncode, 0, install.stderr)
+        alpha = self._on_demand_dir(ws) / "alpha.md"
+        self.assertTrue(alpha.is_file())
+        registry_before = self._registry_path(state).read_bytes()
+
+        ws.write_local("on_demand/beta.md", "# beta\n\nbody beta\n")
+        ws.manifest["on_demand"] = [self._entry("beta")]
+        ws.write_manifest()
+        dry = self._install(ws, state, "--prune", "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("would_install=1", dry.stdout)
+        self.assertIn("would_prune=1", dry.stdout)
+        self.assertIn("status=would_prune", dry.stdout)
+        self.assertTrue(alpha.is_file())
+        self.assertFalse((self._on_demand_dir(ws) / "beta.md").exists())
+        self.assertEqual(self._registry_path(state).read_bytes(), registry_before)
+
+    def test_prune_orphans_after_rename_and_removal(self):
+        ws = self._make_ws(["alpha", "beta"])
+        state = ws.state_dir
+        install = self._install(ws, state)
+        self.assertEqual(install.returncode, 0, install.stderr)
+        on_demand = self._on_demand_dir(ws)
+        self.assertTrue((on_demand / "alpha.md").is_file())
+        self.assertTrue((on_demand / "beta.md").is_file())
+
+        ws.write_local("on_demand/gamma.md", "# gamma\n\nbody gamma\n")
+        ws.manifest["on_demand"] = [self._entry("gamma")]
+        ws.write_manifest()
+        prune = self._install(ws, state, "--prune")
+        self.assertEqual(prune.returncode, 0, prune.stderr)
+        self.assertIn("removed=2", prune.stdout)
+        self.assertFalse((on_demand / "alpha.md").exists())
+        self.assertFalse((on_demand / "beta.md").exists())
+        self.assertTrue((on_demand / "gamma.md").is_file())
+        doc = self._load_registry(state)
+        roots = doc["roots"]
+        root_key = next(iter(roots))
+        bucket = roots[root_key]["bot-a"]
+        self.assertEqual(bucket["last_manifest_id"], "worker-one")
+        self.assertEqual(set(bucket["targets"]), {"gamma"})
+
+    def test_prune_preserves_unowned_and_modified_files(self):
+        ws = self._make_ws(["alpha"])
+        state = ws.state_dir
+        self.assertEqual(self._install(ws, state).returncode, 0)
+        on_demand = self._on_demand_dir(ws)
+        manual = on_demand / "manual.md"
+        manual.write_text("manual unowned\n", encoding="utf-8")
+
+        ws.write_local("on_demand/beta.md", "# beta\n\nbody beta\n")
+        ws.manifest["on_demand"] = [self._entry("beta")]
+        ws.write_manifest()
+        prune = self._install(ws, state, "--prune")
+        self.assertEqual(prune.returncode, 0, prune.stderr)
+        self.assertIn("removed=1", prune.stdout)
+        self.assertIn("skipped_unowned=1", prune.stdout)
+        self.assertFalse((on_demand / "alpha.md").exists())
+        self.assertTrue((on_demand / "beta.md").is_file())
+        self.assertEqual(manual.read_text(encoding="utf-8"), "manual unowned\n")
+
+        # Modified recorded file is preserved and reported skipped_modified.
+        ws2 = self._make_ws(["alpha"])
+        state2 = ws2.state_dir
+        self.assertEqual(self._install(ws2, state2).returncode, 0)
+        installed = self._on_demand_dir(ws2) / "alpha.md"
+        if os.name == "posix":
+            os.chmod(installed, 0o644)
+        installed.write_text("modified by owner\n", encoding="utf-8")
+        ws2.manifest["on_demand"] = []
+        ws2.write_manifest()
+        modified = self._install(ws2, state2, "--prune")
+        self.assertEqual(modified.returncode, 0, modified.stderr)
+        self.assertIn("skipped_modified=1", modified.stdout)
+        self.assertIn("removed=0", modified.stdout)
+        self.assertEqual(installed.read_text(encoding="utf-8"), "modified by owner\n")
+        doc2 = self._load_registry(state2)
+        root_key2 = next(iter(doc2["roots"]))
+        self.assertEqual(doc2["roots"][root_key2]["bot-a"]["targets"], {})
+
+    def test_prune_shared_root_and_root_isolation(self):
+        ws_a = self._make_ws(["alpha"], deploy_target="bot-a")
+        state = ws_a.state_dir
+        self.assertEqual(self._install(ws_a, state).returncode, 0)
+        ws_b = self._make_ws(
+            ["alpha"],
+            deploy_target="bot-b",
+            install_root=ws_a.install_root,
+        )
+        self.assertEqual(self._install(ws_b, state).returncode, 0)
+        on_demand = self._on_demand_dir(ws_a)
+        doc = self._load_registry(state)
+        root_key = next(iter(doc["roots"]))
+        self.assertEqual(
+            set(doc["roots"][root_key]),
+            {"bot-a", "bot-b"},
+        )
+
+        ws_a.manifest["on_demand"] = []
+        ws_a.write_manifest()
+        shared = self._install(ws_a, state, "--prune")
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertIn("skipped_shared=1", shared.stdout)
+        self.assertIn("removed=0", shared.stdout)
+        self.assertTrue((on_demand / "alpha.md").is_file())
+        doc = self._load_registry(state)
+        self.assertIn("bot-b", doc["roots"][root_key])
+        self.assertEqual(set(doc["roots"][root_key]["bot-b"]["targets"]), {"alpha"})
+
+        ws_b.manifest["on_demand"] = []
+        ws_b.write_manifest()
+        removed = self._install(ws_b, state, "--prune")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertIn("removed=1", removed.stdout)
+        self.assertFalse((on_demand / "alpha.md").exists())
+
+        # Same deploy.target under two different install roots is isolated.
+        root_one = Workspace(self)
+        ws1 = self._make_ws(["alpha"], install_root=root_one.root / "root1")
+        shared_state = ws1.state_dir
+        self.assertEqual(self._install(ws1, shared_state).returncode, 0)
+        ws2 = self._make_ws(["alpha"], install_root=root_one.root / "root2")
+        self.assertEqual(self._install(ws2, shared_state).returncode, 0)
+        doc = self._load_registry(shared_state)
+        self.assertEqual(len(doc["roots"]), 2)
+        ws1.manifest["on_demand"] = []
+        ws1.write_manifest()
+        isolated = self._install(ws1, shared_state, "--prune")
+        self.assertEqual(isolated.returncode, 0, isolated.stderr)
+        self.assertFalse((self._on_demand_dir(ws1) / "alpha.md").exists())
+        self.assertTrue((self._on_demand_dir(ws2) / "alpha.md").is_file())
+        doc = self._load_registry(shared_state)
+        ws2_bucket = doc["roots"][str(ws2.install_root)]["bot-a"]
+        self.assertEqual(set(ws2_bucket["targets"]), {"alpha"})
+
+    def test_prune_refuses_symlink_and_escape(self):
+        ws = self._make_ws(["alpha"])
+        state = ws.state_dir
+        self.assertEqual(self._install(ws, state).returncode, 0)
+        on_demand = self._on_demand_dir(ws)
+        outside = ws.root / "outside.md"
+        outside.write_text("outside content\n", encoding="utf-8")
+        admin_symlink = on_demand / "evil.md"
+        os.symlink(outside, admin_symlink)
+        registry_path = self._registry_path(state)
+        doc = self._load_registry(state)
+        root_key = next(iter(doc["roots"]))
+        doc["roots"][root_key]["bot-a"]["targets"]["alpha"]["path"] = str(admin_symlink)
+        registry_path.write_text(json.dumps(doc), encoding="utf-8")
+        ws.manifest["on_demand"] = []
+        ws.write_manifest()
+        before = registry_path.read_bytes()
+        refused = self._install(ws, state, "--prune")
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("symlink", refused.stderr)
+        self.assertNotIn("Traceback", refused.stderr)
+        self.assertTrue(outside.is_file())
+        self.assertTrue(os.path.islink(admin_symlink))
+        self.assertEqual(registry_path.read_bytes(), before)
+
+        doc["roots"][root_key]["bot-a"]["targets"]["alpha"]["path"] = str(outside)
+        registry_path.write_text(json.dumps(doc), encoding="utf-8")
+        escape = self._install(ws, state, "--prune")
+        self.assertEqual(escape.returncode, 2, escape.stderr)
+        self.assertIn("escape", escape.stderr)
+        self.assertTrue(outside.is_file())
+
+    def test_prune_failed_install_and_corrupt_registry_fail_closed(self):
+        ws = self._make_ws(["alpha"])
+        state = ws.state_dir
+        self.assertEqual(self._install(ws, state).returncode, 0)
+        on_demand = self._on_demand_dir(ws)
+        registry_before = self._registry_path(state).read_bytes()
+
+        ws.write_local("on_demand/beta.md", "# beta\n\nbody beta\n")
+        (on_demand / "beta.md").mkdir()
+        ws.manifest["on_demand"] = [self._entry("beta")]
+        ws.write_manifest()
+        failed = self._install(ws, state, "--prune")
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertTrue((on_demand / "alpha.md").is_file())
+        self.assertEqual(self._registry_path(state).read_bytes(), registry_before)
+
+        # Corrupt registry fails closed before any install or prune.
+        for label, payload in (
+            ("bad json", "{not json"),
+            ("wrong schema", json.dumps({"schema": "wrong", "roots": {}})),
+        ):
+            with self.subTest(label=label):
+                ws_c = self._make_ws(["alpha"])
+                state_c = ws_c.state_dir
+                state_c.mkdir(parents=True)
+                registry_c = self._registry_path(state_c)
+                registry_c.write_text(payload, encoding="utf-8")
+                proc = self._install(ws_c, state_c, "--prune")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("registry", proc.stderr)
+                self.assertFalse(
+                    (self._on_demand_dir(ws_c) / "alpha.md").exists()
+                )
+                self.assertEqual(registry_c.read_text(encoding="utf-8"), payload)
+
+        # Symlink registry file fails closed exit 2.
+        ws_s = self._make_ws(["alpha"])
+        state_s = ws_s.state_dir
+        state_s.mkdir(parents=True)
+        target = ws_s.root / "target-registry.json"
+        target.write_text("{}", encoding="utf-8")
+        os.symlink(target, self._registry_path(state_s))
+        symlink_reg = self._install(ws_s, state_s)
+        self.assertEqual(symlink_reg.returncode, 2, symlink_reg.stderr)
+        self.assertIn("symlink", symlink_reg.stderr)
+        self.assertFalse((self._on_demand_dir(ws_s) / "alpha.md").exists())
+
+    def test_prune_zero_entry_and_manifest_id_rename(self):
+        ws = self._make_ws(["alpha"])
+        state = ws.state_dir
+        self.assertEqual(self._install(ws, state).returncode, 0)
+        on_demand = self._on_demand_dir(ws)
+        self.assertTrue((on_demand / "alpha.md").is_file())
+        ws.manifest["on_demand"] = []
+        ws.write_manifest()
+        zero = self._install(ws, state, "--prune")
+        self.assertEqual(zero.returncode, 0, zero.stderr)
+        self.assertIn("nothing to install", zero.stdout)
+        self.assertIn("removed=1", zero.stdout)
+        self.assertFalse((on_demand / "alpha.md").exists())
+        doc = self._load_registry(state)
+        root_key = next(iter(doc["roots"]))
+        self.assertEqual(doc["roots"][root_key]["bot-a"]["targets"], {})
+
+        # Same deploy.target with a renamed manifest id keeps one bucket and
+        # updates last_manifest_id.
+        ws2 = self._make_ws(["alpha"])
+        state2 = ws2.state_dir
+        self.assertEqual(self._install(ws2, state2).returncode, 0)
+        ws2.manifest = base_manifest(
+            role="worker",
+            bot_id="worker-two",
+            includes=["builtin:templates/roles/worker.md"],
+            on_demand=[self._entry("alpha")],
+            deploy={"target": "bot-a", "via": "updateBot"},
+        )
+        ws2.profile["workers"]["worker-two"] = dict(
+            ws2.profile["workers"]["worker-one"], name="Worker Two"
+        )
+        ws2.write_profile()
+        ws2.write_manifest()
+        renamed = self._install(ws2, state2)
+        self.assertEqual(renamed.returncode, 0, renamed.stderr)
+        doc2 = self._load_registry(state2)
+        root_key2 = next(iter(doc2["roots"]))
+        bucket = doc2["roots"][root_key2]["bot-a"]
+        self.assertEqual(bucket["last_manifest_id"], "worker-two")
+        self.assertEqual(set(bucket["targets"]), {"alpha"})
+
+    def test_state_dir_precedence_and_prune_requirement(self):
+        # Only --install-root: no real home state is created.
+        ws = self._make_ws(["alpha"])
+        fake_home = ws.root / "fake-home"
+        fake_home.mkdir()
+        only_root = self._install(ws, None, env={"HOME": str(fake_home)})
+        self.assertEqual(only_root.returncode, 0, only_root.stderr)
+        self.assertTrue((self._on_demand_dir(ws) / "alpha.md").is_file())
+        self.assertFalse((fake_home / ".codync").exists())
+
+        # --prune without any resolvable state dir is exit 2 and writes nothing.
+        ws_prune = self._make_ws(["alpha"])
+        missing = self._install(ws_prune, None, "--prune")
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        self.assertIn("--state-dir", missing.stderr)
+        self.assertIn("--codync-home", missing.stderr)
+        self.assertFalse((self._on_demand_dir(ws_prune) / "alpha.md").exists())
+
+        # Explicit --codync-home enables the default registry path.
+        ws_home = self._make_ws(["alpha"])
+        home = ws_home.root / "codync-home"
+        args = ws_home.compile_args("install-on-demand") + [
+            "--codync-home",
+            str(home),
+        ]
+        proc = run_cli(args)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        registry = home / "bpc.manage" / "state" / "on_demand-registry.json"
+        self.assertTrue(registry.is_file())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(registry.stat().st_mode), 0o600)
+            self.assertEqual(
+                stat.S_IMODE(registry.parent.stat().st_mode), 0o700
+            )
+
+        # Non-empty CODYNC_HOME enables registry; empty is treated as unset.
+        ws_env = self._make_ws(["alpha"])
+        env_home = ws_env.root / "env-home"
+        env_proc = self._install(ws_env, None, env={"CODYNC_HOME": str(env_home)})
+        self.assertEqual(env_proc.returncode, 0, env_proc.stderr)
+        self.assertTrue(
+            (env_home / "bpc.manage" / "state" / "on_demand-registry.json").is_file()
+        )
+        ws_empty = self._make_ws(["alpha"])
+        fake_home2 = ws_empty.root / "fake-home"
+        fake_home2.mkdir()
+        empty_env = self._install(
+            ws_empty,
+            None,
+            env={"HOME": str(fake_home2), "CODYNC_HOME": ""},
+        )
+        self.assertEqual(empty_env.returncode, 0, empty_env.stderr)
+        self.assertFalse((fake_home2 / ".codync").exists())
 
 
 class RollbackTests(unittest.TestCase):
@@ -3045,6 +3741,65 @@ class SchemaUpgradeTests(unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         self.assertIn("example-org|Example Organization", out2.read_text(encoding="utf-8"))
 
+    def test_multi_company_selection_and_organization_variables(self):
+        ws = Workspace(self)
+        ws.profile = new_shape_profile()
+        ws.write_local(
+            "vars.md",
+            "---\nid: vars-frag\n---\n"
+            "{{organization.id}}|{{organization.name}}|{{company.id}}|{{company.name}}\n",
+        )
+        ws.manifest = base_manifest(
+            role="member",
+            bot_id="worker-code",
+            company="example-org-labs",
+            includes=["builtin:templates/roles/worker.md", "local:vars.md"],
+            deploy={"target": "worker-code", "via": "updateBot"},
+        )
+        ws.setup_files()
+        out = ws.root / "labs.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("in Example Organization Labs.", text)
+        self.assertIn(
+            "example-org|Example Organization|example-org-labs|Example Organization Labs",
+            text,
+        )
+
+        # Unknown company is deterministic exit 1.
+        ws_unknown = Workspace(self)
+        ws_unknown.profile = new_shape_profile()
+        ws_unknown.manifest = base_manifest(
+            role="member",
+            bot_id="worker-code",
+            company="missing-company",
+            includes=["builtin:templates/roles/worker.md"],
+            deploy={"target": "worker-code", "via": "updateBot"},
+        )
+        ws_unknown.setup_files()
+        unknown = run_cli(ws_unknown.compile_args("validate"))
+        self.assertEqual(unknown.returncode, 1, unknown.stderr)
+        self.assertIn("missing-company", unknown.stderr)
+        self.assertIn("not declared", unknown.stderr)
+
+        # Member company must equal manifest.company even when both are declared.
+        ws_mismatch = Workspace(self)
+        profile = new_shape_profile()
+        profile["members"]["worker-code"]["company"] = "example-org"
+        ws_mismatch.profile = profile
+        ws_mismatch.manifest = base_manifest(
+            role="member",
+            bot_id="worker-code",
+            company="example-org-labs",
+            includes=["builtin:templates/roles/worker.md"],
+            deploy={"target": "worker-code", "via": "updateBot"},
+        )
+        ws_mismatch.setup_files()
+        mismatch = run_cli(ws_mismatch.compile_args("validate"))
+        self.assertEqual(mismatch.returncode, 1, mismatch.stderr)
+        self.assertIn("does not match manifest.company", mismatch.stderr)
+
     def test_profile_and_capability_validation(self):
         cases = []
         p = new_shape_profile()
@@ -3409,6 +4164,354 @@ class ReservedSectionTests(unittest.TestCase):
         self.assertNotIn("Traceback", proc.stderr)
 
 
+class RuleMarkerTests(unittest.TestCase):
+    IDENTITY = (
+        "---\nid: id-frag\n---\n"
+        "<!-- bpc.manage:section id=identity locked=true -->\n"
+        "# Identity\n\nI am {{bot.name}}.\n"
+        "<!-- /bpc.manage:section -->\n"
+    )
+
+    def _core(self, fragment_id, rules, *, locked=False):
+        body = "\n".join(rules)
+        return (
+            f"---\nid: {fragment_id}\n---\n"
+            f"<!-- bpc.manage:section id=core-reflexes locked={str(locked).lower()} -->\n"
+            f"# Core Reflexes (WHEN -> DO)\n\n{body}\n"
+            "<!-- /bpc.manage:section -->\n"
+        )
+
+    def _hard(self, fragment_id, rules):
+        body = "\n".join(rules)
+        return (
+            f"---\nid: {fragment_id}\n---\n"
+            "<!-- bpc.manage:section id=hard-prohibitions locked=true -->\n"
+            "# Hard Prohibitions (NEVER)\n\n"
+            f"{body}\n"
+            "<!-- /bpc.manage:section -->\n"
+        )
+
+    def _builtin_args(self, ws, builtin_dir, command="validate", extra=None):
+        args = ws.compile_args(command)
+        index = args.index("--builtin-root")
+        args[index + 1] = str(builtin_dir)
+        return run_cli(args + (extra or []))
+
+    def test_local_replaces_builtin_regardless_of_include_order(self):
+        for order in (
+            ["builtin:templates/roles/worker.md", "local:override.md"],
+            ["local:override.md", "builtin:templates/roles/worker.md"],
+        ):
+            with self.subTest(order=order[0]):
+                ws = Workspace(self)
+                ws.write_local(
+                    "override.md",
+                    self._core(
+                        "local-override",
+                        [
+                            "- WHEN local task -> DO local winner. "
+                            "<!-- bpc.manage:rule id=worker.task -->"
+                        ],
+                    ),
+                )
+                ws.manifest = base_manifest(includes=order)
+                ws.setup_files()
+                out = ws.root / "out.md"
+                proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                text = out.read_text(encoding="utf-8")
+                self.assertIn("WHEN local task -> DO local winner.", text)
+                self.assertNotIn("WHEN tasked -> DO execute and report outcome.", text)
+                self.assertNotIn("bpc.manage:rule", text)
+                self.assertEqual(text.count("local task"), 1)
+
+    def test_same_id_identical_bodies_dedupe(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "dup-identical.md",
+            self._core(
+                "dup-identical",
+                [
+                    "- WHEN tasked -> DO execute and report outcome. "
+                    "<!-- bpc.manage:rule id=worker.task -->"
+                ],
+            ),
+        )
+        ws.manifest = base_manifest(
+            includes=["builtin:templates/roles/worker.md", "local:dup-identical.md"]
+        )
+        ws.setup_files()
+        out = ws.root / "out.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertEqual(text.count("WHEN tasked -> DO execute and report outcome."), 1)
+        self.assertNotIn("bpc.manage:rule", text)
+
+        # Identical rule id/body across two local contributors also dedupes.
+        ws2 = Workspace(self)
+        ws2.write_local("id.md", self.IDENTITY)
+        ws2.write_local("hard.md", self._hard("hard-frag", ["- NEVER skip checks."]))
+        ws2.write_local(
+            "a.md",
+            self._core(
+                "frag-a",
+                ["- WHEN shared -> DO same body. <!-- bpc.manage:rule id=shared.rule -->"],
+            ),
+        )
+        ws2.write_local(
+            "b.md",
+            self._core(
+                "frag-b",
+                ["- when   shared -> do same body。 <!-- bpc.manage:rule id=shared.rule -->"],
+            ),
+        )
+        ws2.manifest = base_manifest(
+            includes=["local:id.md", "local:hard.md", "local:a.md", "local:b.md"]
+        )
+        ws2.setup_files()
+        out2 = ws2.root / "out2.md"
+        proc2 = run_cli(ws2.compile_args("build") + ["--out", str(out2)])
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        text2 = out2.read_text(encoding="utf-8")
+        self.assertEqual(text2.lower().count("when shared -> do same body"), 1)
+        self.assertNotIn("bpc.manage:rule", text2)
+
+    def test_builtin_and_local_conflicts(self):
+        # Two builtin contributors with the same id and different bodies.
+        ws = Workspace(self)
+        builtin = ws.root / "builtin"
+        builtin.mkdir()
+        (builtin / "id.md").write_text(self.IDENTITY, encoding="utf-8")
+        (builtin / "b1.md").write_text(
+            self._core(
+                "builtin-one",
+                ["- WHEN builtin -> DO first. <!-- bpc.manage:rule id=shared.rule -->"],
+            ),
+            encoding="utf-8",
+        )
+        (builtin / "b2.md").write_text(
+            self._core(
+                "builtin-two",
+                ["- WHEN builtin -> DO second. <!-- bpc.manage:rule id=shared.rule -->"],
+            ),
+            encoding="utf-8",
+        )
+        ws.manifest = base_manifest(
+            includes=["builtin:id.md", "builtin:b1.md", "builtin:b2.md"]
+        )
+        ws.setup_files()
+        proc = self._builtin_args(ws, builtin)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("shared.rule", proc.stderr)
+        self.assertIn("conflict", proc.stderr)
+
+        # Two local contributors with the same id and different bodies.
+        ws2 = Workspace(self)
+        ws2.write_local("id.md", self.IDENTITY)
+        ws2.write_local(
+            "l1.md",
+            self._core(
+                "local-one",
+                ["- WHEN local -> DO first. <!-- bpc.manage:rule id=local.rule -->"],
+            ),
+        )
+        ws2.write_local(
+            "l2.md",
+            self._core(
+                "local-two",
+                ["- WHEN local -> DO second. <!-- bpc.manage:rule id=local.rule -->"],
+            ),
+        )
+        ws2.manifest = base_manifest(
+            includes=["local:id.md", "local:l1.md", "local:l2.md"]
+        )
+        ws2.setup_files()
+        proc2 = run_cli(ws2.compile_args("validate"))
+        self.assertEqual(proc2.returncode, 1, proc2.stderr)
+        self.assertIn("local.rule", proc2.stderr)
+        self.assertIn("conflict", proc2.stderr)
+
+    def test_locked_prohibition_replacement_rejected(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "override.md",
+            self._hard(
+                "local-hard",
+                [
+                    "- NEVER bypass locks or conflicts; local replacement. "
+                    "<!-- bpc.manage:rule id=prohibition.locks -->"
+                ],
+            ),
+        )
+        ws.manifest = base_manifest(
+            includes=["builtin:templates/roles/worker.md", "local:override.md"]
+        )
+        ws.setup_files()
+        proc = run_cli(ws.compile_args("validate"))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("locked conflict", proc.stderr)
+        self.assertIn("prohibition.locks", proc.stderr)
+
+        # Identical locked body dedupes.
+        ws2 = Workspace(self)
+        ws2.write_local(
+            "same.md",
+            self._hard(
+                "local-hard-same",
+                [
+                    "- NEVER bypass locks or conflicts; fail closed. "
+                    "<!-- bpc.manage:rule id=prohibition.locks -->"
+                ],
+            ),
+        )
+        ws2.manifest = base_manifest(
+            includes=["builtin:templates/roles/worker.md", "local:same.md"]
+        )
+        ws2.setup_files()
+        out = ws2.root / "out.md"
+        ok = run_cli(ws2.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertEqual(text.count("NEVER bypass locks or conflicts; fail closed."), 1)
+
+    def test_malformed_unsupported_and_duplicate_markers(self):
+        bad_cases = [
+            (
+                "malformed missing id",
+                "override.md",
+                self._core(
+                    "malformed",
+                    ["- WHEN x -> DO y. <!-- bpc.manage:rule -->"],
+                ),
+                "malformed",
+            ),
+            (
+                "malformed bad id",
+                "override.md",
+                self._core(
+                    "malformed",
+                    ["- WHEN x -> DO y. <!-- bpc.manage:rule id=Bad_ID -->"],
+                ),
+                "malformed",
+            ),
+            (
+                "marker not trailing",
+                "override.md",
+                self._core(
+                    "malformed",
+                    [
+                        "- WHEN x -> DO y. <!-- bpc.manage:rule id=worker.x --> extra"
+                    ],
+                ),
+                "malformed",
+            ),
+            (
+                "marker non-bullet",
+                "override.md",
+                self._core(
+                    "malformed",
+                    ["WHEN x -> DO y. <!-- bpc.manage:rule id=worker.x -->"],
+                ),
+                "malformed",
+            ),
+            (
+                "duplicate id in one contribution",
+                "override.md",
+                self._core(
+                    "malformed",
+                    [
+                        "- WHEN x -> DO y. <!-- bpc.manage:rule id=worker.x -->",
+                        "- WHEN z -> DO w. <!-- bpc.manage:rule id=worker.x -->",
+                    ],
+                ),
+                "duplicate rule id",
+            ),
+            (
+                "marker in identity",
+                "identity.md",
+                "---\nid: identity-bad\n---\n"
+                "<!-- bpc.manage:section id=identity locked=true -->\n"
+                "# Identity\n\n- WHO x -> DO y. <!-- bpc.manage:rule id=identity.x -->\n"
+                "<!-- /bpc.manage:section -->\n",
+                "not allowed",
+            ),
+            (
+                "marker in non-reserved section",
+                "nonreserved.md",
+                "---\nid: nonreserved\n---\n"
+                "<!-- bpc.manage:section id=rules locked=false -->\n"
+                "## Rules\n\n- WHEN x -> DO y. <!-- bpc.manage:rule id=rules.x -->\n"
+                "<!-- /bpc.manage:section -->\n",
+                "not allowed",
+            ),
+            (
+                "marker in legacy fragment",
+                "legacy-marker.md",
+                "---\nid: legacy-marker\n---\n"
+                "- WHEN x -> DO y. <!-- bpc.manage:rule id=legacy.x -->\n",
+                "not allowed",
+            ),
+        ]
+        for label, filename, text, needle in bad_cases:
+            with self.subTest(label=label):
+                ws = Workspace(self)
+                ws.write_local(filename, text)
+                if filename == "identity.md":
+                    includes = ["local:identity.md"]
+                elif filename == "nonreserved.md" or filename == "legacy-marker.md":
+                    includes = ["local:" + filename]
+                else:
+                    includes = [
+                        "builtin:templates/roles/worker.md",
+                        "local:override.md",
+                    ]
+                ws.manifest = base_manifest(includes=includes)
+                ws.setup_files()
+                proc = run_cli(ws.compile_args("validate"))
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(needle, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+
+    def test_legacy_fragments_unchanged_and_duplicate_detection_interaction(self):
+        ws = Workspace(self)
+        ws.write_local(
+            "legacy.md",
+            "---\nid: legacy-frag\n---\n"
+            "- WHEN legacy -> DO keep original bullets.\n"
+            "- WHEN other -> DO unchanged.\n",
+        )
+        ws.manifest = base_manifest(includes=["local:legacy.md"])
+        ws.setup_files()
+        out = ws.root / "out.md"
+        proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("- WHEN legacy -> DO keep original bullets.", text)
+        self.assertIn("- WHEN other -> DO unchanged.", text)
+        self.assertNotIn("bpc.manage:rule", text)
+
+        # Distinct rule ids whose bodies normalize to the same line still fail
+        # check_duplicate_lines after reserved merge.
+        ws2 = Workspace(self)
+        ws2.write_local("id.md", self.IDENTITY)
+        ws2.write_local(
+            "dup.md",
+            self._core(
+                "dup-bodies",
+                [
+                    "- WHEN same -> DO same. <!-- bpc.manage:rule id=dup.one -->",
+                    "- when   same -> do same。 <!-- bpc.manage:rule id=dup.two -->",
+                ],
+            ),
+        )
+        ws2.manifest = base_manifest(includes=["local:id.md", "local:dup.md"])
+        ws2.setup_files()
+        dup = run_cli(ws2.compile_args("validate"))
+        self.assertEqual(dup.returncode, 1, dup.stderr)
+        self.assertIn("duplicate instruction line", dup.stderr)
+
+
 class DuplicateLineTests(unittest.TestCase):
     def test_duplicate_rule_detection_and_normalization(self):
         # Same section: list marker, case, whitespace, trailing punctuation.
@@ -3512,7 +4615,13 @@ class DuplicateLineTests(unittest.TestCase):
 class OnDemandResidentTests(unittest.TestCase):
     def test_non_resident_on_demand_installed_but_not_pointed(self):
         ws = Workspace(self)
-        ws.write_local("on_demand/deep-review.md", "# Deep review\n")
+        layer3_target_preview = (
+            ws.install_root / "bpc.manage" / "on_demand" / "layer3-note.md"
+        )
+        ws.write_local(
+            "on_demand/deep-review.md",
+            f"# Deep review\n\nSee {layer3_target_preview}\n",
+        )
         ws.write_local("on_demand/layer3-note.md", "# Layer3 note\n")
         ws.manifest = base_manifest(
             on_demand=[
@@ -3562,10 +4671,19 @@ class OnDemandResidentTests(unittest.TestCase):
         self.assertEqual(missing.returncode, 1, missing.stderr)
         self.assertIn("not installed", missing.stderr)
 
-        # All non-resident entries -> no pointer section emitted.
+        # All non-resident entries -> no pointer section emitted, but the
+        # installed path is still referenced from compiled text.
         ws2 = Workspace(self)
         ws2.write_local("on_demand/only-layer3.md", "# Layer3 only\n")
+        layer3_only_target = (
+            ws2.install_root / "bpc.manage" / "on_demand" / "only-layer3.md"
+        )
+        ws2.write_local(
+            "refs.md",
+            f"---\nid: refs-frag\n---\nSee {layer3_only_target}\n",
+        )
         ws2.manifest = base_manifest(
+            includes=["local:refs.md"],
             on_demand=[
                 {
                     "id": "only-layer3",
@@ -3573,7 +4691,7 @@ class OnDemandResidentTests(unittest.TestCase):
                     "triggers": ["layer3"],
                     "resident": False,
                 }
-            ]
+            ],
         )
         ws2.setup_files()
         install2 = run_cli(ws2.compile_args("install-on-demand"))
@@ -3582,6 +4700,35 @@ class OnDemandResidentTests(unittest.TestCase):
         build2 = run_cli(ws2.compile_args("build") + ["--out", str(out2)])
         self.assertEqual(build2.returncode, 0, build2.stderr)
         self.assertNotIn("# On-Demand Pointers", out2.read_text(encoding="utf-8"))
+
+        # An unreferenced non-resident entry fails closed exit 1 and names the
+        # entry and its installed path.
+        ws3 = Workspace(self)
+        ws3.profile = compact_profile()
+        ws3.write_local("on_demand/orphan.md", "# Orphan\n")
+        orphan_target = str(
+            ws3.install_root / "bpc.manage" / "on_demand" / "orphan.md"
+        )
+        ws3.manifest = base_manifest(
+            company="acme-corp",
+            includes=["builtin:templates/roles/worker.md"],
+            on_demand=[
+                {
+                    "id": "orphan",
+                    "ref": "local:on_demand/orphan.md",
+                    "triggers": ["orphan"],
+                    "resident": False,
+                }
+            ],
+            deploy={"target": "orphan-bot", "via": "updateBot"},
+        )
+        ws3.setup_files()
+        orphan = run_cli(ws3.compile_args("install-on-demand"))
+        self.assertEqual(orphan.returncode, 1, orphan.stderr)
+        self.assertIn("orphan", orphan.stderr)
+        self.assertIn(orphan_target, orphan.stderr)
+        self.assertIn("not referenced", orphan.stderr)
+        self.assertNotIn("Traceback", orphan.stderr)
 
     def test_org_index_path_validation_pass_and_fail(self):
         ws = Workspace(self)
@@ -3622,8 +4769,9 @@ class OnDemandResidentTests(unittest.TestCase):
         ws.write_local("orgs/index.md", "# Org index\n- Staff: missing path\n")
         failure = run_cli(ws.compile_args("install-on-demand"))
         self.assertEqual(failure.returncode, 1, failure.stderr)
-        self.assertIn("org-index", failure.stderr)
-        self.assertIn("not listed", failure.stderr)
+        self.assertIn("staff", failure.stderr)
+        self.assertIn(str(ws.install_root / "bpc.manage" / "on_demand" / "staff.md"), failure.stderr)
+        self.assertIn("not referenced", failure.stderr)
         self.assertNotIn("Traceback", failure.stderr)
 
 
@@ -3768,7 +4916,9 @@ class StrictLayersTests(unittest.TestCase):
                     extra_text=extra_text,
                     deploy_target=deploy_target,
                 )
-                install = run_cli(ws.compile_args("install-on-demand"))
+                install = run_cli(
+                    ws.compile_args("install-on-demand") + ["--no-strict-layers"]
+                )
                 self.assertEqual(install.returncode, 0, install.stderr)
                 proc = run_cli(ws.compile_args("validate") + ["--strict-layers"])
                 self.assertEqual(proc.returncode, 1, proc.stderr)
@@ -3816,7 +4966,9 @@ class StrictLayersTests(unittest.TestCase):
             deploy={"target": "worker-one", "via": "updateBot"},
         )
         ws.setup_files()
-        install = run_cli(ws.compile_args("install-on-demand"))
+        install = run_cli(
+            ws.compile_args("install-on-demand") + ["--no-strict-layers"]
+        )
         self.assertEqual(install.returncode, 0, install.stderr)
         stem = run_cli(ws.compile_args("validate") + ["--strict-layers"])
         self.assertEqual(stem.returncode, 1, stem.stderr)
@@ -3835,7 +4987,9 @@ class StrictLayersTests(unittest.TestCase):
                 }
             ],
         )
-        install = run_cli(ws.compile_args("install-on-demand"))
+        install = run_cli(
+            ws.compile_args("install-on-demand") + ["--no-strict-layers"]
+        )
         self.assertEqual(install.returncode, 0, install.stderr)
         metadata = run_cli(ws.compile_args("validate") + ["--strict-layers"])
         self.assertEqual(metadata.returncode, 1, metadata.stderr)
@@ -3843,24 +4997,83 @@ class StrictLayersTests(unittest.TestCase):
         self.assertIn("Acme Labs", metadata.stderr)
 
     def test_strict_layers_requires_exact_four_headings(self):
-        # Missing On-Demand Pointers (no resident pointer) -> exit 1.
+        # Three base headings with no resident pointers passes strict (auto and
+        # forced).  The fourth On-Demand Pointers heading is optional here.
         ws = strict_workspace(self, on_demand=[])
-        missing = run_cli(ws.compile_args("validate") + ["--strict-layers"])
-        self.assertEqual(missing.returncode, 1, missing.stderr)
-        self.assertIn("H1 headings", missing.stderr)
-        self.assertIn("# On-Demand Pointers", missing.stderr)
-        self.assertNotIn("Traceback", missing.stderr)
+        validate = run_cli(ws.compile_args("validate"))
+        self.assertEqual(validate.returncode, 0, validate.stderr)
+        forced = run_cli(ws.compile_args("validate") + ["--strict-layers"])
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        out = ws.root / "three.md"
+        build = run_cli(ws.compile_args("build") + ["--out", str(out)])
+        self.assertEqual(build.returncode, 0, build.stderr)
+        headings = [
+            line for line in out.read_text(encoding="utf-8").splitlines()
+            if line.startswith("# ")
+        ]
+        self.assertEqual(
+            headings,
+            [
+                "# Identity",
+                "# Core Reflexes (WHEN -> DO)",
+                "# Hard Prohibitions (NEVER)",
+            ],
+        )
+
+        # Resident pointer case requires all four headings in order.
+        ws_pointer = strict_workspace(self)
+        install_pointer = run_cli(ws_pointer.compile_args("install-on-demand"))
+        self.assertEqual(install_pointer.returncode, 0, install_pointer.stderr)
+        out_pointer = ws_pointer.root / "four.md"
+        build_pointer = run_cli(
+            ws_pointer.compile_args("build") + ["--out", str(out_pointer)]
+        )
+        self.assertEqual(build_pointer.returncode, 0, build_pointer.stderr)
+        pointer_headings = [
+            line
+            for line in out_pointer.read_text(encoding="utf-8").splitlines()
+            if line.startswith("# ")
+        ]
+        self.assertEqual(
+            pointer_headings,
+            [
+                "# Identity",
+                "# Core Reflexes (WHEN -> DO)",
+                "# Hard Prohibitions (NEVER)",
+                "# On-Demand Pointers",
+            ],
+        )
 
         # Extra H1 heading -> exit 1.
         ws = strict_workspace(self, extra_text="# Extra\n\nExtra body.\n")
-        install = run_cli(ws.compile_args("install-on-demand"))
+        install = run_cli(
+            ws.compile_args("install-on-demand") + ["--no-strict-layers"]
+        )
         self.assertEqual(install.returncode, 0, install.stderr)
-        extra = run_cli(ws.compile_args("validate") + ["--strict-layers"])
+        extra = run_cli(ws.compile_args("validate"))
         self.assertEqual(extra.returncode, 1, extra.stderr)
         self.assertIn("H1 headings", extra.stderr)
         self.assertIn("# Extra", extra.stderr)
 
-        # Exact four headings but one empty body -> exit 1.
+        # Missing base heading -> exit 1 (forced strict on legacy headings).
+        ws_missing = Workspace(self)
+        ws_missing.write_local(
+            "missing.md",
+            "---\nid: missing-frag\n---\n"
+            "# Identity\n\nIdentity body.\n\n"
+            "# Core Reflexes (WHEN -> DO)\n\nReflex body.\n",
+        )
+        ws_missing.manifest = base_manifest(includes=["local:missing.md"])
+        ws_missing.setup_files()
+        missing_base = run_cli(
+            ws_missing.compile_args("validate") + ["--strict-layers"]
+        )
+        self.assertEqual(missing_base.returncode, 1, missing_base.stderr)
+        self.assertIn("H1 headings", missing_base.stderr)
+        self.assertIn("# Hard Prohibitions (NEVER)", missing_base.stderr)
+        self.assertNotIn("Traceback", missing_base.stderr)
+
+        # Exact headings but one empty body -> exit 1.
         ws = Workspace(self)
         ws.profile = compact_profile()
         ws.write_local(
@@ -3885,9 +5098,52 @@ class StrictLayersTests(unittest.TestCase):
         self.assertIn("# Core Reflexes (WHEN -> DO)", empty.stderr)
         self.assertNotIn("Traceback", empty.stderr)
 
+    def test_strict_layers_path_scan_patterns(self):
+        positives = [
+            ("posix /home/", "Path /home/demo/x.\n", "/home/"),
+            ("posix /Users/", "Path /Users/demo/x.\n", "/Users/"),
+            ("posix /root/", "Path /root/.ssh/x.\n", "/root/"),
+            ("posix /opt/", "Path /opt/app/x.\n", "/opt/"),
+            ("posix /srv/", "Path /srv/data/x.\n", "/srv/"),
+            ("drive backslash", "Path C:\\secret\\file.\n", "C:\\"),
+            ("drive slash", "Path C:/secret/file.\n", "C:/"),
+            ("unc backslash", "Path \\\\server\\share\\file.\n", "\\\\server\\share"),
+            ("unc slash", "Path //server/share/file.\n", "//server/share"),
+            ("tilde slash", "Path ~/secrets.\n", "~/"),
+            ("tilde backslash", "Path ~\\secrets.\n", "~\\"),
+            ("tilde user", "Path ~alice/secrets.\n", "~alice/"),
+        ]
+        for label, extra_text, needle in positives:
+            with self.subTest(label=label):
+                ws = strict_workspace(self, extra_text=extra_text)
+                install = run_cli(
+                    ws.compile_args("install-on-demand") + ["--no-strict-layers"]
+                )
+                self.assertEqual(install.returncode, 0, install.stderr)
+                proc = run_cli(ws.compile_args("validate"))
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(needle, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+
+        negatives = [
+            ("http url", "See http://example.com/path for docs.\n"),
+            ("https url", "See https://example.com/path for docs.\n"),
+            ("numeric tilde", "Keep ~1000 samples in scope.\n"),
+            ("word slash", "Use and/or fallback.\n"),
+        ]
+        for label, extra_text in negatives:
+            with self.subTest(label=label):
+                ws = strict_workspace(self, extra_text=extra_text)
+                install = run_cli(ws.compile_args("install-on-demand"))
+                self.assertEqual(install.returncode, 0, install.stderr)
+                proc = run_cli(ws.compile_args("validate"))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_strict_layers_enforced_across_compile_commands(self):
         ws = strict_workspace(self, extra_text="Leak Acme Labs.\n")
-        install = run_cli(ws.compile_args("install-on-demand"))
+        install = run_cli(
+            ws.compile_args("install-on-demand") + ["--no-strict-layers"]
+        )
         self.assertEqual(install.returncode, 0, install.stderr)
         out = ws.root / "strict-out.md"
         against = ws.root / "against.md"

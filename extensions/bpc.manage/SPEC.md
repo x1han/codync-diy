@@ -1,6 +1,6 @@
 # bpc.manage Spec v1
 
-**Status: Spec v1 / compiler 0.4.0 implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。Schema 标识保持 `bpc.manage/v1`，团队配置保持加法式、向后兼容。0.4.0 引入三层常驻指令模型与四节公共角色模板（`identity` / `core-reflexes` / `hard-prohibitions` / 编译器生成的 `on-demand-pointers`）。
+**Status: Spec v1 / compiler 0.5.0 implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。Schema 标识保持 `bpc.manage/v1`，团队配置保持加法式、向后兼容。0.5.0 在三层常驻指令模型与四节公共角色模板基础上，新增多公司选择、保留节 `rule_id` 内联标记与合并优先级、`strict-layers` 自动默认与标题/路径/孤儿校验、群镜像描述修复（`repair-mirrors`）以及 `on_demand` 安装注册表与 `--prune` 安全清理。
 
 ## 1. 命名与范围
 
@@ -13,7 +13,7 @@
 ### 1.1 三层模型
 
 1. **Layer 1（公开角色模板）**：`templates/roles/{admin,lead,lens,worker}.md`，只含通用角色原型行为与源码变量占位符；每套模板仅声明三个保留节 `identity`（锁定）、`core-reflexes`（非锁定）、`hard-prohibitions`（锁定），编译目标约 1000 字符。
-2. **Layer 2（清单与编译器）**：每个 bot 的 manifest 绑定角色、包含片段、预算、`on_demand` 指针与部署目标；编译器按固定顺序合并保留节、校验地址/锁定/override/变量/预算、检测重复规则行、可选执行 `--strict-layers` 分层扫描。
+2. **Layer 2（清单与编译器）**：每个 bot 的 manifest 绑定角色、包含片段、预算、`on_demand` 指针与部署目标；编译器按固定顺序合并保留节、校验地址/锁定/override/变量/预算、合并带有 `rule_id` 的保留节规则、检测重复规则行；当编译计划存在任何保留节贡献时自动执行 `--strict-layers` 分层扫描（可用 `--strict-layers` / `--no-strict-layers` 强制开启或关闭）。
 3. **Layer 3（本地组织/部署文档）**：公司/组织专属规则、角色档案、流程清单等放在公开仓之外的 `local:` 文档，经 `on_demand` 只读安装到 bot 工作区；常驻文档通过 `resident` 指针引用索引（如 `org-index`），非 `resident` 的层三文档 `resident: false` 仍安装并校验 hash/权限，但不进入编译后的指针节。公开层不得出现公司名、人名、组织术语或私人路径。
 
 ## 2. 输入模型
@@ -24,7 +24,7 @@
    - `schema`：必需，固定为 `bpc.manage/v1`。
    - `company`：必需，`{ id, name }`（可选 `description` 备注，不注入指令），当前活动公司。
    - `organization`：可选，`{ id, name }`（可选 `description`）；缺省时 `organization.*` 变量回退到 `company`。
-   - `companies`：可选非空数组，每项 `{ id, name }`（可选 `description`）；id 必须唯一，且必须包含与活动 `company` 的 id 与 name 完全一致的一项（两级组织模型）。
+   - `companies`：可选非空数组，每项 `{ id, name }`（可选 `description`）；id 必须唯一，且必须包含与活动 `company` 的 id 与 name 完全一致的一项（两级组织模型）。`manifest.company` 可显式选择活动公司或 `companies[]` 中声明的任意公司 id；所选条目的 `id` / `name` 分别注入 `{{company.id}}` / `{{company.name}}`，未指定时活动公司仍是默认值。
    - `members`：可选成员映射（键为 slug），每个成员必须带 `governance_role ∈ {admin, lead, member}`，可选多选 `capabilities` 标签数组（最多 32 个、不可重复，元素匹配 `^(worker|lens):[a-z0-9][a-z0-9_-]{0,47}$`），可选 `company`（必须属于已知公司集合）。成员条目仍包含 `name`、`title`、`identity_anchor`，可选 `interaction_mode` 与 `notes`。使用 `members` 时至少包含 1 个成员；旧的 `admin` / `workers` / `lenses` 字段仍可与 `members` 并存并各自接受校验。
    - 旧形状（无 `members`）：`admin`、`workers`、`lenses` 均必需；`admin` 若带 `governance_role` 必须为 `admin`，`workers`/`lenses` 条目若带 `governance_role` 必须为 `member`。旧形状示例见 `schemas/examples/team_profile.legacy.example.json`。
    - `lead`：可选单例；缺省时 `team_profile` 本身仍合法，但 `role: "lead"` 的清单在旧形状下失败，除非 `members` 中存在匹配的 `governance_role: "lead"` 成员。
@@ -54,7 +54,7 @@
 
 - 若 `manifest.role == "member"` 且 `includes` 中没有任何内置角色模板（`builtin:templates/roles/*.md`），编译器自动在 `includes` 最前前置默认模板 `builtin:templates/roles/<default_template>.md`。
 - 角色条目若带 `company`，必须属于 `team_profile` 的已知公司集合（`company.id` 及 `companies[].id`）；编译时还必须等于 `manifest.company`，否则 exit 1。
-- `manifest.company` 必须等于 `team_profile.company.id`，且 `manifest.company` 必须通过 slug 校验，否则 exit 1。
+- `manifest.company` 必须是 `team_profile.company.id` 或 `team_profile.companies[].id` 中声明的公司 id（未知公司 exit 1），且必须通过 slug 校验；`organization.id` / `organization.name` 始终来自 `team_profile.organization`（缺省回退到活动公司），不会随 `manifest.company` 改变。
 
 ## 3. 变量注入规范
 
@@ -66,8 +66,8 @@
 |---|---|---|
 | `organization.id` | `team_profile.organization.id`，缺省回退 `company.id` | 组织标识键 |
 | `organization.name` | `team_profile.organization.name`，缺省回退 `company.name` | 组织显示名 |
-| `company.id` | `team_profile.company.id` | 活动公司标识键 |
-| `company.name` | `team_profile.company.name` | 活动公司显示名 |
+| `company.id` | `manifest.company` 对应条目（活动公司或 `companies[]` 中显式选择项）的 `id` | 选中公司标识键 |
+| `company.name` | `manifest.company` 对应条目（活动公司或 `companies[]` 中显式选择项）的 `name` | 选中公司显示名 |
 | `bot.id` | `manifest.id` | 当前 bot 清单键 |
 | `bot.name` | 解析出的角色条目 `name` | bot 显示名 |
 | `bot.governance_role` | 解析出的治理角色 | `admin` / `lead` / `member` |
@@ -190,8 +190,14 @@ locked: false
 - `identity` 出现 >1 个贡献者或唯一贡献者未锁定均 exit 1。
 - `core-reflexes` / `hard-prohibitions` 允许多个不同 fragment id 的贡献合并；同一片段地址（`fragment-id#section-id` 被包含两次）仍是重复地址 exit 1。
 - **override 禁止**：任何针对保留节（`fragment-id#identity` / `#core-reflexes` / `#hard-prohibitions`）或包含保留节的整片段（`fragment-id`）的 override 一律 exit 1；新模板不可整片段替换。替换片段自身也不得声明保留节。
+- **`rule_id` 内联标记**：保留节 `core-reflexes` / `hard-prohibitions` 的 bullet 行可带行尾标记 `- <rule text> <!-- bpc.manage:rule id=<slug> -->`；合法 id 匹配 `^[a-z][a-z0-9._-]{1,63}$`。标记仅允许出现在这两个保留节的 bullet 行；出现在非保留节、身份节、旧片段正文、非 bullet 行、缺少/畸形 id、空 rule 文本或同一片段同一贡献内重复相同 rule_id 均 exit 1。编译输出中标记必须被剥离，且不得残留 `bpc.manage:rule` 文本。
+- **保留节合并与 `rule_id` 优先级**：无 `rule_id` 的行沿用 include 顺序拼接；带相同 `rule_id` 的规则先按归一化正文比较：
+  - `core-reflexes`：正文归一化后相同则去重并保留首次出现；正文不同时仅允许 `builtin` 与 `local` 两种来源组合（与 include 顺序无关），此时 `local` 行胜出并替换/覆盖该 id 的 builtin 行；两个 builtin 或两个 local 的正文不同则冲突 exit 1。
+  - `hard-prohibitions`（锁定）：同一 rule_id 只允许归一化正文完全相同并去重；正文不同无论来源（包括 builtin+local）均按锁定冲突 exit 1，不允许本地替换。
+  - 标记在合并前解析、合并后统一渲染，之后才执行 5.5 的重复规则行检测。未带标记的旧片段保持原行为。
 - 旧的非保留片段与节仍按 include 顺序在保留节之后渲染，保持旧编译行为（旧锁定/override/重复地址规则继续生效）。
 - **编译器独占节**：任何片段声明节 id `on-demand-pointers` 一律 exit 1。
+- **规则标记与重复检测的交互**：保留节合并（去重/替换/冲突判定）先于重复规则行检测；输出不得包含 `rule_id` 标记文本，同一保留节输出不得出现重复 rule_id。
 - 编译器在所有片段之后、存在至少 1 个 resident `on_demand` 条目时生成 `# On-Demand Pointers` 节；无 resident 条目时不生成该节。指针格式为 `- {id}: WHEN {triggers} -> Read {installed_path}{ - summary}`，计入字符预算。
 
 ### 5.5 重复规则行检测
@@ -208,9 +214,10 @@ locked: false
 
 - **扫描源**：所有 resident 被包含片段的原始源文本、旧 `policy` 片段（若有）、resident `on_demand` 条目的 `id` / `triggers` / `summary` 编译元数据。**不扫描**生成的安装路径、非 resident 的 Layer3 文档、manifest/deploy 其他元数据。
 - **动态禁止词**：`organization.id/name`、`company.id/name`、`companies[].id/name`、旧形状 `admin` / `lead` / `workers` / `lenses` 的名字与键、`members` 的键与名字、`manifest.id`、`manifest.deploy.target`、`local:orgs/` 下 Layer3 引用的文件 stem（排除通用 `index` / `org`，stem 例如 `AcmeStaff` 可匹配任意大小写写法）。通用治理键 `admin` / `lead` / `worker` / `lens` 不作为键加入（实际人名/键仍加入）。
-- **固定禁止项**：路径前缀 `/home/`、`/Users/`、`/root/`、Windows 盘符模式 `[A-Za-z]:\`，以及退役工具 id `codync_outreach`、`speak_in_group`、`post_room_line`（大小写不敏感）。
+- **固定禁止项**：路径子串 `/home/`、`/Users/`、`/root/`、`/opt/`、`/srv/`；Windows 盘符模式以字母数字边界起始的 `[A-Za-z]:\` 或 `[A-Za-z]:/`（避免误伤 `http://`）；UNC 路径 `\\server\share` 与 `//server/share`（带 URL 安全边界）；波浪线路径形态 `~/`、`~\`、`~user/`（不误伤 `~1000`）；以及退役工具 id `codync_outreach`、`speak_in_group`、`post_room_line`（大小写不敏感）。
 - **匹配**：ASCII 词按非字母数字边界大小写不敏感匹配；非 ASCII 按子串匹配。命中 exit 1，错误命名来源与命中词，并提示把内容移到本地组织层；无 traceback。
-- **标题契约**：编译产物 H1 标题必须恰好依次为 `# Identity`、`# Core Reflexes (WHEN -> DO)`、`# Hard Prohibitions (NEVER)`、`# On-Demand Pointers`，且四节正文均非空；否则 exit 1。无 resident 指针时不满足标题契约。
+- **启用条件（三态）**：`compile_project(strict_layers: bool | None = None)` 中 `None` 表示自动：当编译计划存在任意保留节贡献（`identity` / `core-reflexes` / `hard-prohibitions`）时启用严格扫描，纯旧片段默认不启用；`--strict-layers` 强制启用，`--no-strict-layers` 强制关闭，两者互斥。`validate` / `build` / `install-on-demand` / `diff`（编译模式）/ `check-live` / `apply` / `repair-mirrors` 均接受该三态选项。
+- **标题契约**：基础 H1 标题必须依次为 `# Identity`、`# Core Reflexes (WHEN -> DO)`、`# Hard Prohibitions (NEVER)`，每个标题正文必须非空；有至少 1 个 resident `on_demand` 指针时必须追加第四个 H1 `# On-Demand Pointers` 且正文非空；无 resident 指针时 `# On-Demand Pointers` 可省略（若出现也须正文非空）。不得出现额外 H1 或顺序错误，否则 exit 1。
 
 ## 6. 预算、编译输出与命令
 
@@ -230,9 +237,11 @@ locked: false
 - 安装根经符号链接循环检查后必须位于公开仓库目录树之外；位于公开仓内返回 exit 2。
 - 每个 `on_demand` 文档安装到 `<install-root>/bpc.manage/on_demand/<id>.md`，路径逐级拒绝符号链接组件与逃逸安装根的解析结果（exit 2）；写入使用临时文件 + `fsync` + `os.replace` 原子替换，POSIX 权限 `0444`（只读）。
 - 源文档读取字节并校验 UTF-8；源文件缺失/不可读 exit 2，编码非法 exit 1。已安装目标为普通可读文件、POSIX 只读、内容 SHA-256 与源文档一致；缺失/可写/hash 漂移 exit 1，符号链接/不可读 exit 2。
-- `install-on-demand` 编译后执行安装；`validate`、`build`、`diff --against`、`diff --live`、`check-live`、`apply` 均校验已安装目标的存在、可读性、只读权限与内容 hash。`install-on-demand --dry-run` 只展示计划安装/未变状态，不写盘。
+- `install-on-demand` 编译后执行安装；`validate`、`build`、`diff --against`、`diff --live`、`check-live`、`apply` 均校验已安装目标的存在、可读性、只读权限与内容 hash。`install-on-demand --dry-run` 只展示计划安装/未变状态，不写注册表、不删除文件。
+- **安装注册表**：`install-on-demand` 可选 `--state-dir`。注册表启用路径优先级：显式 `--state-dir` > 仅当显式传入 `--codync-home` 或 `CODYNC_HOME` 环境变量非空时的 `<codync-home>/bpc.manage/state` > 否则禁用（空 `CODYNC_HOME` 视为未设置；禁用时保持旧离线行为，不创建/写入真实 `~/.codync`）。注册表文件 `<state-dir>/on_demand-registry.json`，schema 为 `bpc.manage/on_demand-registry/v1`，结构为 `roots[<resolved install_root>][<deploy.target>] = { last_manifest_id, targets: { <entry_id>: { path, sha256 } } }`；状态目录权限 `0700`、文件 `0600`，要求位于公开仓之外且拒绝状态目录/注册表文件为符号链接或非普通文件。损坏/畸形/未知字段/错误 schema 的注册表在安装、清理或覆写前 fail closed（JSON/schema/UTF-8 错误 exit 1，不可读/符号链接/非普通文件 exit 2）。
+- **注册表更新与清理**：启用注册表时，仅更新本次 `<resolved install_root>` + `<deploy.target>` 桶，保留其他 root 与其他 target 桶（旧 target 桶不会自动删除，需要时人工清理）；同一 target 不同 root 互相隔离。`--prune` 必须能解析注册表状态目录，否则 exit 2。执行顺序固定为：读取/校验注册表（若启用）→ 安装并校验全部当前条目 → 仅在 `--prune` 时清理 → 最后写入注册表；任何安装/校验失败都不清理、不写注册表。只有当前安装/校验成功且内容字节与 `0444` 权限一致的目标才被记录为已拥有；注册表出现前遗留的未记录文件视为 `skipped_unowned` 并保留（需要时人工一次性清理）。`--prune` 候选必须满足：记录于当前 root+target 桶、不在当前目标集合、未被同 root 其他 target 桶引用（共享路径 `skipped_shared`）、位于精确 `<install_root>/bpc.manage/on_demand` 下且任一组件均非符号链接/不逃逸、为普通文件、当前 SHA-256 等于记录值；被修改的文件保留并报告 `skipped_modified`，无法证明归属的文件不删除。删除只读文件时在需要时尝试授予 owner 写权限（Windows/PermissionError 回退）。`--dry-run` 不写盘、不删除。零条目计划在无 `--prune` 时仍输出 `nothing to install`；带 `--prune` 时解析安装根、加载注册表，并清理当前 root+target 的孤儿条目。
 - `on_demand` 条目 `resident`（默认 `true`）：`resident: false` 的 Layer3 文档仍参与解析、源读取、SHA-256 计算、安装计划、`install-on-demand` 写入以及 `validate` / `build` / `check-live` / `apply` 的存在/只读/权限/hash 校验，但不会生成编译指针。
-- 若存在非 resident 且 `ref` 以 `local:orgs/` 开头的条目，并且存在 resident 的 `id=org-index` 条目，编译器校验每个非 resident 条目的已解析安装目标路径字符串出现在 `org-index` 源文档文本中；缺失 exit 1（用于捕获安装根不匹配）。
+- **非 resident 指针引用校验**：每个非 resident 的 `on_demand` 条目（不限于 `local:orgs/`）的已解析安装路径必须作为边界分隔的完整路径 token 出现在编译文本或任意 resident `on_demand` 源文档文本中；缺失 exit 1，错误信息给出条目 id 与路径（用于捕获安装根不匹配或孤立文档）。路径 token 两侧不得紧邻字母/数字/`.`/`_`/`/`/`\`/`-`。
 - 编译输出 `# On-Demand Pointers` 仅为 resident 条目生成，每行输出 `- {id}: WHEN {triggers} -> Read {真实安装路径}{ - summary}`；安装路径使用完整可读路径，便于 bot 直接读取。无 resident 条目时不输出该节。
 
 ### 6.3 命令
@@ -244,13 +253,14 @@ CLI 入口（在仓库根目录执行，纯 Python 3.12 标准库）：`python3 
 | `validate-profile --profile FILE` | 只校验 `team_profile.json` Schema 与变量来源安全 | 不写、不联网 |
 | `validate` | 静态校验 `team_profile.json`、manifest、片段元数据、锁定、override、`policy`、变量白名单、预算与已安装 `on_demand` 目标 | 不写、不联网 |
 | `build --out FILE` | 编译常驻指令并确定性写入 `--out` 指定的文件（须在公开仓库之外，临时文件 + `fsync` + `os.replace` 原子写入），输出字符数、估算 token、`bundle_sha256` 与预算状态 | 只写 `--out` 指定文件 |
-| `install-on-demand [--dry-run]` | 编译后将 `on_demand` 文档原子安装到只读标准路径并校验 | 只写 `<install-root>/bpc.manage/on_demand/` |
+| `install-on-demand [--dry-run] [--prune] [--state-dir DIR]` | 编译后将 `on_demand` 文档原子安装到只读标准路径并校验；可选更新安装注册表并清理本 root+target 的已拥有孤儿文件 | 只写 `<install-root>/bpc.manage/on_demand/` 与（启用时）`<state-dir>/on_demand-registry.json` |
 | `diff` | 只读对比：`--against FILE` 对比编译结果与本地快照；`--live` 对比编译结果与线上 Bot（读 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`）；`--left FILE --right FILE` 对比任意两份文件 | 只读 |
 | `check-live` | 只读漂移检查：编译结果与线上 Bot 是否一致（读 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`） | 只读 |
 | `apply` | 校验与预算通过后，把回滚快照写入状态目录（默认 `$CODYNC_HOME/bpc.manage/state`，可用 `--state-dir` 覆盖），仅通过宿主 `updateBot` 写入 `deploy.target`，并从宿主数据库回读校验 hash；`--dry-run` 不发请求、不写快照，但仍需可读 token 与可解析的线上目标 | 本地回滚快照 + 仅经 `updateBot` |
+| `repair-mirrors [--apply]` | 编译并确认主 bot 线上描述已等于编译结果后，检查同一主 bot 的全部活跃群镜像；仅修复 `description` 漂移（先为每个镜像写回滚快照），非描述字段漂移/主 bot 未同步/畸形镜像在写入前 fail closed；默认 dry-run 不写不发；`--apply` 仅经 `updateBot` 更新镜像并回读与最终活跃镜像一致性校验 | 本地回滚快照 + 仅经 `updateBot` |
 | `rollback --snapshot FILE` | 读取 `bpc.manage/rollback/v1` 快照的 `previous_description`，先原子写入记录当前描述的新快照，再仅经 `updateBot` 恢复目标 bot 并从宿主数据库回读校验 hash；`--dry-run` 不发请求、不写新快照 | 新回滚快照 + 仅经 `updateBot` |
 
-`validate-profile`、`validate`、`build`、`install-on-demand`、`diff`、`check-live`、`apply` 均支持 `--codync-home`；`validate`/`build`/`install-on-demand`/`diff`/`check-live`/`apply` 支持 `--install-root` 与 `--strict-layers`（`diff --left/--right` 文件对比模式不编译，忽略该选项）。`apply`/`rollback` 另支持 `--state-dir` 与 `--dry-run`（`rollback` 的 `--snapshot` 必需）。路径解析失败（例如 symlink loop 的片段引用、`--local-root`、`--builtin-root`、`--out`、`--state-dir`、`--install-root`）按 exit 2 受控拒绝：打印 `bpc.manage: error:`，不打印 traceback，不写盘。
+`validate-profile`、`validate`、`build`、`install-on-demand`、`diff`、`check-live`、`apply`、`repair-mirrors` 均支持 `--codync-home`；`validate`/`build`/`install-on-demand`/`diff`/`check-live`/`apply`/`repair-mirrors` 支持 `--install-root` 与互斥的 `--strict-layers` / `--no-strict-layers`（默认自动；`diff --left/--right` 文件对比模式不编译，忽略该选项）。`install-on-demand` 另支持 `--state-dir` 与 `--prune`；`apply`/`rollback` 支持 `--state-dir` 与 `--dry-run`（`rollback` 的 `--snapshot` 必需）；`repair-mirrors` 支持 `--state-dir` 与 `--apply`（默认 dry-run）。路径解析失败（例如 symlink loop 的片段引用、`--local-root`、`--builtin-root`、`--out`、`--state-dir`、`--install-root`）按 exit 2 受控拒绝：打印 `bpc.manage: error:`，不打印 traceback，不写盘。
 
 `rollback` 快照校验：快照缺失/不可读/非 UTF-8 exit 2；JSON 非对象、`schema != "bpc.manage/rollback/v1"`、缺少 `target`/`bot_id`/`previous_description`/`previous_sha256`、字段类型错误、`previous_sha256` 与实际内容不符、`previous_chars` 与实际长度不符 exit 1。当前描述已等于 `previous_description` 时返回 0 且不发请求/不写新快照。实际恢复写入前必须成功原子写入新快照；`updateBot` 失败 exit 2、回读不一致 exit 1，错误消息包含新快照路径；所有错误输出中的 token 替换为 `[REDACTED]`。
 
@@ -259,8 +269,8 @@ CLI 入口（在仓库根目录执行，纯 Python 3.12 标准库）：`python3 
 | 退出码 | 含义 | 示例 |
 |---|---|---|
 | `0` | 成功（允许告警） | 编译成功；仅触发 `warn_chars` 告警；`check-live` 一致；`apply`/`rollback` 成功 |
-| `1` | 确定性校验失败或冲突 | Schema 不合法；未知/缺值变量；输入字符串含不可编码的 lone surrogate；缺少 front matter 必需 `id`；缺失必需角色或所选可选角色 lead 未配置；占比之和不为 100；`warn_chars` 大于 `max_chars`；超过 `max_chars`；未声明 override 的冲突；override 指向锁定目标/保留节/含保留节的整片段；锁定定义碰撞；悬空引用；`policy` 未锁定、引用节或与保留四节模板混用；保留节 `identity` 重复/未锁定/空正文；任何保留节贡献者空正文；片段声明编译器独占的 `on-demand-pointers` 节；重复归一化规则行；`--strict-layers` 命中禁止词或 H1 标题契约不符；`on_demand` id 重复、源文档编码非法、已安装目标缺失/可写/hash 漂移、org-index 路径未列出；`diff` 发现差异；`check-live` 发现漂移；`apply`/`rollback` 回读不一致；`rollback` 快照不合法 |
-| `2` | 不可判定（编译器不猜测，交人裁定） | front matter/节标记语法畸形或 `locked` 值非法；同一片段内重复节 id；同一 target 的冲突 override 声明；锁定元数据互相矛盾；路径解析失败（如 symlink loop）；`on_demand` 安装根无法确定/位于公开仓内/目标含符号链接或逃逸/源或目标不可读；`diff` 输入文件不可读；无法读取线上状态/宿主 token/数据库；宿主 API 失败；`rollback` 快照不可读/非 UTF-8；命令行用法错误 |
+| `1` | 确定性校验失败或冲突 | Schema 不合法；未知/缺值变量；`manifest.company` 未在活动公司或 `companies[]` 中声明；成员 `company` 与 `manifest.company` 不一致；输入字符串含不可编码的 lone surrogate；缺少 front matter 必需 `id`；缺失必需角色或所选可选角色 lead 未配置；占比之和不为 100；`warn_chars` 大于 `max_chars`；超过 `max_chars`；未声明 override 的冲突；override 指向锁定目标/保留节/含保留节的整片段；锁定定义碰撞；悬空引用；`policy` 未锁定、引用节或与保留四节模板混用；保留节 `identity` 重复/未锁定/空正文；任何保留节贡献者空正文；片段声明编译器独占的 `on-demand-pointers` 节；`rule_id` 标记位置/格式非法、同一贡献重复 rule_id、核心反射或锁定红线规则冲突；重复归一化规则行；`--strict-layers` 命中禁止词或 H1 标题契约不符；`on_demand` id 重复、源文档编码非法、已安装目标缺失/可写/hash 漂移、非 resident 安装路径未被引用；注册表 JSON/schema/UTF-8 非法；`diff` 发现差异；`check-live` 发现漂移；`apply`/`rollback`/`repair-mirrors` 回读不一致或修复后仍漂移；`repair-mirrors` 主 bot 描述未同步或群镜像存在非描述字段漂移；`rollback`/`repair-mirrors` 前置条件不满足；`rollback` 快照不合法 |
+| `2` | 不可判定（编译器不猜测，交人裁定） | front matter/节标记语法畸形或 `locked` 值非法；同一片段内重复节 id；同一 target 的冲突 override 声明；锁定元数据互相矛盾；路径解析失败（如 symlink loop）；`on_demand` 安装根无法确定/位于公开仓内/目标含符号链接或逃逸/源或目标不可读；注册表状态目录/文件为符号链接、非普通文件或不可读写；`--prune` 缺少可解析状态目录或候选路径逃逸/含符号链接/非普通文件；`repair-mirrors` 畸形群镜像或宿主 API 失败；`diff` 输入文件不可读；无法读取线上状态/宿主 token/数据库；宿主 API 失败；`rollback`/`repair-mirrors` 快照不可读/非 UTF-8；命令行用法错误 |
 
 退出码 1 或 2 时不得写出产物或执行部署。
 
@@ -269,8 +279,9 @@ CLI 入口（在仓库根目录执行，纯 Python 3.12 标准库）：`python3 
 `templates/roles/` 下四套通用脱敏模板：`admin.md`、`lead.md`、`worker.md`、`lens.md`。每套模板只声明三个保留节（第四个 `# On-Demand Pointers` 由编译器生成）：
 
 - `identity`（`locked: true`，`# Identity`）：单行密集身份注入，使用 `{{bot.name}}`、`{{role.title}}`、`{{role.kind}}`、`{{company.name}}`、`{{bot.governance_role}}`、`{{bot.capabilities}}`、`{{identity.anchor}}`。
-- `core-reflexes`（`locked: false`，`# Core Reflexes (WHEN -> DO)`）：5–8 条 `- WHEN ... -> DO ...` 简短角色原型反射，覆盖原生 `add_task` / `collab run` 产物、SHA、退出码 0/1/2、反幻觉/汇报与交互模式（`{{interaction.mode}}` / `{{interaction.mix}}`）。
-- `hard-prohibitions`（`locked: true`，`# Hard Prohibitions (NEVER)`）：通用 NEVER 条目（仅经 host `updateBot` 部署、公开仓隐私、锁定/变量/冲突 fail closed、prompt 文本不是安全边界、区分观察与推断）。
+- `core-reflexes`（`locked: false`，`# Core Reflexes (WHEN -> DO)`）：5–8 条带 `rule_id` 标记的 `- WHEN ... -> DO ...` 简短角色原型反射，覆盖原生 `add_task` / `collab run` 产物、SHA、退出码 0/1/2、反幻觉/汇报与交互模式；交互模式条固定为 `WHEN routine task -> DO {{interaction.mode}}; mix {{interaction.mix}}; WHEN scope ambiguous -> DO collaboration.`（带 `<role>.mode` 标记），避免把模式写成无条件命令。
+- `hard-prohibitions`（`locked: true`，`# Hard Prohibitions (NEVER)`）：带 `rule_id` 标记的通用 NEVER 条目（仅经 host `updateBot` 部署、公开仓隐私、锁定/变量/冲突 fail closed、prompt 文本不是安全边界、区分观察与推断）；相同 rule_id 仅允许正文完全一致去重，禁止本地替换。
+- 公开模板 `rule_id` 约定：`shared` 为 `prohibition.deploy` / `prohibition.locks` / `prohibition.prompt-boundary`；`admin` 为 `admin.config` / `admin.change` / `admin.mode`；`lead` 为 `lead.goal` / `lead.dispatch` / `lead.mode`；`worker` 为 `worker.task` / `worker.dispatch` / `worker.mode`；`lens` 为 `lens.review` / `lens.report` / `lens.mode`。
 
 模板不含私人姓名、公司名、私人路径、退役工具名或真实 bot id；单模板加一个 `org-index` resident 指针的编译结果控制在约 1000 字符以内。`role: "member"` 的模板选择完全由成员 `governance_role` 与 `capabilities` 驱动（见第 2 节绑定表）；若清单未显式包含内置角色模板，编译器自动前置默认模板。
 
@@ -278,6 +289,6 @@ CLI 入口（在仓库根目录执行，纯 Python 3.12 标准库）：`python3 
 
 ## 8. 当前范围
 
-- 当前交付规格、Schema（含两级组织模型、成员治理角色/能力标签、旧形状兼容、`on_demand.resident`）、四节角色模板、占位符示例、纯标准库编译器 0.4.0 实现（`validate-profile` / `validate` / `build` / `install-on-demand` / `diff` / `check-live` / `apply` / `rollback`、`--strict-layers`）、离线单测与变异测试；不引入第三方运行时依赖；不改 `outreach` 5 个核心模块与 `blackboard` 现有行为。
+- 当前交付规格、Schema（含两级组织模型、多公司选择、成员治理角色/能力标签、旧形状兼容、`on_demand.resident`）、四节角色模板与 `rule_id` 标记、占位符示例、纯标准库编译器 0.5.0 实现（`validate-profile` / `validate` / `build` / `install-on-demand` / `diff` / `check-live` / `apply` / `rollback` / `repair-mirrors`、三态 `--strict-layers` / `--no-strict-layers`、安装注册表与 `--prune`）、离线单测与变异测试；不引入第三方运行时依赖；不改 `outreach` 5 个核心模块与 `blackboard` 现有行为。
 - `team_profile.json` 到 `outreach/group_policy.json` 与 `blackboard/team_bindings.json` 的投影、以及三端一致性联检，由仓库根入口 `codync-diy sync` / `codync-diy check` 实现；根入口只通过子进程调用扩展脚本，不跨扩展 import。
 - 示例文件中的组织名、机器名、角色名与目标均为占位符；真实部署数据永不进入公开仓库。

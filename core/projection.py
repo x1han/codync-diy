@@ -34,7 +34,7 @@ from .storage import (
     file_lock,
 )
 
-VERSION = "0.5.4"
+VERSION = "0.5.5"
 SYNC_LOCK_TIMEOUT = 30.0
 
 OUTREACH_DEFAULTS = {
