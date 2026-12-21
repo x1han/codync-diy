@@ -38,13 +38,18 @@ discovery helper.
 `from` is only a display name in the header. Identity is determined by the
 server's working directory; a `from` value does not authenticate a caller.
 
+**Botlist first:** before every `reach`, `reach_status`, or `reach_close` call,
+call `list_reach_targets` and copy the target's **bot ID (UUID)** into `to`.
+Do not pass display names or short names; per-group `groupchat-*` mirror lanes
+are not listed and are not reachable bots.
+
 ## Lane A: work orders
 
 ### `reach(to, title, body?, ...)`
 
 Posts a work order into `to`'s private chat. Returns the delivered seq.
 
-- `to`: target bot name (full name or unambiguous handle).
+- `to`: target **bot ID (UUID)** from `list_reach_targets` (do not pass a display name).
 - `title`: short title.
 - `body`: default work-order content. Non-empty free text is accepted; the
   transport does not require a fixed three-part shape.
@@ -92,14 +97,15 @@ marker:
 ### `reach_status(to, since?, waitSeconds?, from?)`
 
 Reads the target's newest reply, task state, and delivery state for a job you
-dispatched. `since` limits replies to those after a seq. `waitSeconds`
+dispatched. `to` is the target's **bot ID (UUID)** from `list_reach_targets`. `since` limits replies to those after a seq. `waitSeconds`
 (0-300) waits for work to finish and for a final marked reply to land; it does
 not stop early on an acknowledgement.
 
 ### `reach_close(to, id?, note?)`
 
-Explicitly closes a job you dispatched (`state=aborted`) when the target is
-stuck or forgot the marker. It releases the one-live-job lock and stops
+`to` is the target's **bot ID (UUID)** from `list_reach_targets`. Explicitly
+closes a job you dispatched (`state=aborted`) when the target is stuck or
+forgot the marker. It releases the one-live-job lock and stops
 automatic returns and stale alerts. The job record is kept. Only the caller
 who dispatched the job can close it. `id` accepts a job id or short id; when
 omitted it closes the single live job.

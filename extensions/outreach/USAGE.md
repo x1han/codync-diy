@@ -284,12 +284,12 @@ python3 extensions/outreach/tools/codync-set-instructions.py \
 
 | 工具 | 作用 |
 |---|---|
-| `reach` | 路一：把工作单投进目标 bot 自己的私聊；默认接受非空 `body`，兼容旧 `goal` / `context` / `acceptance`，开启 `strict_workorder` 时按旧三段严格校验。结果由回传定时器送回。 |
+| `reach` | 路一：把工作单投进目标 bot 自己的私聊；`to` 必须填先由 `list_reach_targets` 查到的 **bot ID (UUID)**，不要填名字。默认接受非空 `body`，兼容旧 `goal` / `context` / `acceptance`，开启 `strict_workorder` 时按旧三段严格校验。结果由回传定时器送回。 |
 | `reach_self` | 路一'：把工作单投进调用者自己的私聊，供群回合被交办的 bot 起自己的后台 thread。有 3 道护栏（同时只接一份、两次自派间隔 60 秒、【自派】回合内不能自派）。 |
-| `reach_status` | 路一：读取目标的最新回复、后台任务状态、工单是否已回传；支持 `waitSeconds` 等待结果。 |
-| `reach_close` | 路一：派活者显式关单（`state=aborted`），释放“一个目标一份活”的锁；记录保留。 |
+| `reach_status` | 路一：读取目标的最新回复、后台任务状态、工单是否已回传；`to` 填 `list_reach_targets` 返回的 bot ID (UUID)；支持 `waitSeconds` 等待结果。 |
+| `reach_close` | 路一：派活者显式关单（`state=aborted`），释放“一个目标一份活”的锁；`to` 填 `list_reach_targets` 返回的 bot ID (UUID)；记录保留。 |
 | `speak_in_group` | 路二：往群聊投一行触发语并点名一个成员，让该成员在群里用自己的话回答。消息带 `[outreach · <name>]` 前缀（`raw` 可去掉）。 |
-| `list_reach_targets` | 列出可派活的 bot 与可发言的群。 |
+| `list_reach_targets` | 列出可派活的 bot（名字与 bot ID）与可发言的群；调用 `reach` / `reach_status` / `reach_close` 前必须先查它，并把返回的 bot ID (UUID) 填进 `to`，不要用名字或简称。 |
 
 工具的工作目录身份校验、完成标记协议（末行 `[OUTREACH_DONE:<shortId>]`，8 位十六进制 `shortId`）与群内护栏都在服务器端强制执行。`group_policy.json` 中的 `strict_workorder` 决定工作单是三段严格校验还是默认通用 `body`。
 
@@ -387,7 +387,7 @@ python3 extensions/outreach/tools/codync-set-instructions.py \
 
 ## 与宿主的耦合及限制
 
-- **数据库**：只读访问 `~/.codync/codync.db` 的 `bots(id, deleted, config)`、`entries(seq, bot_id, kind, turn, created_at, data)`、`kv(k, v)`。`bots.config` 里使用 JSON 约定字段（如 `name`、`description`、`kind == "group"`、`hidden`、`threadOf`）；`thread-*` 行视为后台 thread 而非可寻址 bot。
+- **数据库**：只读访问 `~/.codync/codync.db` 的 `bots(id, deleted, config)`、`entries(seq, bot_id, kind, turn, created_at, data)`、`kv(k, v)`。`bots.config` 里使用 JSON 约定字段（如 `name`、`description`、`kind == "group"`、`hidden`、`threadOf`）；`thread-*` 行视为后台 thread 而非可寻址 bot；`groupchat-*` 行（以及带 `threadOf` 的群内镜像行）是每个群的发言 lane，不是可派活 bot，不进入 roster / botlist。
 - **本地 API**：调用 `POST http://127.0.0.1:<port>/api/{send,history,chatCall}`；`tools/codync-set-instructions.py` 额外使用宿主内部 `updateBot` API（非公开稳定契约）。`send` 携带 `pasted`、`clientNonce` 以区分非人类原话并做幂等。派活来源判定读取 `entries` 中的工具调用记录（`thread-*`、群 lane、`tool` 行等约定）。
 - **完成标记是强制的**：`work_status` 返回的是 bot 全局任务列表，不是每条工单对应的列表，因此没有标记就无法可靠判断哪条回复属于哪份工单。工具要求每条派发工单都有 8 位十六进制 `shortId`，回复末行必须携带 `[OUTREACH_DONE:<shortId>]`。
 - **输出语言**：工具返回的消息与提示以中文为主（面向中文群聊场景），原样透传目标回复；默认模板为中性传输措辞，可通过策略覆盖。

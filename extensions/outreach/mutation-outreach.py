@@ -877,6 +877,33 @@ results.append(mutate("65 the system brief carries the [outreach] prefix",
                       old, new, target="codync-outreach-workorder.py",
                       category="safety guard"))
 
+
+# --- 66: per-group mirror lanes are not reachable bots ----------------------
+# The old behaviour: roster() included every groupchat-* mirror row, so every
+# display name matched the canonical bot plus its per-group mirrors.
+old = (
+    "            if mirror_lane(bot_id, config):" + NL +
+    "                continue  # a per-group mirror lane, not a canonical bot"
+)
+new = (
+    "            if False:" + NL +
+    "                continue  # a per-group mirror lane, not a canonical bot"
+)
+results.append(mutate("66 mirror lanes are not bots",
+                      old, new, category="safety guard"))
+
+# --- 67: preflight ignores mirror lanes -------------------------------------
+old = (
+    "                if mirror_lane(row_id, parsed):" + NL +
+    "                    continue"
+)
+new = (
+    "                if False:" + NL +
+    "                    continue"
+)
+results.append(mutate("67 preflight ignores mirror lanes",
+                      old, new, category="safety guard"))
+
 print()
 if all(results):
     print("every mutation was caught")

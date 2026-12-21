@@ -3264,6 +3264,10 @@ def test_the_delegated_delivery_carries_the_dri_closing_note(module, deliver):
            "speak_in_group(to=\"Bob - CEO\", waitSeconds=0" in closing,
            True)
     expect("the note says the group hears it once", "只回群一次" in closing, True)
+    expect("the closing hint passes the target bot ID to reach_status",
+           "reach_status(to=\"target\", waitSeconds=0)" in closing, True)
+    expect("the closing hint does not pass the target name to reach_status",
+           "reach_status(to=\"Alice - CTO\"" in closing, False)
 
     text = deliver.delivery_text(order, "结论在这儿。", "", closing, True)
     expect("the delivery carries the note", "【outreach 回群提示】" in text, True)
@@ -3685,6 +3689,14 @@ def test_reach_close_releases_the_lock(module, deliver):
     order = aged_job(module, job_id="job-close")
     module.write_order(order)
 
+    try:
+        module.tool_reach_close({})
+        missing_to = ""
+    except module.ToolError as exc:
+        missing_to = str(exc)
+    expect("reach_close without to points at the botlist bot ID",
+           "list_reach_targets" in missing_to and "bot ID" in missing_to, True)
+
     # Another bot cannot close Bob's job: the server runs in Bob's
     # directory here, so the close is refused only when the job is not
     # hers - a job by "other" cannot be named.
@@ -4063,8 +4075,12 @@ def test_transport_layer_decoupling(module):
     fresh_state(module)
     host = FakeHost(module, bots)
     body_text = "这是一段通用的工作说明，只写要做的事情，不需要三段结构。"
-    module.tool_reach({"to": "Alice", "title": "通用任务", "body": body_text})
+    first_out = module.tool_reach({"to": "Alice", "title": "通用任务", "body": body_text})
     expect("generic body is accepted by default", len(host.sends), 1)
+    expect("the dispatch answer passes the target bot ID to reach_status",
+           "reach_status(to=\"target\")" in first_out, True)
+    expect("the dispatch answer does not pass the target name to reach_status",
+           "reach_status(to=\"Alice - CTO\")" in first_out, False)
     payload = host.sends[-1]["text"]
     expect("the generic body is in the payload", body_text in payload, True)
     expect("the generic payload has no three-part headings",
@@ -4334,6 +4350,9 @@ def test_preflight(module):
             handle.write("secret-token-value\n")
         make_preflight_db(db_path, [
             ("thread-1", 0, {"name": "Thread", "threadOf": "bot-1"}),
+            ("groupchat-g.bot-1", 0, {"name": "Alice - CTO", "threadOf": "bot-1"}),
+            ("groupchat-nothread", 0, {"name": "Mirror"}),
+            ("lane-thread", 0, {"name": "Lane", "threadOf": "bot-1"}),
             ("deleted-1", 1, {"name": "Deleted"}),
             ("group-1", 0, {"name": "Group", "kind": "group"}),
             ("hidden-1", 0, {"name": "Hidden", "hidden": True}),
@@ -4461,6 +4480,66 @@ def test_preflight(module):
                "[FAIL] token:" in text, True)
         expect("preflight emits no traceback for a non-UTF-8 token",
                "Traceback" in text, False)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_mirror_lanes_are_not_bots(module):
+    fresh = load(module.__file__, "outreach_mirror_lanes_test")
+    bots = {
+        "bot-a": bot_row("bot-a", "Alice - CTO", "/tmp/alice"),
+        "groupchat-1111.bot-a": bot_row(
+            "groupchat-1111.bot-a", "Alice - CTO", "/tmp/alice", threadOf="bot-a"),
+        "groupchat-2222.bot-a": bot_row(
+            "groupchat-2222.bot-a", "Alice - CTO", "/tmp/alice", threadOf="bot-a"),
+        "lane-threadof": bot_row(
+            "lane-threadof", "Alice - CTO", "/tmp/alice", threadOf="bot-a"),
+        "groupchat-3333.odd": bot_row(
+            "groupchat-3333.odd", "Odd", "/tmp/odd"),
+    }
+    path, root = write_host_db(bots)
+    try:
+        fresh.DB_PATH = path
+        rows = fresh.roster()
+        expect("roster drops per-group mirror lanes", sorted(rows), ["bot-a"])
+        expect("resolve_bot by name finds the canonical bot",
+               fresh.resolve_bot("Alice - CTO")["id"], "bot-a")
+        expect("resolve_bot by bot ID finds the canonical bot",
+               fresh.resolve_bot("bot-a")["id"], "bot-a")
+        listing = fresh.tool_list_reach_targets({})
+        expect("botlist shows the canonical bot ID", "bot-a" in listing, True)
+        expect("botlist hides groupchat mirror IDs", "groupchat-" in listing, False)
+        expect("botlist tells callers to pass the bot ID",
+               "bot ID" in listing and "不要填名字" in listing, True)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+    dup = {
+        "bot-a": bot_row("bot-a", "Alice - CTO", "/tmp/alice"),
+        "bot-b": bot_row("bot-b", "Alice - CTO", "/tmp/alice-two"),
+        "groupchat-1111.bot-a": bot_row(
+            "groupchat-1111.bot-a", "Alice - CTO", "/tmp/alice", threadOf="bot-a"),
+    }
+    path, root = write_host_db(dup)
+    try:
+        fresh.DB_PATH = path
+        error = None
+        try:
+            fresh.resolve_bot("Alice - CTO")
+        except fresh.ToolError as exc:
+            error = str(exc)
+        expect("ambiguous name error lists candidate bot IDs",
+               error is not None and "bot-a" in error and "bot-b" in error, True)
+        expect("ambiguous name error points at list_reach_targets",
+               error is not None and "list_reach_targets" in error, True)
+        error = None
+        try:
+            fresh.resolve_bot("Nobody")
+        except fresh.ToolError as exc:
+            error = str(exc)
+        expect("no-match error points at list_reach_targets and bot IDs",
+               error is not None and "list_reach_targets" in error
+               and "bot IDs" in error, True)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -4889,6 +4968,8 @@ def main():
     test_dispatcher_spoke_in_group(module)
     print("preflight")
     test_preflight(module)
+    print("mirror lanes are not bots")
+    test_mirror_lanes_are_not_bots(module)
     print("environment overrides")
     test_environment_overrides(module)
     print("review clamps and template fallbacks")

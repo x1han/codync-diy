@@ -5,6 +5,11 @@ cover only transport mechanics and guards; they do not prescribe roles,
 reporting lines, or writing style. See the `codync-outreach` skill for the full
 tool reference.
 
+- **Botlist first.** Before calling `reach`, `reach_status`, or `reach_close`,
+  call `list_reach_targets` and pass the target's **bot ID (UUID)** in `to`.
+  Never pass a display name or short name. Per-group `groupchat-*` mirror rows
+  are addressing lanes, not reachable bots, and are excluded from the botlist.
+
 - **Results return automatically.** A job dispatched with `reach` is watched by
   the delivery timer; when the target finishes, the result is posted into the
   caller's own private chat (marked `【outreach 回流】`) and wakes the caller.

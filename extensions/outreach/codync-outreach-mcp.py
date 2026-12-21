@@ -313,6 +313,20 @@ def api(method, body, timeout=30):
 
 # --- preflight ---------------------------------------------------------------
 
+
+def mirror_lane(bot_id, config):
+    """Whether a bots row is a per-group mirror lane, not a reachable bot.
+
+    The host keeps a ``groupchat-<group>.<bot>`` row for each group member
+    and links it to the canonical bot with ``threadOf``.  Mirrors share the
+    canonical display name and working directory, so treating them as peers
+    makes every display name ambiguous.  They are addressing lanes only.
+    """
+    if isinstance(bot_id, str) and bot_id.startswith("groupchat-"):
+        return True
+    return isinstance(config, dict) and bool(config.get("threadOf"))
+
+
 REQUIRED_COLUMNS = {
     "bots": ("id", "deleted", "config"),
     "entries": ("seq", "bot_id", "kind", "turn", "created_at", "data"),
@@ -376,6 +390,8 @@ def preflight(db_path=None, token_path=None, api_func=None):
                     parsed = {}
                 if not isinstance(parsed, dict):
                     parsed = {}
+                if mirror_lane(row_id, parsed):
+                    continue
                 if parsed.get("kind") == "group" or parsed.get("hidden"):
                     continue
                 usable += 1
@@ -524,6 +540,8 @@ def roster():
                 config = json.loads(config)
             except (TypeError, ValueError):
                 config = {}
+            if mirror_lane(bot_id, config):
+                continue  # a per-group mirror lane, not a canonical bot
             rows[bot_id] = {
                 "id": bot_id,
                 "name": config.get("name") or bot_id,
@@ -886,11 +904,13 @@ def resolve_bot(name):
             matches.append(info)
     if not matches:
         raise ToolError(
-            "no bot is called %r. Use list_reach_targets to see the names." % name)
+            "no bot is called %r. Use list_reach_targets to see the bot IDs." % name)
     if len(matches) > 1:
         raise ToolError(
-            "%r is ambiguous: it matches %s. Use the full name."
-            % (name, ", ".join(m["name"] for m in matches)))
+            "%r is ambiguous: it matches %s. Use the bot ID from list_reach_targets "
+            "(not a name): %s."
+            % (name, ", ".join(m["name"] for m in matches),
+               ", ".join(m["id"] for m in matches)))
     return matches[0]
 
 
@@ -903,6 +923,8 @@ REACH_DESCRIPTION = (
     "把工作单投递到对方自己的私聊；对方在那个回合里就能派自己的后台 thread。"
     "结果会自动回到你这个私聊（带【outreach 回流】标记，会把你叫醒），不用轮询。"
     "这个服务器**只**靠自己的工作目录认出你是谁（`from` 只是抬头，不作数）。\n"
+    "调用前必须先调 `list_reach_targets` 看 botlist，并把返回的 **bot ID (UUID)** 填进 `to`；"
+    "不要用名字或简称。\n"
     "默认只要一个非空的 `body`（要转给对方的内容）；兼容旧调用方时也接受"
     "goal / context / acceptance 三段。是否开启严格三段校验由策略文件里的"
     "`strict_workorder` 决定（默认 false）。"
@@ -913,7 +935,7 @@ REACH_SCHEMA = {
     "properties": {
         "to": {
             "type": "string",
-            "description": "接活的机器人名字，例如 \"Alice\"（可用简称 \"Alice\"）。",
+            "description": "接活机器人的 bot ID (UUID)，必须先调 list_reach_targets 从 botlist 取；不要填名字或简称。",
         },
         "title": {
             "type": "string",
@@ -1064,7 +1086,7 @@ STATUS_SCHEMA = {
     "properties": {
         "to": {
             "type": "string",
-            "description": "那个机器人的名字，例如 \"Alice\"。",
+            "description": "那个机器人的 bot ID (UUID)，先从 list_reach_targets 的 botlist 取；不要填名字。",
         },
         "since": {
             "type": "integer",
@@ -1096,7 +1118,7 @@ CLOSE_SCHEMA = {
     "properties": {
         "to": {
             "type": "string",
-            "description": "接活的机器人（名字或 id）—— 关的是**你自己**派给 TA 的活。",
+            "description": "接活机器人的 bot ID (UUID)，从 list_reach_targets 的 botlist 取 —— 关的是**你自己**派给 TA 的活。",
         },
         "id": {
             "type": "string",
@@ -1139,7 +1161,9 @@ TOOLS = [
     },
     {
         "name": "list_reach_targets",
-        "description": "两条路的名录。路一 · 能接活的机器人（名字、后端、所属群组）：派活前不确定名字时先查这里。"
+        "description": "两条路的名录（botlist）。路一 · 能接活的机器人（名字、bot ID、后端、所属群组）："
+                       "每次调用 reach / reach_status / reach_close 前必须先查这里，"
+                       "并把返回的 bot ID (UUID) 填进 to，不要用名字。"
                        "路二 · 可以发话的群（群名、成员）：想在群里说话前先查这里。",
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -1567,15 +1591,16 @@ def job_group(order, db_path=None):
 
 
 def dri_closing_mechanism(order):
-    """The ONE path to close the loop, named with the bot's own name.
+    """The ONE path to close the loop, with the bot's own name / target ID.
 
     `to="自己"` is not a member of the group and the tool refuses it, so
-    the note says the bot's real name - the tool takes the full name or
-    the short one.  The wording is neutral transport guidance; a
+    the note names the calling bot for speak_in_group; reach_status takes the
+    target's bot ID (falling back to the legacy name only when an older
+    order has no targetBotId).  The wording is neutral transport guidance; a
     deployment's `closing_hint_template` wraps it via `{mechanism}`.
     """
     name = (order.get("callerBotName") or "").strip() or "你自己"
-    target = (order.get("targetBotName") or "").strip() or "对方"
+    target = (order.get("targetBotId") or order.get("targetBotName") or "").strip() or "对方"
     return (
         "回群只有一条路：speak_in_group(to=\"%s\", waitSeconds=0, "
         "message=\"<一行触发语>\")，"
@@ -2539,7 +2564,7 @@ def dispatch_to(caller, target, title, goal, context, acceptance, note,
                 "晚回来的那份会被当成另一份的答案。"
                 "等它回来再派；急的话先 reach_status(to=\"%s\") 看它到哪了。"
                 % (target["name"], blocking.get("title"),
-                   when_text(blocking.get("createdAt")), target["name"]))
+                   when_text(blocking.get("createdAt")), target["id"]))
 
         # The moment the work order goes out.  A reply that lands after this
         # is this job's answer; one that landed before it is not - which is
@@ -2604,7 +2629,7 @@ def dispatch_to(caller, target, title, goal, context, acceptance, note,
         "结果会自动回到你这个私聊（带【outreach 回流】标记，会把你叫醒），"
         "不用轮询；紧急时也可以 reach_status(to=\"%s\") 自己去取。%s\n\n"
         "投递内容：\n%s"
-        % (target["name"], target["id"], seq, target["name"],
+        % (target["name"], target["id"], seq, target["id"],
            policy_note(policy), payload))
 
 
@@ -3502,7 +3527,7 @@ def tool_reach_close(args):
             "认不出你是谁（这个服务器要跑在派活那个 bot 的工作目录里），"
             "所以不能关单：关错人的单会让等结果的那个人永远等下去。")
     if not to:
-        raise ToolError("要关哪份活？to 写接活的机器人（名字或 id）。")
+        raise ToolError("要关哪份活？to 写接活的 bot ID (UUID)，先用 list_reach_targets 查 botlist。")
     target = resolve_bot(to)
     orders = [order for order in read_orders()
               if order.get("targetBotId") == target["id"]
@@ -3571,7 +3596,8 @@ def tool_list_reach_targets(args):
             os.getcwd(), caller["name"], caller["id"])]
     else:
         lines = ["这个服务器跑在 %s，没认出调用者是谁：结果没法自动回传，from 要写对。" % os.getcwd()]
-    lines += ["", "路一 · 能接活的机器人："]
+    lines += ["", "路一 · 能接活的机器人（botlist）："
+              "调用 reach / reach_status / reach_close 时，to 填下面括号里的 bot ID (UUID)，不要填名字。"]
     for info in sorted(rows.values(), key=lambda i: i["name"]):
         if info["kind"] == "group" or info["deleted"] or info["hidden"]:
             continue
