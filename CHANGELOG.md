@@ -5,6 +5,48 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.5.3 — 2026-12-21
+
+- `codync-diy collab run`: adds a per-repo non-blocking lock at
+  `<git-common-dir>/codync-collab.lock` (resolved with
+  `git rev-parse --git-common-dir`, shared across linked worktrees) acquired
+  before dirty/HEAD/branch/spec/profile checks; a busy lock fails with
+  `PRECHECK_FAILED` exit 2 without creating a task or invoking workers, and
+  is held through run, merge-back, restore, and report write, releasing on
+  all error paths.
+- `MERGE_FAILED` cleanup: target-branch checkout failures and
+  `merge_patch_back` errors now also call `_restore_target_clean` and append
+  any restore error, leaving the target branch/worktree clean while
+  preserving committed audit branches.
+- Q1 `DIRECT_PATCH` contract: `DIRECT_PATCH` `allowed_patch_globs` are
+  restricted to the low-risk allowlist `README.md` / `docs/**` in the shared
+  root profile validator, blackboard `validate_role_lens`, and the JSON
+  schema. `LensRunner` includes the union of all DIRECT_PATCH lenses'
+  allowed globs in every lens payload/`lens.json`/`state.lens` under
+  `direct_patch_globs`; the VERDICT_ONLY prompt states those paths are owned
+  by parallel DIRECT_PATCH lenses and are not verdict-blocking defects by
+  themselves (advisory suppression only). Backend applies direct patches only
+  after all lenses pass; the same-round mechanical re-gate is terminal and
+  there is no second VERDICT_ONLY round on the patched final, so a model may
+  still block or an empty patch may leave a docs defect.
+- Q5 env filtering and trust boundary: `benchmarks/claude_worker.py`
+  `claude_child_env()` switched to a strict allowlist (runtime basics,
+  locale/XDG/`CLAUDE_*`/`ANTHROPIC_*` namespaces, proxy/CA vars, Windows
+  essentials) that strips nested Claude session markers and unrelated
+  secrets such as `AWS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `OPENAI_API_KEY`.
+  Docs record that the external `claude` process gets the allowlisted env,
+  while the trusted `claude_worker.py` spawned by `CLIAdapter` still inherits
+  the runner env plus `BENCH_*`/`CODYNC_HOME`; `--permission-mode
+  bypassPermissions` is only for trusted internal spec/bot inputs, not OS or
+  container isolation, and is forbidden for untrusted external
+  repos/inputs.
+- Tests: collab runner lock conflict, concurrent subprocess serialization,
+  linked-worktree lock path, and both `MERGE_FAILED` restore paths;
+  DIRECT_PATCH allowlist rejection, lens payload union, and prompt wording;
+  strict child-env allowlist coverage.
+- Root version 0.5.3; modules unchanged (blackboard 0.5.0, bpc.manage 0.3.0,
+  outreach 1.0.0).
+
 ## 0.5.2 — 2026-12-20
 
 - Blackboard P1-B retry feedback: round-2 developer prompts carry structured

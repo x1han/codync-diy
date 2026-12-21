@@ -761,8 +761,8 @@ class TeamProfileTests(unittest.TestCase):
             {
                 "bot": "lens-1",
                 "mode": DIRECT_PATCH,
-                "scope_globs": ["src/**"],
-                "allowed_patch_globs": ["src/**"],
+                "scope_globs": ["docs/**"],
+                "allowed_patch_globs": ["docs/**"],
             },
         ))
         add(lambda p: p.__setitem__("extra", True))
@@ -776,7 +776,7 @@ class TeamProfileTests(unittest.TestCase):
                 "id": "lens-1",
                 "bot": "lens-1",
                 "mode": DIRECT_PATCH,
-                "scope_globs": ["src/**"],
+                "scope_globs": ["docs/**"],
                 "allowed_patch_globs": [],
             }
         ]
@@ -785,10 +785,34 @@ class TeamProfileTests(unittest.TestCase):
         lenses[0]["allowed_patch_globs"] = ["../evil"]
         with self.assertRaises(ValidationError):
             validate_team_profile(make_profile(lenses=lenses))
-        lenses[0]["allowed_patch_globs"] = ["src/**"]
+        lenses[0]["allowed_patch_globs"] = ["docs/**"]
         lenses[0]["rubric_path"] = "../rubric.md"
         with self.assertRaises(ValidationError):
             validate_team_profile(make_profile(lenses=lenses))
+
+    def test_direct_patch_lens_rejects_globs_outside_low_risk_allowlist(self):
+        for bad_glob in ("src/**", "**", "docs/*.md"):
+            lenses = [
+                {
+                    "id": "lens-1",
+                    "bot": "lens-1",
+                    "mode": DIRECT_PATCH,
+                    "scope_globs": ["**"],
+                    "allowed_patch_globs": [bad_glob],
+                }
+            ]
+            with self.assertRaises(ValidationError, msg=bad_glob):
+                validate_team_profile(make_profile(lenses=lenses))
+        lenses = [
+            {
+                "id": "lens-1",
+                "bot": "lens-1",
+                "mode": DIRECT_PATCH,
+                "scope_globs": ["**"],
+                "allowed_patch_globs": ["README.md", "docs/**"],
+            }
+        ]
+        validate_team_profile(make_profile(lenses=lenses))
 
     def test_same_bot_worker_and_lens_allowed_but_entity_ids_unique(self):
         lenses = [
@@ -962,6 +986,9 @@ class TeamProfileTests(unittest.TestCase):
             ),
             lambda p: p["blackboard"]["lenses"]["example-lens-direct-patch"].__setitem__(
                 "allowed_patch_globs", []
+            ),
+            lambda p: p["blackboard"]["lenses"]["example-lens-direct-patch"].__setitem__(
+                "allowed_patch_globs", ["src/**"]
             ),
             lambda p: p.__setitem__("unknown", 1),
             lambda p: p["members"]["example-worker-code"]["capabilities"].append("python"),
@@ -2977,12 +3004,56 @@ class LensRunnerTests(unittest.TestCase):
         loaded = load_review_bundle(self.board.task_dir("task-lens"), 1)
         self.assertEqual(loaded["snapshot_sha256"], bundle["snapshot_sha256"])
 
+    def test_lens_payload_and_lens_json_include_direct_patch_globs_union(self):
+        state, spec, artifact = self.prepare_verifying("task-lens-direct-union")
+        lenses = [
+            {
+                "id": "lens-verdict",
+                "bot": "lens-verdict",
+                "mode": VERDICT_ONLY,
+                "scope_globs": ["**"],
+                "allowed_patch_globs": [],
+            },
+            {
+                "id": "lens-doc",
+                "bot": "lens-doc",
+                "mode": DIRECT_PATCH,
+                "scope_globs": ["docs/**"],
+                "allowed_patch_globs": ["docs/**"],
+            },
+            {
+                "id": "lens-readme",
+                "bot": "lens-readme",
+                "mode": DIRECT_PATCH,
+                "scope_globs": ["**"],
+                "allowed_patch_globs": ["README.md"],
+            },
+        ]
+        adapter = CollabAdapter(
+            lens=lambda ctx: make_lens_output(ctx["state"]["lens"]["role_id"])
+        )
+        LensRunner(self.board, adapter, max_workers=3).run(
+            "task-lens-direct-union", state, spec, artifact, lenses
+        )
+        self.assertEqual(len(adapter.lens_observations), 3)
+        for obs in adapter.lens_observations:
+            self.assertEqual(
+                obs["lens"]["direct_patch_globs"], ["docs/**", "README.md"]
+            )
+            self.assertEqual(
+                obs["state"]["lens"]["direct_patch_globs"], ["docs/**", "README.md"]
+            )
+            self.assertEqual(
+                obs["state"]["lens"]["direct_patch_globs"],
+                obs["lens"]["direct_patch_globs"],
+            )
+
     def test_lens_direct_patch_output_and_invalid_outputs(self):
         state, spec, artifact = self.prepare_verifying()
         patch = make_patch_text(
             self.repo,
             artifact["workspace"]["commit_sha"],
-            {"src/fix.txt": "fixed\n"},
+            {"docs/fix.txt": "fixed\n"},
             "lensdirect",
         )
         lenses = [
@@ -2990,8 +3061,8 @@ class LensRunnerTests(unittest.TestCase):
                 "id": "lens-1",
                 "bot": "lens-1",
                 "mode": DIRECT_PATCH,
-                "scope_globs": ["src/**"],
-                "allowed_patch_globs": ["src/**"],
+                "scope_globs": ["docs/**"],
+                "allowed_patch_globs": ["docs/**"],
             }
         ]
 
@@ -3322,6 +3393,16 @@ class LensRunnerTests(unittest.TestCase):
         ):
             with self.assertRaises(ValidationError):
                 validate_role_lens(bad)
+        direct_patch_lens = {
+            **lens,
+            "mode": DIRECT_PATCH,
+            "allowed_patch_globs": ["src/**"],
+        }
+        with self.assertRaises(ValidationError):
+            validate_role_lens(direct_patch_lens)
+        validate_role_lens(
+            {**direct_patch_lens, "allowed_patch_globs": ["README.md", "docs/**"]}
+        )
         defect = make_defect()
         validate_defect(defect)
         for bad in (
@@ -3666,8 +3747,8 @@ class HighSpeedRunnerTests(unittest.TestCase):
                 "id": "lens-1",
                 "bot": "lens-1",
                 "mode": DIRECT_PATCH,
-                "scope_globs": ["src/**"],
-                "allowed_patch_globs": ["src/**"],
+                "scope_globs": ["docs/**"],
+                "allowed_patch_globs": ["docs/**"],
             }
         ]
         profile = make_profile(lenses=lenses)
@@ -3677,7 +3758,7 @@ class HighSpeedRunnerTests(unittest.TestCase):
             lens_calls.append(ctx["state"]["lens"]["role_id"])
             commit = ctx["artifact"]["workspace"]["commit_sha"]
             patch = make_patch_text(
-                self.repo, commit, {"src/fix.txt": "fixed\n"}, "hs-direct"
+                self.repo, commit, {"docs/fix.txt": "fixed\n"}, "hs-direct"
             )
             return make_lens_output(ctx["state"]["lens"]["role_id"], patch_diff=patch)
 
@@ -3700,12 +3781,12 @@ class HighSpeedRunnerTests(unittest.TestCase):
         artifact = self.board.get_artifact(task_id, payload["artifact_id"])
         self.assertEqual(
             sorted(entry["path"] for entry in artifact["changed_files"]),
-            ["app.txt", "src/fix.txt"],
+            ["app.txt", "docs/fix.txt"],
         )
         self.assertTrue(artifact["workspace"]["branch"].startswith("collab-patch-"))
         self.assertEqual(artifact["producer"], "collab-lens-patch")
         patch_show = run_git(
-            self.repo, "show", f"{artifact['workspace']['commit_sha']}:src/fix.txt"
+            self.repo, "show", f"{artifact['workspace']['commit_sha']}:docs/fix.txt"
         ).stdout.decode()
         self.assertEqual(patch_show, "fixed\n")
         # Revised verify verdict passed with lens-bundle producer session id.
@@ -3755,7 +3836,7 @@ class HighSpeedRunnerTests(unittest.TestCase):
                 "bot": "lens-1",
                 "mode": DIRECT_PATCH,
                 "scope_globs": ["**"],
-                "allowed_patch_globs": ["**"],
+                "allowed_patch_globs": ["docs/**"],
             }
         ]
         profile = make_profile(lenses=lenses)
@@ -3804,14 +3885,14 @@ class HighSpeedRunnerTests(unittest.TestCase):
                     "bot": "lens-1",
                     "mode": DIRECT_PATCH,
                     "scope_globs": ["**"],
-                    "allowed_patch_globs": ["**"],
+                    "allowed_patch_globs": ["docs/**"],
                 }
             ]
         )
         bad_patch = (
-            "diff --git a/src/keep.txt b/src/keep.txt\n"
-            "--- a/src/keep.txt\n"
-            "+++ b/src/keep.txt\n"
+            "diff --git a/docs/keep.txt b/docs/keep.txt\n"
+            "--- a/docs/keep.txt\n"
+            "+++ b/docs/keep.txt\n"
             "@@ -1,2 +1,2 @@\n"
             " keep\n"
             "-old line that does not exist\n"
@@ -3959,8 +4040,8 @@ class HighSpeedRunnerTests(unittest.TestCase):
                 "id": "lens-1",
                 "bot": "lens-1",
                 "mode": DIRECT_PATCH,
-                "scope_globs": ["src/**"],
-                "allowed_patch_globs": ["src/**"],
+                "scope_globs": ["docs/**"],
+                "allowed_patch_globs": ["docs/**"],
             }
         ]
         profile3 = make_profile(lenses=lenses3)
@@ -3969,7 +4050,7 @@ class HighSpeedRunnerTests(unittest.TestCase):
             patch = make_patch_text(
                 self.repo,
                 ctx["artifact"]["workspace"]["commit_sha"],
-                {"src/fix.txt": "fixed\n"},
+                {"docs/fix.txt": "fixed\n"},
                 "hs-rec3",
             )
             return make_lens_output(ctx["state"]["lens"]["role_id"], patch_diff=patch)
@@ -4021,8 +4102,8 @@ class HighSpeedRunnerTests(unittest.TestCase):
                     "id": "lens-1",
                     "bot": "lens-1",
                     "mode": DIRECT_PATCH,
-                    "scope_globs": ["src/**"],
-                    "allowed_patch_globs": ["src/**"],
+                    "scope_globs": ["docs/**"],
+                    "allowed_patch_globs": ["docs/**"],
                 }
             ]
         )
@@ -4031,7 +4112,7 @@ class HighSpeedRunnerTests(unittest.TestCase):
             patch = make_patch_text(
                 self.repo,
                 ctx["artifact"]["workspace"]["commit_sha"],
-                {"src/fix.txt": "fixed\n"},
+                {"docs/fix.txt": "fixed\n"},
                 "hs-rec4",
             )
             return make_lens_output(ctx["state"]["lens"]["role_id"], patch_diff=patch)
@@ -4424,8 +4505,8 @@ class HighSpeedRunnerTests(unittest.TestCase):
                     "id": "lens-1",
                     "bot": "lens-1",
                     "mode": DIRECT_PATCH,
-                    "scope_globs": ["src/**"],
-                    "allowed_patch_globs": ["src/**"],
+                    "scope_globs": ["docs/**"],
+                    "allowed_patch_globs": ["docs/**"],
                 }
             ]
         )
@@ -4434,7 +4515,7 @@ class HighSpeedRunnerTests(unittest.TestCase):
             patch = make_patch_text(
                 self.repo,
                 ctx["artifact"]["workspace"]["commit_sha"],
-                {"src/fix.txt": "fixed\n"},
+                {"docs/fix.txt": "fixed\n"},
                 "hs-tamper",
             )
             return make_lens_output(
@@ -4642,7 +4723,7 @@ class HighSpeedRunnerTests(unittest.TestCase):
                     "id": "no-bad-patch",
                     "command": (
                         "test -f app.txt && "
-                        "{ test ! -f src/bad.txt || "
+                        "{ test ! -f docs/bad.txt || "
                         "{ echo STALE_BUNDLE_GATE_FAIL; exit 1; }; }"
                     ),
                 }
@@ -4654,8 +4735,8 @@ class HighSpeedRunnerTests(unittest.TestCase):
                     "id": "lens-1",
                     "bot": "lens-1",
                     "mode": DIRECT_PATCH,
-                    "scope_globs": ["src/**"],
-                    "allowed_patch_globs": ["src/**"],
+                    "scope_globs": ["docs/**"],
+                    "allowed_patch_globs": ["docs/**"],
                 }
             ]
         )
@@ -4680,7 +4761,7 @@ class HighSpeedRunnerTests(unittest.TestCase):
                 patch = make_patch_text(
                     self.repo,
                     ctx["artifact"]["workspace"]["commit_sha"],
-                    {"src/bad.txt": "bad\n"},
+                    {"docs/bad.txt": "bad\n"},
                     "hs-stale",
                 )
                 return make_lens_output(

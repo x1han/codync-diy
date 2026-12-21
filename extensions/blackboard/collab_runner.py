@@ -26,6 +26,7 @@ from adapters.cli_adapter import CLIAdapter  # noqa: E402
 from core.board import Board, atomic_write_bytes  # noqa: E402
 from core.collaboration import HighSpeedRunner  # noqa: E402
 from core.lenses import merge_patch_back  # noqa: E402
+from core.storage import StorageLockTimeout, file_lock  # noqa: E402
 from core.team_profile import (  # noqa: E402
     default_commander,
     load_team_profile,
@@ -103,6 +104,23 @@ def _load_spec(spec_path: Path) -> dict:
     except Exception as exc:
         raise PreflightError(f"invalid spec: {exc}") from exc
     return normalized
+
+
+def _git_common_dir(repo_path: Path) -> Path:
+    if not repo_path.is_dir():
+        raise PreflightError(f"repo directory does not exist: {repo_path}")
+    inside = _git(repo_path, ["rev-parse", "--is-inside-work-tree"])
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        raise PreflightError(f"repo is not a git worktree: {repo_path}")
+    raw = _git_text(repo_path, ["rev-parse", "--git-common-dir"])
+    common = Path(raw)
+    if not common.is_absolute():
+        common = repo_path / common
+    return common.resolve()
+
+
+def _lock_path_for_repo(repo_path: Path) -> Path:
+    return _git_common_dir(repo_path) / "codync-collab.lock"
 
 
 def _preflight_repo(repo_path: Path, spec: dict) -> str:
@@ -317,6 +335,26 @@ def execute(args: argparse.Namespace) -> int:
     started = time.monotonic()
     codync_home = _resolve_codync_home(args.codync_home)
     repo_path = Path(args.repo).expanduser().resolve()
+    lock_path = _lock_path_for_repo(repo_path)
+    try:
+        with file_lock(
+            lock_path,
+            timeout=0,
+            name=f"collab run lock for {repo_path}",
+        ):
+            return _execute_locked(args, started, codync_home, repo_path)
+    except StorageLockTimeout as exc:
+        raise PreflightError(
+            f"collab run lock busy for repo {repo_path}: {exc}"
+        ) from exc
+
+
+def _execute_locked(
+    args: argparse.Namespace,
+    started: float,
+    codync_home: Path,
+    repo_path: Path,
+) -> int:
     spec_path = Path(args.spec).expanduser().resolve()
     board_root = (
         Path(args.board_root).expanduser().resolve()
@@ -410,6 +448,9 @@ def execute(args: argparse.Namespace) -> int:
                 if checkout_error:
                     status = "MERGE_FAILED"
                     error = f"could not check out target branch: {checkout_error}"
+                    restore_error = _restore_target_clean(repo_path, target_branch)
+                    if restore_error:
+                        error += f"; restore target branch failed: {restore_error}"
                 else:
                     try:
                         merge_back = merge_patch_back(
@@ -423,6 +464,9 @@ def execute(args: argparse.Namespace) -> int:
                     except Exception as exc:
                         status = "MERGE_FAILED"
                         error = f"{type(exc).__name__}: {exc}"
+                        restore_error = _restore_target_clean(repo_path, target_branch)
+                        if restore_error:
+                            error += f"; restore target branch failed: {restore_error}"
         elif isinstance(state, dict):
             status = str(state.get("state") or "ERROR")
             exit_code = 1

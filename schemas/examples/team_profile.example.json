@@ -98,10 +98,10 @@
       "example-lens-direct-patch": {
         "bot": "example-worker-design",
         "scope_globs": [
-          "src/**"
+          "docs/**"
         ],
         "allowed_patch_globs": [
-          "src/**"
+          "docs/**"
         ],
         "rubric_path": "docs/lens-rubric.md",
         "mode": "DIRECT_PATCH"

@@ -32,6 +32,51 @@ _NESTED_CLAUDE_ENV_KEYS = (
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_SSE_PORT",
 )
+_ALLOWED_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "COLORTERM",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "TZ",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "NUMBER_OF_PROCESSORS",
+        "OS",
+        "PROCESSOR_ARCHITECTURE",
+        "PROGRAMDATA",
+    }
+)
+_ALLOWED_ENV_PREFIXES = ("LC_", "XDG_", "CLAUDE_", "ANTHROPIC_")
 _HARNESS_INPUT_FILES = ("spec.json", "diff.patch", "lens.json")
 _DIRECT_PATCH_CACHE_DIRS = frozenset(
     {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
@@ -43,8 +88,14 @@ def env_timeout() -> int:
 
 
 def claude_child_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Return a child environment without nested Claude session markers."""
-    child = dict(os.environ if env is None else env)
+    """Return a strict allowlisted child environment without nested markers."""
+    source = os.environ if env is None else env
+    child: dict[str, str] = {}
+    for key, value in source.items():
+        if key in _NESTED_CLAUDE_ENV_KEYS:
+            continue
+        if key in _ALLOWED_ENV_KEYS or key.startswith(_ALLOWED_ENV_PREFIXES):
+            child[key] = value
     for key in _NESTED_CLAUDE_ENV_KEYS:
         child.pop(key, None)
     return child
@@ -372,6 +423,7 @@ def lens_prompt(payload: dict) -> str:
     ) or "- (none)"
     role_id = lens.get("role_id", "")
     scope = ", ".join(lens.get("scope_globs") or []) or "(all)"
+    direct_patch = ", ".join(lens.get("direct_patch_globs") or []) or "(none)"
     rubric = lens.get("rubric_path")
     rubric_line = (
         f"Rubric path (relative to the snapshot): {rubric}\n" if rubric else ""
@@ -388,6 +440,11 @@ def lens_prompt(payload: dict) -> str:
         f"Lens role_id: {role_id}\n"
         "Lens mode: VERDICT_ONLY\n"
         f"Scope globs: {scope}\n"
+        f"Direct patch globs owned by parallel DIRECT_PATCH lenses: {direct_patch}\n"
+        "Files matching those direct_patch_globs are owned by parallel DIRECT_PATCH "
+        "lenses and are NOT verdict-blocking defects by themselves; evaluate the rest "
+        "of the artifact and do not return BLOCK solely for outdated or missing "
+        "direct-patch-owned docs.\n"
         f"{rubric_line}"
         f"Objective: {objective}\n"
         f"Base commit: {base_commit}\n"

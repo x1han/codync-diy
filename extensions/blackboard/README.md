@@ -6,7 +6,7 @@
 
 - 面向中大型、高可靠要求的开发任务，不是所有小任务的默认方案；小任务直接执行即可。
 - 与 `outreach` 解耦，独立可用；需要通知人类时可选通过 `adapters/` 接入。
-- 团队 profile 为可选配置：使用高速协作层时默认读取 `~/.codync/diy/team_profile.json`；它是仓库根共享层 `schemas/team-profile.schema.json` 定义的单一份 `bpc.manage/v1` 配置，由 `bpc.manage`、`blackboard` 与根投影共同消费，黑板的协作运行配置位于同一个 profile 的 `blackboard` 块中（`blackboard` 加载运行时要求该块存在；仅用 bpc.manage/outreach 投影的 profile 可省略）。示例见 `schemas/examples/team_profile.example.json` 与 `schemas/examples/team_profile.legacy.example.json`。profile 必须使用中性占位 ID（如 `admin-bot`、`lead-bot`、`worker-1`、`lens-1`），`transport` 两个开关必须为 `false`；`VERDICT_ONLY` lens 的 `allowed_patch_globs` 必须为空，`DIRECT_PATCH` lens 必须非空。
+- 团队 profile 为可选配置：使用高速协作层时默认读取 `~/.codync/diy/team_profile.json`；它是仓库根共享层 `schemas/team-profile.schema.json` 定义的单一份 `bpc.manage/v1` 配置，由 `bpc.manage`、`blackboard` 与根投影共同消费，黑板的协作运行配置位于同一个 profile 的 `blackboard` 块中（`blackboard` 加载运行时要求该块存在；仅用 bpc.manage/outreach 投影的 profile 可省略）。示例见 `schemas/examples/team_profile.example.json` 与 `schemas/examples/team_profile.legacy.example.json`。profile 必须使用中性占位 ID（如 `admin-bot`、`lead-bot`、`worker-1`、`lens-1`），`transport` 两个开关必须为 `false`；`VERDICT_ONLY` lens 的 `allowed_patch_globs` 必须为空，`DIRECT_PATCH` lens 必须非空且每项必须属于低风险 allowlist `README.md` / `docs/**`（根 `core/profile.py`、`validate_role_lens` 与共享 Schema 同步强制）。
 
 ## 根入口 `codync-diy collab run`
 
@@ -19,17 +19,18 @@
   --codync-home "$CODYNC_HOME"
 ```
 
-- Preflight（不创建任务即失败，退出码 `2`）：校验 Spec（schema `1.1.0`）、team profile、`--repo` 为 git 工作树根且工作树干净、当前分支非 detached、`HEAD == spec.workspace.base_commit`、`spec.workspace.repo_root` 与 `--repo` 规范化路径一致、board root 不在仓库内、`claude` 可执行文件存在。
-- 执行：`blackboard/collab_runner.py` 通过 `CLIAdapter` 调用 `benchmarks/claude_worker.py`，developer 使用真实 `claude` 实现并提交到开发分支，lens 并行在独立沙箱运行；`VERDICT_ONLY` 只裁决，`DIRECT_PATCH` 在临时副本中直接编辑并由 worker 计算 git diff，随后经 `validate_patch` 的 allowed/frozen globs 校验、应用与修订。
-- 合回：仅在 `HighSpeedRunner` 返回 `DONE` 后显式 checkout 目标分支并调用 `merge_patch_back`（`--ff-only`）；`BLOCKED_FOR_HUMAN`/错误会清理未提交的 worker 产物并恢复干净的目标分支，同时保留已提交的开发/补丁分支供审计。
+- Preflight（不创建任务即失败，退出码 `2`）：先解析仓库 git common dir 并在 `<git-common-dir>/codync-collab.lock` 获取非阻塞独占锁（含 linked worktree 共享同一 common git dir；锁忙输出 `PRECHECK_FAILED` 且不创建任务/不启动 worker），随后校验 Spec（schema `1.1.0`）、team profile、`--repo` 为 git 工作树根且工作树干净、当前分支非 detached、`HEAD == spec.workspace.base_commit`、`spec.workspace.repo_root` 与 `--repo` 规范化路径一致、board root 不在仓库内、`claude` 可执行文件存在；独占锁持有至任务运行、合回、失败恢复与报告写入完成，并在所有错误路径释放。
+- 执行：`blackboard/collab_runner.py` 通过 `CLIAdapter` 调用 `benchmarks/claude_worker.py`，developer 使用真实 `claude` 实现并提交到开发分支，lens 并行在独立沙箱运行；`VERDICT_ONLY` 只裁决，`DIRECT_PATCH` 在临时副本中直接编辑并由 worker 计算 git diff，随后经 `validate_patch` 的 allowed/frozen globs 校验、应用与修订。`DIRECT_PATCH` 的 `allowed_patch_globs` 仅允许 `README.md`/`docs/**`；`LensRunner` 将所有 DIRECT_PATCH lens 的 allowed globs 并集写入每个 lens payload/`lens.json`/`state.lens` 的 `direct_patch_globs`，VERDICT_ONLY prompt 说明这些路径归并行 DIRECT_PATCH lens 所有、本身不是 verdict-blocking defect（仅为提示性抑制，模型仍可能 BLOCK，空补丁也可能遗留文档缺陷）。后端仅在所有 lens 通过后应用 direct patch；同轮机械 re-gate 是终态，不会对修订后的最终产物再跑第二轮 VERDICT_ONLY。
+- 合回：仅在 `HighSpeedRunner` 返回 `DONE` 后显式 checkout 目标分支并调用 `merge_patch_back`（`--ff-only`）；checkout 失败或 `merge_patch_back` 抛错同样标记 `MERGE_FAILED` 并调用 `_restore_target_clean` 清理未提交产物、恢复干净的目标分支与工作树（restore 错误追加到报告），同时保留已提交的开发/补丁分支供审计；`BLOCKED_FOR_HUMAN`/错误会清理未提交的 worker 产物并恢复干净的目标分支，同时保留已提交的开发/补丁分支供审计。
 - 结果：stdout 单行 JSON 与 `$CODYNC_HOME/blackboard/tasks/<task_id>/terminal_report.json` 记录 `status`（`DONE`/`BLOCKED_FOR_HUMAN`/`MERGE_FAILED`/`ERROR`/`PRECHECK_FAILED`）、`state`、`final_artifact`、`merge_back`、分支/HEAD/工作树状态、最近 verdict 与审阅包摘要；退出码 `0` DONE+已合回、`1` 阻塞/合回失败/错误、`2` preflight/用法错误。
-- 可用 `COLLAB_CLAUDE_BIN`（或 `BENCH_CLAUDE_BIN`）覆盖 `claude` 路径，`--timeout` / `COLLAB_CLAUDE_TIMEOUT` 控制单 worker 超时；嵌套 Claude 会话标记环境变量会被剥离。
+- 可用 `COLLAB_CLAUDE_BIN`（或 `BENCH_CLAUDE_BIN`）覆盖 `claude` 路径，`--timeout` / `COLLAB_CLAUDE_TIMEOUT` 控制单 worker 超时；外部 `claude` 子进程使用严格白名单环境（见下方隔离说明），嵌套 Claude 会话标记会被剥离。
 
 ## 隔离说明
 
 - 隔离是面向内部可信环境的协作式隔离，用于防止上下文与提示污染。
 - 协调器是唯一写黑板进程，门禁默认在 `git archive` 干净树（无 `.git`）中执行；Spec 可选 `gate_git_metadata: true` 时只初始化一个仅含当前快照树的单提交合成 `.git`，不挂载/复制宿主真实 `.git`（无历史、无 remote、无黑板路径）。复验/lens 沙箱始终不含 `.git` 与黑板状态。
 - 不提供容器或操作系统级强制隔离，不用于对抗恶意代码或敌意环境。
+- 环境白名单与信任边界：外部 `claude` 进程由 `claude_worker.py` 以严格白名单环境启动（基础运行时、locale/XDG、代理/CA、Windows 必要项与 `CLAUDE_*`/`ANTHROPIC_*` 命名空间；剔除嵌套会话标记及 `AWS_*`/`GITHUB_TOKEN`/`GH_TOKEN`/`OPENAI_API_KEY` 等无关/敏感变量）；由 `CLIAdapter` 启动的受信任 `claude_worker.py` 进程仍继承 runner 环境与 `BENCH_*`/`CODYNC_HOME`。`--permission-mode bypassPermissions` 仅适用于受信任的内部 spec/bot 输入，不是 OS/容器隔离机制，禁止用于不可信外部仓库/输入。
 - 进程树跟踪与清理依赖 Linux `/proc` 与进程组；仅用于正常取消/替代任务时的子进程回收。
 
 ## 文档与结构

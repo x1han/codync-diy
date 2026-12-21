@@ -24,6 +24,7 @@ RUNTIME_PROFILE_TAG = "codync.blackboard/team-profile-runtime/v1"
 TEAM_PROFILE_SCHEMA_VERSION = 1
 DEFAULT_TEAM_PROFILE_PATH = Path.home() / ".codync" / "diy" / "team_profile.json"
 MODES = ("VERDICT_ONLY", "DIRECT_PATCH")
+DIRECT_PATCH_ALLOWED_GLOBS = ("README.md", "docs/**")
 LENS_CAPABILITY_MODES = {
     "lens:verdict_only": "VERDICT_ONLY",
     "lens:direct_patch": "DIRECT_PATCH",
@@ -520,6 +521,14 @@ def _validate_blackboard_block(
             _fail(f"{lf}.allowed_patch_globs", "must be empty for VERDICT_ONLY lenses")
         if mode == "DIRECT_PATCH" and not allowed_globs:
             _fail(f"{lf}.allowed_patch_globs", "must not be empty for DIRECT_PATCH lenses")
+        if mode == "DIRECT_PATCH":
+            for idx, pattern in enumerate(allowed_globs):
+                if pattern not in DIRECT_PATCH_ALLOWED_GLOBS:
+                    _fail(
+                        f"{lf}.allowed_patch_globs[{idx}]",
+                        "must be one of the low-risk DIRECT_PATCH allowlist: "
+                        + ", ".join(DIRECT_PATCH_ALLOWED_GLOBS),
+                    )
         out_lens = {
             "id": lens_id,
             "bot": bot,

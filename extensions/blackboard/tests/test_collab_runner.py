@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BLACKBOARD_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = BLACKBOARD_ROOT.parents[1]
@@ -17,6 +22,7 @@ if str(BLACKBOARD_ROOT) not in sys.path:
     sys.path.insert(0, str(BLACKBOARD_ROOT))
 
 from core.lenses import DIRECT_PATCH, VERDICT_ONLY  # noqa: E402
+from core.storage import file_lock  # noqa: E402
 
 FIXED_TS = "2026-12-20T12:00:00Z"
 
@@ -155,22 +161,50 @@ import json
 import os
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
 
+CONFIG_PATH = Path(__file__).resolve().with_suffix(".json")
+
+
+def load_config():
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+CFG = load_config()
+
 
 def log_event(event):
-    log_dir = os.environ.get("FAKE_CLAUDE_LOG_DIR")
+    log_dir = CFG.get("log_dir")
     if not log_dir:
         return
     out = Path(log_dir) / (uuid.uuid4().hex + ".json")
     out.write_text(json.dumps(event, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def wait_for_release():
+    started = CFG.get("started_file")
+    release = CFG.get("release_file")
+    if started:
+        Path(started).write_text(str(os.getpid()), encoding="utf-8")
+    if release:
+        deadline = time.monotonic() + 30
+        while not Path(release).exists():
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.05)
+    return True
+
+
 def main():
     args = sys.argv[1:]
     prompt = args[args.index("-p") + 1] if "-p" in args else ""
-    mode = os.environ.get("FAKE_CLAUDE_MODE", "pass")
+    mode = str(CFG.get("mode") or "pass")
     cwd = Path.cwd()
     if "You are the developer subagent" in prompt:
         if mode == "error_after_edit":
@@ -187,6 +221,18 @@ def main():
                 )
             )
             return 0
+        if mode == "hold_developer":
+            if not wait_for_release():
+                print(
+                    json.dumps(
+                        {
+                            "is_error": True,
+                            "error": "fake developer timed out waiting for release",
+                            "session_id": "fake-dev-timeout-" + str(os.getpid()),
+                        }
+                    )
+                )
+                return 0
         (cwd / "app.txt").write_text("hello\n", encoding="utf-8")
         log_event({"kind": "developer", "cwd": str(cwd)})
         print(
@@ -284,54 +330,104 @@ class CollabRunnerTests(unittest.TestCase):
         self.fake_claude = self.tmp / "fake_claude.py"
         self.fake_claude.write_text(FAKE_CLAUDE, encoding="utf-8", newline="\n")
         self.fake_claude.chmod(self.fake_claude.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        self.fake_claude_config = self.fake_claude.with_suffix(".json")
         self.log_dir = self.tmp / "fake-logs"
         self.log_dir.mkdir()
 
     def tearDown(self):
         self._tmp.cleanup()
 
-    def run_collab(self, spec: dict, *, fake_mode: str = "pass") -> tuple[subprocess.CompletedProcess, Path]:
-        spec_path = self.tmp / f"{spec['task_id']}.json"
-        spec_path.write_text(
-            json.dumps(spec, ensure_ascii=False, indent=2) + "\n",
+    def write_fake_config(
+        self, *, fake_mode: str = "pass", barrier: dict | None = None
+    ) -> None:
+        config = {"mode": fake_mode, "log_dir": str(self.log_dir)}
+        if barrier:
+            config.update(barrier)
+        self.fake_claude_config.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
+            newline="\n",
         )
+
+    def collab_env(self) -> dict:
         env = os.environ.copy()
         env.update(
             {
                 "COLLAB_CLAUDE_BIN": str(self.fake_claude),
                 "COLLAB_CLAUDE_TIMEOUT": "60",
-                "FAKE_CLAUDE_MODE": fake_mode,
-                "FAKE_CLAUDE_LOG_DIR": str(self.log_dir),
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
         )
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(REPO_ROOT / "tools" / "cli.py"),
-                "collab",
-                "run",
-                "--repo",
-                str(self.repo),
-                "--spec",
-                str(spec_path),
-                "--codync-home",
-                str(self.codync_home),
-                "--profile",
-                str(self.profile_path),
-                "--timeout",
-                "60",
-            ],
-            capture_output=True,
+        return env
+
+    def collab_command(self, spec_path: Path) -> list[str]:
+        return [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "cli.py"),
+            "collab",
+            "run",
+            "--repo",
+            str(self.repo),
+            "--spec",
+            str(spec_path),
+            "--codync-home",
+            str(self.codync_home),
+            "--profile",
+            str(self.profile_path),
+            "--timeout",
+            "60",
+        ]
+
+    def start_collab(
+        self,
+        spec: dict,
+        *,
+        fake_mode: str = "pass",
+        barrier: dict | None = None,
+    ) -> tuple[subprocess.Popen, Path]:
+        spec_path = self.tmp / f"{spec['task_id']}.json"
+        spec_path.write_text(
+            json.dumps(spec, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self.write_fake_config(fake_mode=fake_mode, barrier=barrier)
+        proc = subprocess.Popen(
+            self.collab_command(spec_path),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=env,
-            timeout=120,
+            env=self.collab_env(),
         )
         task_dir = self.codync_home / "blackboard" / "tasks" / spec["task_id"]
         return proc, task_dir
+
+    def run_collab(
+        self,
+        spec: dict,
+        *,
+        fake_mode: str = "pass",
+        barrier: dict | None = None,
+    ) -> tuple[subprocess.CompletedProcess, Path]:
+        proc, task_dir = self.start_collab(
+            spec, fake_mode=fake_mode, barrier=barrier
+        )
+        stdout, stderr = proc.communicate(timeout=120)
+        return (
+            subprocess.CompletedProcess(
+                proc.args, proc.returncode, stdout, stderr
+            ),
+            task_dir,
+        )
+
+    def load_collab_runner(self):
+        spec = importlib.util.spec_from_file_location(
+            "collab_runner_for_tests", BLACKBOARD_ROOT / "collab_runner.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
 
     def read_events(self) -> list[dict]:
         events = []
@@ -485,6 +581,241 @@ class CollabRunnerTests(unittest.TestCase):
         self.assertFalse(task_dir.exists())
         self.assertEqual(run_git(self.repo, "rev-parse", "HEAD").stdout.strip(), self.base)
         self.assertEqual(self.read_events(), [])
+
+    def test_collab_run_preflight_fails_when_repo_lock_is_busy(self):
+        lock_path = self.repo / ".git" / "codync-collab.lock"
+        spec = make_spec("task-collab-lock-held", self.repo, self.base)
+        with file_lock(lock_path, timeout=0, name="held-by-test"):
+            proc, task_dir = self.run_collab(spec)
+        self.assertEqual(proc.returncode, 2, proc.stderr + "\n" + proc.stdout)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        report = json.loads(lines[0])
+        self.assertEqual(report["status"], "PRECHECK_FAILED")
+        error = report["error"].lower()
+        self.assertIn("lock", error)
+        self.assertIn("busy", error)
+        self.assertFalse(task_dir.exists())
+        self.assertEqual(self.read_events(), [])
+
+    def test_collab_run_concurrent_lock_blocks_second_and_releases(self):
+        started = self.tmp / "worker-started"
+        release = self.tmp / "worker-release"
+        spec1 = make_spec("task-collab-lock-first", self.repo, self.base)
+        proc1, task_dir1 = self.start_collab(
+            spec1,
+            fake_mode="hold_developer",
+            barrier={
+                "started_file": str(started),
+                "release_file": str(release),
+            },
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not started.exists():
+                if proc1.poll() is not None:
+                    out, err = proc1.communicate()
+                    self.fail(f"first run exited early: {out}\n{err}")
+                if time.monotonic() > deadline:
+                    self.fail("first collab run never started fake worker")
+                time.sleep(0.05)
+
+            spec2 = make_spec("task-collab-lock-second", self.repo, self.base)
+            proc2, task_dir2 = self.run_collab(spec2, fake_mode="pass")
+            self.assertEqual(proc2.returncode, 2, proc2.stderr + "\n" + proc2.stdout)
+            lines = [line for line in proc2.stdout.splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            report2 = json.loads(lines[0])
+            self.assertEqual(report2["status"], "PRECHECK_FAILED")
+            error = report2["error"].lower()
+            self.assertIn("lock", error)
+            self.assertIn("busy", error)
+            self.assertFalse(task_dir2.exists())
+
+            release.write_text("go\n", encoding="utf-8")
+            out1, err1 = proc1.communicate(timeout=120)
+        finally:
+            if proc1.poll() is None:
+                try:
+                    release.write_text("go\n", encoding="utf-8")
+                except OSError:
+                    pass
+                proc1.kill()
+                proc1.communicate()
+
+        self.assertEqual(proc1.returncode, 0, err1 + "\n" + out1)
+        lines1 = [line for line in out1.splitlines() if line.strip()]
+        self.assertEqual(len(lines1), 1)
+        report1 = json.loads(lines1[0])
+        self.assertEqual(report1["status"], "DONE")
+        self.assertEqual(report1["task_id"], "task-collab-lock-first")
+        self.assertTrue(task_dir1.is_dir())
+        events = self.read_events()
+        self.assertEqual(len(events), 3)
+        self.assertEqual(
+            sum(1 for event in events if event["kind"] == "developer"), 1
+        )
+
+        lock_path = self.repo / ".git" / "codync-collab.lock"
+        with file_lock(lock_path, timeout=0, name="reacquire-after-first"):
+            pass
+
+    def test_linked_worktree_lock_path_resolves_to_common_git_dir(self):
+        worktree = self.tmp / "linked-worktree"
+        run_git(
+            self.repo,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked-branch",
+            str(worktree),
+            self.base,
+        )
+        module = self.load_collab_runner()
+        lock_path = module._lock_path_for_repo(worktree.resolve())
+        expected = (self.repo / ".git" / "codync-collab.lock").resolve()
+        self.assertEqual(lock_path, expected)
+        self.assertFalse(
+            lock_path.is_relative_to((self.repo / ".git" / "worktrees").resolve())
+        )
+
+    def _run_collab_in_process(self, spec: dict, patch_factory):
+        spec_path = self.tmp / f"{spec['task_id']}.json"
+        spec_path.write_text(
+            json.dumps(spec, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self.write_fake_config(fake_mode="pass")
+        module = self.load_collab_runner()
+        argv = [
+            "run",
+            "--repo",
+            str(self.repo),
+            "--spec",
+            str(spec_path),
+            "--codync-home",
+            str(self.codync_home),
+            "--profile",
+            str(self.profile_path),
+            "--timeout",
+            "60",
+        ]
+        env = {
+            "COLLAB_CLAUDE_BIN": str(self.fake_claude),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, env):
+            with patch_factory(module):
+                with contextlib.redirect_stdout(stdout):
+                    rc = module.main(argv)
+        return rc, stdout.getvalue()
+
+    def _assert_merge_failed_cleanup(
+        self,
+        spec: dict,
+        rc: int,
+        stdout: str,
+        expected_error: str,
+    ) -> dict:
+        self.assertEqual(rc, 1, stdout)
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        report = json.loads(lines[0])
+        self.assertEqual(report["status"], "MERGE_FAILED")
+        self.assertEqual(report["state"], "DONE")
+        self.assertIn(expected_error, report["error"])
+        task_id = spec["task_id"]
+        task_dir = self.codync_home / "blackboard" / "tasks" / task_id
+        saved = json.loads(
+            (task_dir / "terminal_report.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(saved["status"], "MERGE_FAILED")
+        self.assertEqual(saved["error"], report["error"])
+        self.assertEqual(saved["task_id"], task_id)
+
+        self.assertEqual(
+            run_git(self.repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+            .stdout.strip(),
+            "main",
+        )
+        self.assertEqual(
+            run_git(self.repo, "rev-parse", "HEAD").stdout.strip(), self.base
+        )
+        self.assertEqual(run_git(self.repo, "status", "--porcelain").stdout, "")
+        self.assertFalse((self.repo / "app.txt").exists())
+        self.assertEqual(
+            (self.repo / "README.md").read_text(encoding="utf-8"), "# Base\n"
+        )
+        self.assertEqual(
+            (self.repo / "docs" / "guide.md").read_text(encoding="utf-8"),
+            "base guide\n",
+        )
+        final_artifact = report["final_artifact"]
+        self.assertIsNotNone(final_artifact)
+        run_git(
+            self.repo,
+            "rev-parse",
+            "--verify",
+            f"refs/heads/{final_artifact['branch']}",
+        )
+        run_git(
+            self.repo,
+            "rev-parse",
+            "--verify",
+            f"refs/heads/dev-{task_id}-r001",
+        )
+        return report
+
+    def test_collab_run_merge_failed_on_checkout_restores_target_clean(self):
+        spec = make_spec("task-collab-checkout-fail", self.repo, self.base)
+
+        def patch_factory(module):
+            real_checkout = module._checkout_target
+            calls = {"count": 0}
+
+            def flaky_checkout(repo, branch):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    return "injected checkout failure"
+                return real_checkout(repo, branch)
+
+            return mock.patch.object(
+                module, "_checkout_target", side_effect=flaky_checkout
+            )
+
+        rc, stdout = self._run_collab_in_process(spec, patch_factory)
+        report = self._assert_merge_failed_cleanup(
+            spec,
+            rc,
+            stdout,
+            "could not check out target branch: injected checkout failure",
+        )
+        self.assertEqual(report["branch_after"], "main")
+        self.assertEqual(report["head_after"], self.base)
+        self.assertTrue(report["repo_clean_after"])
+
+    def test_collab_run_merge_failed_on_merge_restores_target_clean(self):
+        spec = make_spec("task-collab-merge-fail", self.repo, self.base)
+
+        def patch_factory(module):
+            return mock.patch.object(
+                module,
+                "merge_patch_back",
+                side_effect=RuntimeError("injected merge failure"),
+            )
+
+        rc, stdout = self._run_collab_in_process(spec, patch_factory)
+        report = self._assert_merge_failed_cleanup(
+            spec,
+            rc,
+            stdout,
+            "RuntimeError: injected merge failure",
+        )
+        self.assertEqual(report["branch_after"], "main")
+        self.assertEqual(report["head_after"], self.base)
+        self.assertTrue(report["repo_clean_after"])
 
 
 if __name__ == "__main__":

@@ -625,6 +625,23 @@ class ClaudeWorkerLensTests(unittest.TestCase):
             self.assertIn(token, prompt)
         self.assertIn("patch_diff` MUST be an empty string", prompt)
 
+    def test_lens_prompt_lists_direct_patch_globs_and_suppresses_false_blocks(self):
+        payload = copy.deepcopy(self.payload)
+        payload["state"]["lens"]["direct_patch_globs"] = ["README.md", "docs/**"]
+        prompt = CW.lens_prompt(payload)
+        self.assertIn(
+            "Direct patch globs owned by parallel DIRECT_PATCH lenses: README.md, docs/**",
+            prompt,
+        )
+        self.assertIn("owned by parallel DIRECT_PATCH lenses", prompt)
+        self.assertIn("NOT verdict-blocking defects by themselves", prompt)
+        self.assertIn("do not return BLOCK solely for outdated or missing", prompt)
+        default_prompt = CW.lens_prompt(self.payload)
+        self.assertIn(
+            "Direct patch globs owned by parallel DIRECT_PATCH lenses: (none)",
+            default_prompt,
+        )
+
     def test_lens_runs_in_sandbox_cwd_and_uses_cli_session(self):
         sandbox = self.tmp / "lens-sandbox"
         sandbox.mkdir()
@@ -926,19 +943,51 @@ class ClaudeWorkerLensTests(unittest.TestCase):
         self.assertEqual(output["patch_diff"], "")
         self.assertEqual(output["defects"], [])
 
-    def test_claude_child_env_strips_only_nested_session_markers(self):
+    def test_claude_child_env_strict_allowlist_keeps_runtime_and_auth_only(self):
         env = {
             "CLAUDECODE": "1",
             "CLAUDE_CODE_ENTRYPOINT": "cli",
             "CLAUDE_CODE_SESSION_ID": "nested-session",
             "CLAUDE_CODE_SSE_PORT": "12345",
             "CLAUDE_CODE_OAUTH_TOKEN": "keep-token",
+            "ANTHROPIC_API_KEY": "keep-anthropic",
             "PATH": "/usr/bin",
+            "HOME": "/home/example",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "XDG_CONFIG_HOME": "/home/example/.config",
+            "HTTPS_PROXY": "http://proxy.example:8080",
+            "https_proxy": "http://proxy.example:8080",
+            "NO_COLOR": "1",
+            "SSL_CERT_FILE": "/etc/ssl/cert.pem",
+            "SYSTEMROOT": r"C:\Windows",
+            "PROGRAMFILES(X86)": r"C:\Program Files (x86)",
+            "AWS_SECRET_ACCESS_KEY": "secret",
+            "GITHUB_TOKEN": "ghp_secret",
+            "GH_TOKEN": "gh_secret",
+            "OPENAI_API_KEY": "sk-secret",
+            "ARBITRARY_KEY": "nope",
+            "BENCH_CLAUDE_BIN": "/bin/claude",
+            "COLLAB_CLAUDE_BIN": "/bin/claude",
         }
         child = CW.claude_child_env(env)
         self.assertEqual(
             child,
-            {"CLAUDE_CODE_OAUTH_TOKEN": "keep-token", "PATH": "/usr/bin"},
+            {
+                "CLAUDE_CODE_OAUTH_TOKEN": "keep-token",
+                "ANTHROPIC_API_KEY": "keep-anthropic",
+                "PATH": "/usr/bin",
+                "HOME": "/home/example",
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "XDG_CONFIG_HOME": "/home/example/.config",
+                "HTTPS_PROXY": "http://proxy.example:8080",
+                "https_proxy": "http://proxy.example:8080",
+                "NO_COLOR": "1",
+                "SSL_CERT_FILE": "/etc/ssl/cert.pem",
+                "SYSTEMROOT": r"C:\Windows",
+                "PROGRAMFILES(X86)": r"C:\Program Files (x86)",
+            },
         )
 
     def test_run_claude_passes_scrubbed_env_to_child_process(self):
@@ -961,6 +1010,13 @@ class ClaudeWorkerLensTests(unittest.TestCase):
             "CLAUDE_CODE_SESSION_ID": "nested-session",
             "CLAUDE_CODE_SSE_PORT": "12345",
             "CLAUDE_CODE_OAUTH_TOKEN": "keep-token",
+            "ANTHROPIC_API_KEY": "keep-anthropic",
+            "PATH": "/usr/bin",
+            "AWS_SECRET_ACCESS_KEY": "secret",
+            "GITHUB_TOKEN": "ghp_secret",
+            "GH_TOKEN": "gh_secret",
+            "OPENAI_API_KEY": "sk-secret",
+            "ARBITRARY_KEY": "nope",
         }
         with mock.patch.dict(os.environ, env_patch):
             with mock.patch.object(
@@ -975,9 +1031,16 @@ class ClaudeWorkerLensTests(unittest.TestCase):
             "CLAUDE_CODE_ENTRYPOINT",
             "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_CODE_SSE_PORT",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "OPENAI_API_KEY",
+            "ARBITRARY_KEY",
         ):
             self.assertNotIn(key, child_env)
         self.assertEqual(child_env.get("CLAUDE_CODE_OAUTH_TOKEN"), "keep-token")
+        self.assertEqual(child_env.get("ANTHROPIC_API_KEY"), "keep-anthropic")
+        self.assertEqual(child_env.get("PATH"), "/usr/bin")
         self.assertEqual(parsed["session_id"], "scrubbed-session")
 
     def test_lens_is_error_fails(self):

@@ -71,7 +71,7 @@
   ],
   "future_modules": [],
   "root": {
-    "version": "0.5.2",
+    "version": "0.5.3",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "verify": [

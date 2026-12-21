@@ -323,7 +323,8 @@
           ]
         },
         "allowed_patch_globs": {
-          "$ref": "#/$defs/globList"
+          "$ref": "#/$defs/globList",
+          "description": "Patch path globs this lens may modify. Must be empty for VERDICT_ONLY lenses. For DIRECT_PATCH lenses each glob must come from the low-risk allowlist: README.md or docs/**."
         },
         "rubric_path": {
           "$ref": "#/$defs/repoPath"
@@ -363,7 +364,13 @@
           "then": {
             "properties": {
               "allowed_patch_globs": {
-                "minItems": 1
+                "minItems": 1,
+                "items": {
+                  "enum": [
+                    "README.md",
+                    "docs/**"
+                  ]
+                }
               }
             }
           }

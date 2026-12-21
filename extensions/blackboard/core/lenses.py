@@ -24,6 +24,7 @@ from .protocol import (
     validate_defect as _shared_validate_defect,
     validate_lens_output as _shared_validate_lens_output,
 )
+from .team_profile import DIRECT_PATCH_ALLOWED_GLOBS
 from .validation import (
     EXIT_RESULT_MAP,
     canonical_bytes,
@@ -201,6 +202,14 @@ def validate_role_lens(lens: Any) -> dict:
             "lens.allowed_patch_globs",
             "must not be empty for DIRECT_PATCH lenses",
         )
+    if mode == DIRECT_PATCH:
+        for idx, pattern in enumerate(lens["allowed_patch_globs"]):
+            if pattern not in DIRECT_PATCH_ALLOWED_GLOBS:
+                _fail(
+                    f"lens.allowed_patch_globs[{idx}]",
+                    "must be one of the low-risk DIRECT_PATCH allowlist: "
+                    + ", ".join(DIRECT_PATCH_ALLOWED_GLOBS),
+                )
     if "rubric_path" in lens:
         validate_repo_path(lens["rubric_path"], "lens.rubric_path")
     return lens
@@ -1343,6 +1352,14 @@ class LensRunner:
                     pass
             atomic_write_bytes(out_path, canonical_bytes(output))
 
+        direct_patch_globs: list[str] = []
+        for lens in validated_lenses:
+            if lens["mode"] != DIRECT_PATCH:
+                continue
+            for pattern in lens["allowed_patch_globs"]:
+                if pattern not in direct_patch_globs:
+                    direct_patch_globs.append(pattern)
+
         def build_lens_payload(lens: dict) -> dict:
             return {
                 "role_id": lens["id"],
@@ -1350,6 +1367,7 @@ class LensRunner:
                 "mode": lens["mode"],
                 "scope_globs": list(lens["scope_globs"]),
                 "allowed_patch_globs": list(lens["allowed_patch_globs"]),
+                "direct_patch_globs": list(direct_patch_globs),
                 "rubric_path": lens.get("rubric_path"),
             }
 
