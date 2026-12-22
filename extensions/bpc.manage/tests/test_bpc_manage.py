@@ -382,7 +382,7 @@ class ExampleAndTemplateTests(unittest.TestCase):
         self.assertIn("Governance role: member", text)
         self.assertIn("Capabilities: (none)", text)
 
-    def test_all_four_role_templates_four_headings_under_1000_chars(self):
+    def test_all_four_role_templates_four_headings_within_budget(self):
         expected_headings = [
             "# Identity",
             "# Core Reflexes (WHEN -> DO)",
@@ -431,7 +431,7 @@ class ExampleAndTemplateTests(unittest.TestCase):
                 )
                 self.assertNotIn("WHEN mode ->", text)
                 self.assertNotIn("bpc.manage:rule", text)
-                self.assertLessEqual(len(text), 1000)
+                self.assertLessEqual(len(text), 1600)
                 headings = [
                     line for line in text.splitlines() if line.startswith("# ")
                 ]
@@ -448,6 +448,104 @@ class ExampleAndTemplateTests(unittest.TestCase):
                     self.assertNotIn(forbidden, text)
                 summary = parse_summary(proc.stdout)
                 self.assertEqual(summary["budget"], "ok")
+
+    def test_governance_mode_variables_and_role_templates(self):
+        contracts = [
+            "WHEN closing a group-origin task -> DO post final receipt/closeout publicly in the origin group; NEVER close solely via private message_bot.",
+            "WHEN running heavy builds/tests or writing production code -> DO use background add_task; NEVER mutate code or run long commands (>15s) in main group chat. Short read-only facts (e.g. git status, ls) are allowed.",
+        ]
+        forbidden = (
+            "outreach",
+            "codync_outreach",
+            "speak_in_group",
+            "post_room_line",
+            "NEVER run commands in main group chat",
+            "NEVER use main group chat",
+        )
+
+        def compile_role(profile, role, bot_id, testcase):
+            ws = Workspace(testcase)
+            ws.profile = profile
+            ws.write_local("orgs/index.md", "# Org index\n")
+            ws.manifest = base_manifest(
+                role=role,
+                bot_id=bot_id,
+                includes=[f"builtin:templates/roles/{role}.md"],
+                company="acme-corp",
+                on_demand=[
+                    {
+                        "id": "org-index",
+                        "ref": "local:orgs/index.md",
+                        "triggers": ["org index"],
+                    }
+                ],
+                deploy={"target": bot_id, "via": "updateBot"},
+            )
+            ws.setup_files()
+            install = run_cli(ws.compile_args("install-on-demand"))
+            self.assertEqual(install.returncode, 0, install.stderr)
+            out = ws.root / f"{role}-governance.md"
+            proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("WARNING", proc.stderr)
+            text = out.read_text(encoding="utf-8")
+            self.assertLessEqual(len(text), 1600)
+            for sentence in contracts:
+                self.assertIn(sentence, text)
+            self.assertIn(
+                "Short read-only facts (e.g. git status, ls) are allowed.", text
+            )
+            for term in forbidden:
+                self.assertNotIn(term, text)
+            return text
+
+        lead_profile = compact_profile()
+        lead_scopes = {
+            "admin": ("4 explicit exceptions", "handoff_commander takeover"),
+            "lead": ("lead owns daily dispatch", "without routing to admin"),
+            "worker": (
+                "report routine results and closeout to the lead in the origin group",
+                "NEVER send private message_bot ledger receipts to admin",
+            ),
+            "lens": (
+                "report routine results and closeout to the lead in the origin group",
+                "NEVER send private message_bot ledger receipts to admin",
+            ),
+        }
+        for role, bot_id in (
+            ("admin", "admin-one"),
+            ("lead", "lead-one"),
+            ("worker", "worker-one"),
+            ("lens", "lens-one"),
+        ):
+            with self.subTest(mode="mbe_with_lead", role=role):
+                text = compile_role(lead_profile, role, bot_id, self)
+                self.assertIn("WHEN governance mode=mbe_with_lead -> DO ", text)
+                for needle in lead_scopes[role]:
+                    self.assertIn(needle, text)
+
+        no_lead_profile = compact_profile()
+        del no_lead_profile["members"]["lead-one"]
+        for role, bot_id in (
+            ("admin", "admin-one"),
+            ("worker", "worker-one"),
+            ("lens", "lens-one"),
+        ):
+            with self.subTest(mode="single_admin", role=role):
+                text = compile_role(no_lead_profile, role, bot_id, self)
+                self.assertIn("WHEN governance mode=single_admin -> DO ", text)
+                self.assertNotIn("mbe_with_lead", text)
+                if role == "admin":
+                    self.assertIn("admin is the default commander for daily work", text)
+                    self.assertIn("public closeout in the origin group", text)
+                else:
+                    self.assertIn(
+                        "report routine results and closeout to the admin commander in the origin group",
+                        text,
+                    )
+                    self.assertIn(
+                        "NEVER send private message_bot ledger receipts", text
+                    )
 
     def test_duplicated_schema_defs_stay_synchronized(self):
         def strip_description(value):

@@ -21,12 +21,17 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from importlib import resources
 from pathlib import Path
 
 from . import host as _host
-from .profile import ProfileValidationError, validate_team_profile
+from .profile import (
+    ProfileValidationError,
+    governance_mode,
+    validate_team_profile,
+)
 from .storage import (
     StorageLockTimeout,
     atomic_exclusive_backup,
@@ -34,8 +39,39 @@ from .storage import (
     file_lock,
 )
 
-VERSION = "0.5.5"
+VERSION = "0.6.0"
 SYNC_LOCK_TIMEOUT = 30.0
+AUDIT_HOURS_MIN = 1
+AUDIT_HOURS_MAX = 720
+AUDIT_ADMIN_HOT_PATH_SHARE_THRESHOLD = 0.30
+AUDIT_MAIN_CHAT_EXEC_WARN_THRESHOLD = 5
+AUDIT_TRUNCATED_SUMMARY_CHARS = 201
+AUDIT_SEQ_DISPLAY_LIMIT = 20
+# Documented heuristic: a path-like token with a slash/backslash and a
+# filename extension (for example artifacts/report.md or C:\tmp\a.log).
+AUDIT_ARTIFACT_PATH_RE = re.compile(
+    r"(?<![\w.-])(?:[A-Za-z]:)?(?:[^\s/\x5c`'\"()\[\]{}<>]+[/\x5c]|[/\x5c])+"
+    r"[^\s/\x5c`'\"()\[\]{}<>]+\.[A-Za-z][A-Za-z0-9]{0,7}(?![A-Za-z0-9])"
+)
+AUDIT_COMMAND_PREFIX = r"(?:^|[;&|()\n`]\s*)(?:(?:sudo|env|command|time|xargs)\s+)*"
+AUDIT_MUTATION_VERB_RE = re.compile(
+    AUDIT_COMMAND_PREFIX
+    + r"(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|truncate|tee|dd)"
+    r"(?=\s|$|[;&|()\n])"
+)
+AUDIT_SED_INPLACE_RE = re.compile(
+    AUDIT_COMMAND_PREFIX + r"sed\b[^\n;&|]*?(?:\s-i\S*|\s--in-place\b)"
+)
+AUDIT_PERL_INPLACE_RE = re.compile(
+    AUDIT_COMMAND_PREFIX + r"perl\b[^\n;&|]*?(?:\s-i\S*)"
+)
+AUDIT_GIT_MUTATION_RE = re.compile(
+    AUDIT_COMMAND_PREFIX
+    + r"git\b[^\n;&|]*?\s(?:commit|push|tag|reset|checkout|merge|rebase)"
+    r"(?=\s|$|[;&|()\n])"
+)
+AUDIT_REDIRECT_EXCLUDE_RE = re.compile(r"2\s*>\s*&1")
+AUDIT_REDIRECT_RE = re.compile(r"(?<![<>&-])>>?")
 
 OUTREACH_DEFAULTS = {
     "briefing_mode": "dri",
@@ -997,6 +1033,659 @@ def _timer_check() -> tuple[int, str]:
     return 1, f"codync-outreach-deliver.timer state={state or 'unknown'}"
 
 
+# --- read-only group I/O audit (doctor --audit-io) ---------------------------
+
+
+def _audit_seqs(seqs: list) -> str:
+    shown = [str(seq) for seq in seqs[:AUDIT_SEQ_DISPLAY_LIMIT]]
+    text = ",".join(shown) if shown else "none"
+    if len(seqs) > AUDIT_SEQ_DISPLAY_LIMIT:
+        text += f" +{len(seqs) - AUDIT_SEQ_DISPLAY_LIMIT} more"
+    return text
+
+
+def _audit_pct(count: int, total: int) -> str:
+    if total <= 0:
+        return "0.0%"
+    return f"{(100.0 * count / total):.1f}%"
+
+
+def _audit_tool_info(data: dict) -> tuple[str, str, dict, str]:
+    raw_title = data.get("title")
+    title = raw_title if isinstance(raw_title, str) else ""
+    raw_tool = data.get("tool")
+    tool = raw_tool if isinstance(raw_tool, dict) else {}
+    raw_name = tool.get("name")
+    tool_name = raw_name if isinstance(raw_name, str) else ""
+    raw_input = data.get("input")
+    if raw_input is None:
+        raw_input = data.get("arguments")
+    if isinstance(raw_input, dict):
+        return title, tool_name, raw_input, ""
+    if isinstance(raw_input, str):
+        try:
+            parsed = json.loads(raw_input)
+        except (TypeError, ValueError):
+            return title, tool_name, {}, raw_input
+        if isinstance(parsed, dict):
+            return title, tool_name, parsed, ""
+        return title, tool_name, {}, raw_input
+    return title, tool_name, {}, ""
+
+
+def _audit_input_bot_id(inp: dict) -> str | None:
+    for key in ("botId", "bot_id"):
+        value = inp.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _audit_command(data: dict, inp: dict, raw_input: str) -> str:
+    if raw_input.strip():
+        return raw_input
+    for key in ("command", "cmd"):
+        value = inp.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def _command_is_write_op(command: str) -> bool:
+    if not isinstance(command, str) or not command.strip():
+        return False
+    cleaned = AUDIT_REDIRECT_EXCLUDE_RE.sub(" ", command)
+    if AUDIT_REDIRECT_RE.search(cleaned):
+        return True
+    for pattern in (
+        AUDIT_MUTATION_VERB_RE,
+        AUDIT_SED_INPLACE_RE,
+        AUDIT_PERL_INPLACE_RE,
+        AUDIT_GIT_MUTATION_RE,
+    ):
+        if pattern.search(command):
+            return True
+    return False
+
+
+def _audit_profile_admin_names(profile: dict) -> list[str]:
+    names: list[str] = []
+
+    def add(value) -> None:
+        if isinstance(value, str) and value.strip():
+            names.append(value.strip())
+
+    admin = profile.get("admin")
+    if isinstance(admin, dict):
+        add(admin.get("name"))
+    members = profile.get("members")
+    if isinstance(members, dict):
+        for entry in members.values():
+            if isinstance(entry, dict) and entry.get("governance_role") == "admin":
+                add(entry.get("name"))
+    return names
+
+
+def _audit_admin_aliases(admin_row: dict | None, profile: dict) -> list[str]:
+    raw_names: list[str] = []
+    if isinstance(admin_row, dict):
+        config = admin_row.get("config")
+        if isinstance(config, dict):
+            name = config.get("name")
+            if isinstance(name, str) and name.strip():
+                raw_names.append(name.strip())
+    raw_names.extend(_audit_profile_admin_names(profile))
+    aliases: list[str] = []
+    seen: set[str] = set()
+    for name in raw_names:
+        candidates = [name]
+        for sep in (" - ", " — ", " – "):
+            if sep in name:
+                prefix = name.split(sep, 1)[0].strip()
+                if prefix:
+                    candidates.append(prefix)
+                break
+        for candidate in candidates:
+            key = candidate.casefold()
+            if candidate and key not in seen:
+                seen.add(key)
+                aliases.append(candidate)
+    return aliases
+
+
+def _audit_mention_regex(aliases: list[str]):
+    if not aliases:
+        return None
+    ordered = sorted(aliases, key=len, reverse=True)
+    alternatives = "|".join(re.escape(alias) for alias in ordered)
+    return re.compile(
+        r"(?<![A-Za-z0-9])@(?:" + alternatives + r")(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+
+
+def _audit_manifest_role(manifest: dict, profile: dict) -> str | None:
+    role = manifest.get("role")
+    if role in ("admin", "lead", "worker", "lens"):
+        return role
+    if role != "member":
+        return None
+    manifest_id = manifest.get("id")
+    members = profile.get("members")
+    if not isinstance(manifest_id, str) or not isinstance(members, dict):
+        return None
+    entry = members.get(manifest_id)
+    if not isinstance(entry, dict):
+        return None
+    governance_role = entry.get("governance_role")
+    if governance_role in ("admin", "lead"):
+        return governance_role
+    capabilities = entry.get("capabilities")
+    if not isinstance(capabilities, list):
+        capabilities = []
+    has_worker = any(
+        isinstance(cap, str) and cap.startswith("worker:") for cap in capabilities
+    )
+    has_lens = any(
+        isinstance(cap, str) and cap.startswith("lens:") for cap in capabilities
+    )
+    if has_worker:
+        return "worker"
+    if has_lens:
+        return "lens"
+    return None
+
+
+def _audit_bot_candidates(bot_rows: list[dict]) -> list[dict]:
+    candidates: list[dict] = []
+    for row in bot_rows:
+        if row.get("deleted") or row.get("malformed"):
+            continue
+        row_id = row.get("id")
+        if not isinstance(row_id, str) or row_id.startswith("thread-"):
+            continue
+        config = row.get("config")
+        if not isinstance(config, dict):
+            continue
+        if config.get("kind") == "group" or config.get("hidden"):
+            continue
+        candidates.append(row)
+    return candidates
+
+
+def _audit_resolve_target(
+    target: str, candidates: list[dict]
+) -> tuple[dict | None, str | None]:
+    wanted = target.strip().lower()
+    if not wanted:
+        return None, "empty"
+    exact = [row for row in candidates if row["id"].lower() == wanted]
+    if len(exact) > 1:
+        return None, "ambiguous"
+    if exact:
+        return exact[0], None
+    by_name = [
+        row
+        for row in candidates
+        if isinstance(row["config"].get("name"), str)
+        and row["config"]["name"].lower() == wanted
+    ]
+    if len(by_name) > 1:
+        return None, "ambiguous"
+    if by_name:
+        return by_name[0], None
+    token = [
+        row
+        for row in candidates
+        if isinstance(row["config"].get("name"), str)
+        and wanted in row["config"]["name"].lower().split()
+    ]
+    if len(token) > 1:
+        return None, "ambiguous"
+    if token:
+        return token[0], None
+    return None, None
+
+
+def _audit_build_roles(
+    profile: dict, manifest_entries: list, bot_rows: list[dict]
+) -> tuple[dict | None, str | None]:
+    try:
+        mode = governance_mode(profile)
+    except ProfileValidationError:
+        return None, "governance mode undecidable"
+    candidates = _audit_bot_candidates(bot_rows)
+    target_role: dict[str, str] = {}
+    canonical_role: dict[str, str] = {}
+    role_map: dict[str, str] = {}
+    by_role: dict[str, list[dict]] = {
+        "admin": [],
+        "lead": [],
+        "worker": [],
+        "lens": [],
+    }
+    seen_entries: set[tuple[str, str]] = set()
+    for _path, manifest, _sha in manifest_entries:
+        if not isinstance(manifest, dict):
+            return None, "manifest is not an object"
+        deploy = manifest.get("deploy")
+        target = deploy.get("target") if isinstance(deploy, dict) else None
+        if not isinstance(target, str) or not target.strip():
+            return None, "manifest deploy target missing or invalid"
+        target = target.strip()
+        role = _audit_manifest_role(manifest, profile)
+        if role is None:
+            return None, "manifest role could not be resolved"
+        previous = target_role.get(target)
+        if previous is not None and previous != role:
+            return None, "duplicate deploy target with conflicting roles"
+        target_role[target] = role
+        row, problem = _audit_resolve_target(target, candidates)
+        if problem == "ambiguous":
+            return None, "ambiguous deploy target resolution"
+        canonical = row["id"] if row is not None else target
+        previous_canonical = canonical_role.get(canonical)
+        if previous_canonical is not None and previous_canonical != role:
+            return None, "duplicate live target with conflicting roles"
+        canonical_role[canonical] = role
+        role_map[target] = role
+        role_map[canonical] = role
+        key = (canonical, role)
+        if key not in seen_entries:
+            seen_entries.add(key)
+            by_role[role].append(
+                {"target": target, "id": canonical, "row": row}
+            )
+    for role in ("admin", "lead"):
+        distinct = {item["id"] for item in by_role[role]}
+        if len(distinct) > 1:
+            return None, f"multiple {role} targets"
+    if mode not in ("mbe_with_lead", "single_admin"):
+        return None, "unsupported governance mode"
+    if mode == "mbe_with_lead":
+        if not by_role["admin"] or not by_role["lead"]:
+            return None, "mbe_with_lead requires admin and lead manifests"
+    elif not by_role["admin"]:
+        return None, "single_admin requires an admin manifest"
+    admin = by_role["admin"][0]
+    lead = by_role["lead"][0] if by_role["lead"] else None
+    return {
+        "mode": mode,
+        "role_map": role_map,
+        "admin_id": admin["id"],
+        "admin_target": admin["target"],
+        "admin_row": admin["row"],
+        "lead_id": lead["id"] if lead is not None else None,
+        "lead_target": lead["target"] if lead is not None else None,
+    }, None
+
+
+def _audit_active_groups(bot_rows: list[dict]) -> list[dict]:
+    groups: list[dict] = []
+    for row in bot_rows:
+        if row.get("deleted") or row.get("malformed"):
+            continue
+        config = row.get("config")
+        if not isinstance(config, dict) or config.get("kind") != "group":
+            continue
+        members = config.get("members")
+        if not isinstance(members, list) or len(members) < 3:
+            continue
+        if not all(isinstance(member, str) and member for member in members):
+            continue
+        groups.append(row)
+    return groups
+
+
+def _audit_main_group(
+    profile: dict, mode: str, groups: list[dict], lead_id: str | None
+) -> tuple[dict | None, str | None]:
+    blackboard = profile.get("blackboard")
+    primary = None
+    if isinstance(blackboard, dict):
+        value = blackboard.get("primary_group")
+        if isinstance(value, str) and value.strip():
+            primary = value
+    if primary is not None:
+        matches = [
+            group
+            for group in groups
+            if group["id"] == primary
+            or (
+                isinstance(group["config"].get("name"), str)
+                and group["config"]["name"] == primary
+            )
+        ]
+        if len(matches) == 1:
+            return matches[0], None
+        return None, "primary group not uniquely resolved"
+    if mode == "mbe_with_lead" and lead_id is not None:
+        matches = [group for group in groups if lead_id in group["config"]["members"]]
+        if len(matches) == 1:
+            return matches[0], None
+        if not matches:
+            return None, "no lead-containing main group"
+        return None, "multiple lead-containing main groups"
+    return None, "main group not resolvable"
+
+
+def _audit_metric_admin_hot_path(
+    mode: str,
+    groups: list[dict],
+    entries: list[dict],
+    admin_id: str,
+    lead_id: str | None,
+    mention_re,
+) -> tuple[str, str, bool]:
+    if mode == "single_admin":
+        return "skipped", "governance.mode=single_admin", False
+    target_groups = [
+        group
+        for group in groups
+        if admin_id in group["config"]["members"]
+        and lead_id in group["config"]["members"]
+    ]
+    if not target_groups:
+        detail = (
+            f"groups=0 admin_messages=0/0 ({_audit_pct(0, 0)}) lead_messages=0 "
+            f"admin_mentions=0/0 ({_audit_pct(0, 0)})"
+        )
+        return "ok", detail, False
+    group_members = {
+        group["id"]: set(group["config"]["members"]) for group in target_groups
+    }
+    total = 0
+    admin_messages = 0
+    lead_messages = 0
+    non_admin_messages = 0
+    admin_mentions = 0
+    for entry in entries:
+        if entry.get("kind") != "agent":
+            continue
+        group_id = entry.get("bot_id")
+        if group_id not in group_members:
+            continue
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        author = data.get("author")
+        if not isinstance(author, str) or author not in group_members[group_id]:
+            continue
+        text = data.get("text")
+        if isinstance(text, str) and text.strip() == "(pass)":
+            continue
+        total += 1
+        if author == admin_id:
+            admin_messages += 1
+            continue
+        if author == lead_id:
+            lead_messages += 1
+        non_admin_messages += 1
+        if (
+            mention_re is not None
+            and isinstance(text, str)
+            and mention_re.search(text)
+        ):
+            admin_mentions += 1
+    admin_share = admin_messages / total if total else 0.0
+    mention_share = (
+        admin_mentions / non_admin_messages if non_admin_messages else 0.0
+    )
+    warn = total > 0 and (
+        admin_share > AUDIT_ADMIN_HOT_PATH_SHARE_THRESHOLD
+        or mention_share > AUDIT_ADMIN_HOT_PATH_SHARE_THRESHOLD
+        or admin_messages > lead_messages
+    )
+    detail = (
+        f"groups={len(target_groups)} admin_messages={admin_messages}/{total} "
+        f"({_audit_pct(admin_messages, total)}) lead_messages={lead_messages} "
+        f"admin_mentions={admin_mentions}/{non_admin_messages} "
+        f"({_audit_pct(admin_mentions, non_admin_messages)})"
+    )
+    return ("WARN" if warn else "ok"), detail, warn
+
+
+def _audit_metric_private_receipts(
+    entries: list[dict], admin_ids: set[str]
+) -> tuple[str, str, bool]:
+    seqs: list = []
+    for entry in entries:
+        if entry.get("kind") != "tool":
+            continue
+        lane = entry.get("bot_id")
+        if not isinstance(lane, str) or not lane.startswith("thread-"):
+            continue
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        title, tool_name, inp, _raw = _audit_tool_info(data)
+        if not (
+            title.lower().endswith("message_bot")
+            or tool_name.lower() == "message_bot"
+        ):
+            continue
+        target = _audit_input_bot_id(inp)
+        if target is not None and target in admin_ids:
+            seqs.append(entry.get("seq"))
+    if seqs:
+        return "WARN", f"count={len(seqs)} seqs={_audit_seqs(seqs)}", True
+    return "ok", "count=0", False
+
+
+def _audit_metric_main_chat(
+    main_group: dict, entries: list[dict], role_map: dict[str, str]
+) -> tuple[str, str, bool]:
+    group_id = main_group["id"]
+    exec_counts = {"admin": 0, "lead": 0, "lens": 0}
+    write_counts = {"admin": 0, "lead": 0, "lens": 0}
+    write_seqs: list = []
+    for entry in entries:
+        if entry.get("kind") != "tool" or entry.get("bot_id") != group_id:
+            continue
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        author = data.get("author")
+        if not isinstance(author, str):
+            continue
+        role = role_map.get(author)
+        if role not in exec_counts:
+            continue
+        title, tool_name, inp, raw_input = _audit_tool_info(data)
+        tool_kind = data.get("toolKind")
+        if isinstance(tool_kind, str) and tool_kind:
+            is_execute = tool_kind == "execute"
+        else:
+            is_execute = (
+                title.strip().lower() == "bash"
+                or tool_name.strip().lower() == "bash"
+            )
+        if not is_execute:
+            continue
+        exec_counts[role] += 1
+        command = _audit_command(data, inp, raw_input)
+        if _command_is_write_op(command):
+            write_counts[role] += 1
+            write_seqs.append(entry.get("seq"))
+    total_writes = sum(write_counts.values())
+    warn = total_writes > 0 or any(
+        count > AUDIT_MAIN_CHAT_EXEC_WARN_THRESHOLD
+        for count in exec_counts.values()
+    )
+    detail = (
+        f"exec_admin={exec_counts['admin']} exec_lead={exec_counts['lead']} "
+        f"exec_lens={exec_counts['lens']} write_ops={total_writes} "
+        f"write_op_roles=admin:{write_counts['admin']},lead:{write_counts['lead']},"
+        f"lens:{write_counts['lens']} write_op_seqs={_audit_seqs(write_seqs)}"
+    )
+    return ("WARN" if warn else "ok"), detail, warn
+
+
+def _audit_metric_group_tasks(
+    main_group: dict, entries: list[dict]
+) -> tuple[str, str, bool]:
+    group_id = main_group["id"]
+    truncated = 0
+    missing_artifact = 0
+    seqs: list = []
+    for entry in entries:
+        if entry.get("kind") != "agent" or entry.get("bot_id") != group_id:
+            continue
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        text = data.get("text")
+        if not isinstance(text, str) or not text.startswith("Finished:"):
+            continue
+        group_task = data.get("groupTask")
+        if not isinstance(group_task, dict):
+            continue
+        raw_summary = group_task.get("summary")
+        summary = "" if raw_summary is None else str(raw_summary)
+        stripped = summary.rstrip()
+        is_truncated = (
+            stripped.endswith("…")
+            or stripped.endswith("...")
+            or len(summary) >= AUDIT_TRUNCATED_SUMMARY_CHARS
+        )
+        if not is_truncated:
+            continue
+        truncated += 1
+        haystack = summary + "\n" + text
+        if not AUDIT_ARTIFACT_PATH_RE.search(haystack):
+            missing_artifact += 1
+            seqs.append(entry.get("seq"))
+    warn = missing_artifact > 0
+    detail = (
+        f"truncated={truncated} "
+        f"truncated_without_artifact={missing_artifact} seqs={_audit_seqs(seqs)}"
+    )
+    return ("WARN" if warn else "ok"), detail, warn
+
+
+def command_doctor_audit_io(
+    args, codync_home: Path, profile_path: Path, manifests_dir: Path
+) -> int:
+    hours = getattr(args, "hours", 24)
+    if (
+        isinstance(hours, bool)
+        or not isinstance(hours, int)
+        or not (AUDIT_HOURS_MIN <= hours <= AUDIT_HOURS_MAX)
+    ):
+        raise CliError(
+            2,
+            f"invalid --hours: must be an integer between {AUDIT_HOURS_MIN} and {AUDIT_HOURS_MAX}",
+        )
+    lines: list[str] = []
+    issues: list[int] = []
+
+    def fail(code: int, name: str, detail: str) -> None:
+        status = "UNDECIDABLE" if code == 2 else "FAIL"
+        _step(lines, status, name, detail)
+        issues.append(code)
+
+    def finish(warnings: int = 0) -> int:
+        print(f"codync-diy doctor --audit-io (window={hours}h):")
+        for line in lines:
+            print("  " + line)
+        if issues:
+            code = 2 if any(item == 2 for item in issues) else 1
+            label = "undecidable" if code == 2 else "failed"
+            print(
+                f"codync-diy doctor --audit-io: {label} ({len(issues)} issue(s))"
+            )
+            return code
+        print(f"codync-diy doctor --audit-io: ok (warnings={warnings})")
+        return 0
+
+    try:
+        profile, _profile_sha = load_profile(profile_path)
+    except CliError as error:
+        if error.code == 2:
+            fail(2, "profile", "team profile missing or unreadable")
+        else:
+            fail(1, "profile", "team profile invalid")
+        return finish()
+    try:
+        manifest_entries = load_manifests(manifests_dir)
+    except CliError as error:
+        if error.code == 2:
+            fail(2, "manifests", "manifests directory missing or unreadable")
+        else:
+            fail(1, "manifests", "manifest invalid")
+        return finish()
+    db_path = codync_home / "codync.db"
+    schema_code, schema_detail = _check_db_schema(db_path)
+    if schema_code == 2:
+        fail(2, "db-schema", "host database missing or unreadable")
+        return finish()
+    if schema_code != 0:
+        detail = redact(schema_detail, codync_home)
+        if str(db_path) in detail or str(codync_home) in detail:
+            detail = "host database schema invalid"
+        fail(1, "db-schema", detail)
+        return finish()
+    try:
+        bot_rows = _host.load_all_bot_rows(db_path)
+    except _host.HostError:
+        fail(2, "host-db", "cannot read bot rows")
+        return finish()
+    context, error = _audit_build_roles(profile, manifest_entries, bot_rows)
+    if error is not None:
+        fail(2, "role-map", error)
+        return finish()
+    groups = _audit_active_groups(bot_rows)
+    main_group, group_error = _audit_main_group(
+        profile, context["mode"], groups, context["lead_id"]
+    )
+    if group_error is not None:
+        fail(2, "main-group", group_error)
+        return finish()
+    until_ms = int(time.time() * 1000)
+    since_ms = until_ms - hours * 3600 * 1000
+    try:
+        entries = _host.load_window_entries(db_path, since_ms, until_ms)
+    except _host.HostError:
+        fail(2, "entries", "cannot read window entries")
+        return finish()
+    admin_ids = {context["admin_id"], context["admin_target"]}
+    aliases = _audit_admin_aliases(context["admin_row"], profile)
+    mention_re = _audit_mention_regex(aliases)
+    warnings = 0
+
+    def add_metric(name: str, result: tuple[str, str, bool]) -> None:
+        nonlocal warnings
+        status, detail, warn = result
+        _step(lines, status, name, detail)
+        if warn:
+            warnings += 1
+
+    add_metric(
+        "admin_hot_path_ratio",
+        _audit_metric_admin_hot_path(
+            context["mode"],
+            groups,
+            entries,
+            context["admin_id"],
+            context["lead_id"],
+            mention_re,
+        ),
+    )
+    add_metric(
+        "private_admin_receipts",
+        _audit_metric_private_receipts(entries, admin_ids),
+    )
+    add_metric(
+        "main_chat_heavy_exec",
+        _audit_metric_main_chat(main_group, entries, context["role_map"]),
+    )
+    add_metric(
+        "group_task_truncated_without_artifact",
+        _audit_metric_group_tasks(main_group, entries),
+    )
+    return finish(warnings)
+
+
 def command_doctor(args) -> int:
     """Diagnose host connectivity, DB schema, projection drift, docs, timer.
 
@@ -1015,6 +1704,8 @@ def command_doctor(args) -> int:
         if args.manifests_dir
         else profile_path.parent / "manifests"
     )
+    if getattr(args, "audit_io", False):
+        return command_doctor_audit_io(args, codync_home, profile_path, manifests_dir)
     local_root = Path(args.local_root) if args.local_root else None
     builtin_root = Path(args.builtin_root) if args.builtin_root else None
 

@@ -41,7 +41,7 @@
       ]
     },
     "bpc.manage": {
-      "version": "0.5.0",
+      "version": "0.6.0",
       "path": "extensions/bpc.manage",
       "requirements": [
         "Python 3.12 (stdlib only; no third-party runtime dependencies)",
@@ -51,12 +51,13 @@
         "apply, rollback, and repair-mirrors write only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions use 4-section templates (identity/core-reflexes/hard-prohibitions + generated on-demand-pointers), rule_id inline markers in reserved bullets (local overrides builtin for core reflexes; locked prohibitions require identical bodies), real WHEN routine task/scope ambiguous mode wording, warn at 1600 chars by default, and are hard-capped at 3800 characters (host updateBot limit is 4000); rollback consumes existing bpc.manage/rollback/v1 snapshots including group mirror snapshots and verifies readback hash; repair-mirrors repairs description-only drift on active group mirrors after main apply",
         "on_demand entries support resident true/false (Layer3 non-resident docs are installed/hash-verified but omitted from compiled pointers, and every non-resident installed path must be referenced as a boundary-delimited path token in compiled text or a resident on_demand source); --strict-layers is automatic when reserved-section contributions exist and can be forced with --strict-layers or disabled with --no-strict-layers; it scans resident public-layer content for dynamic org/company/member/manifest/Layer3-stem terms, private paths (/home/, /Users/, /root/, /opt/, /srv/, drive, UNC, tilde paths), and retired tool ids, and requires the base H1 headings in order with non-empty bodies plus On-Demand Pointers when resident pointers exist",
         "shared team_profile.json schema bpc.manage/v1 supports the new organization/companies/members shape and remains backward compatible with admin/workers/lenses profiles; manifest.company may select the active company or any declared companies[] id (selected company drives {{company.id}}/{{company.name}} while organization.* remains organization-level)",
+        "governance mode is derived from lead presence (legacy lead slot or members governance_role=lead) and injected as {{governance.mode}} (mbe_with_lead or single_admin) with per-role scope variables; public templates embed the public-closeout channel contract and calibrated >15s main-chat command boundary with stable rule ids",
         "Uses repository-root core/profile.py, core/storage.py, and core/host.py; check-live and apply validate all deleted=0 active group mirror rows against the main bot record by default; resolve_live_target excludes group mirror rows for name-based main resolution; repair-mirrors inspects active mirrors via active_group_mirrors/mirror_config_differences"
       ]
     }
   },
   "root": {
-    "version": "0.5.5",
+    "version": "0.6.0",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "requirements": [
@@ -64,7 +65,7 @@
       "Run from the repository checkout (./codync-diy), symlink the root executable to PATH, or pip install . for the self-contained wheel (packages extensions/ and schemas/ assets); wrapper forwards to ops/codync-diy.py and tools/cli.py; pyproject.toml registers codync-diy = tools.cli:main",
       "Shares repository-root core/ (profile validator, storage/path safety, host read-only access, protocol helpers, projection) with blackboard and bpc.manage",
       "Consumes the shared team_profile.json and invokes outreach/bpc.manage as subprocesses for extension commands; sync/check/doctor/init/status/run/rollback/gc are exposed by the unified CLI",
-      "sync writes projections under $CODYNC_HOME (outreach/group_policy.json, blackboard/team_bindings.json, diy/projections.json) and read-only on_demand documents; check chains outreach --preflight, bpc.manage check-live, and hash consistency checks; doctor reports unsynced manifests as untracked rather than drift",
+      "sync writes projections under $CODYNC_HOME (outreach/group_policy.json, blackboard/team_bindings.json, diy/projections.json) and read-only on_demand documents; check chains outreach --preflight, bpc.manage check-live, and hash consistency checks; doctor reports unsynced manifests as untracked rather than drift; read-only doctor --audit-io [--hours N] opens SQLite with mode=ro and reports governance/chat audit metrics with exit 0 warnings, 1 fail, 2 undecidable",
       "All sync/check/doctor/rollback tests run offline with a temp CODYNC_HOME, temp SQLite, and mock local HTTP host; no real Bot config, group_policy, or credentials are required"
     ]
   }

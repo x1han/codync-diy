@@ -5,6 +5,69 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.6.0 — 2026-12-22
+
+- Governance mode and channel/command boundary:
+  - Shared `core/profile.py` adds `GOVERNANCE_MODES = ("mbe_with_lead",
+    "single_admin")` and `governance_mode(profile)`. Raw profiles derive the
+    mode from the legacy `lead` slot or `members[*].governance_role == "lead"`
+    (deduping the legacy `lead` key and rejecting multiple or conflicting leads
+    with `ProfileValidationError`). Runtime profiles derive it from
+    `governance.lead` presence rather than trusting the stored mode field; the
+    runtime profile validation path adds `governance.mode`, and non-blackboard
+    partial validation returns `governance: {mode: ...}` without requiring a
+    blackboard block. The existing runtime spoof-return path is unchanged.
+  - `bpc.manage` imports the shared helper, extends its variable whitelist with
+    `governance.mode` and the four role scope variables, and injects
+    `{{governance.mode}}`, `{{governance.admin_scope}}`,
+    `{{governance.lead_scope}}`, `{{governance.worker_scope}}`, and
+    `{{governance.lens_scope}}`.
+  - All four public role templates add the mode-aware governance rule with
+    stable ids `admin.governance` / `lead.governance` / `worker.governance` /
+    `lens.governance`, plus the shared channel and calibrated command boundary
+    rules: `WHEN closing a group-origin task -> DO post final receipt/closeout
+    publicly in the origin group; NEVER close solely via private message_bot.`
+    (`governance.closeout`) and `WHEN running heavy builds/tests or writing
+    production code -> DO use background add_task; NEVER mutate code or run
+    long commands (>15s) in main group chat. Short read-only facts (e.g. git
+    status, ls) are allowed.` (`governance.main_chat`). Compiled role templates
+    with one `org-index` pointer remain within 1600 characters.
+  - `schemas/team-profile.schema.json` documents lead-derived governance mode
+    without adding required fields or private identifiers.
+- Read-only `codync-diy doctor --audit-io [--hours N]`:
+  - New doctor-only flags `--audit-io` and `--hours` (default 24, valid 1..720;
+    invalid values exit 2). Audit mode skips preflight, host HTTP, sync,
+    rollback, and timer checks, and performs zero DB writes or message sends.
+  - Shared `core/host.py` adds `load_all_bot_rows` and
+    `load_window_entries(db_path, since_ms, until_ms)` opened with `connect_ro`
+    (`mode=ro`), tolerating malformed JSON data and numeric-string/float
+    timestamps while enforcing the time window in Python and closing
+    connections on every path.
+  - Audit reports `admin_hot_path_ratio` (WARN when admin share >30%, admin
+    mention share >30%, or admin messages > lead messages; skipped for
+    `single_admin`), `private_admin_receipts` (private `message_bot` receipts
+    addressed to admin, WARN when count >0), `main_chat_heavy_exec` (main-group
+    execute counts per admin/lead/lens, WARN above 5 for any role or any
+    heuristically detected write operation), and
+    `group_task_truncated_without_artifact` (truncated `Finished:` summaries
+    without a path-like artifact). Output is privacy-safe (role labels, counts,
+    ratios, seqs only). Missing/ambiguous prerequisites are `[UNDECIDABLE]`
+    exit 2; warnings exit 0; FAIL exits 1. Documentation notes that the
+    write-operation and elapsed-time checks are command heuristics, not real
+    timing measurement.
+- Sanitization and verification:
+  - New stdlib `tools/sanitization.py` exposes the repository scan logic and
+    CLI; its base64-encoded forbidden pattern extends the existing tokens with
+    the two new internal-name patterns while not matching `x1han`. CI now runs
+    `python3 tools/sanitization.py .` and wheels include the tool.
+  - Root and bpc.manage tests cover governance mode derivation, template
+    compilation under both modes, audit metrics/exit codes/read-only behavior,
+    prerequisite ambiguity, privacy, and sanitization clean/decoy scans.
+    Mutation suites add governance mode/scope, audit threshold/detection, and
+    sanitization scanner mutants.
+- Root and `bpc.manage` versions bumped to 0.6.0; blackboard 0.5.0 and
+  outreach 1.0.0 unchanged.
+
 ## 0.5.5 — 2026-12-21
 
 - `bpc.manage` compiler 0.5.0:

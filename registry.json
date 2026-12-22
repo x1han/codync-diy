@@ -56,7 +56,7 @@
     {
       "id": "bpc.manage",
       "path": "extensions/bpc.manage",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "layer": "L2 instruction compiler",
       "entry": "extensions/bpc.manage/scripts",
       "frozen": false,
@@ -71,7 +71,7 @@
   ],
   "future_modules": [],
   "root": {
-    "version": "0.5.5",
+    "version": "0.6.0",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "verify": [

@@ -62,6 +62,11 @@ WHITELIST = (
     "identity.anchor",
     "interaction.mode",
     "interaction.mix",
+    "governance.mode",
+    "governance.admin_scope",
+    "governance.lead_scope",
+    "governance.worker_scope",
+    "governance.lens_scope",
 )
 
 SCRIPT_PATH = Path(__file__).resolve()
@@ -73,6 +78,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.profile import (
     ProfileValidationError,
+    governance_mode as _shared_governance_mode,
     validate_team_profile as _shared_validate_team_profile,
 )
 from core.storage import (
@@ -642,6 +648,66 @@ def select_role_binding(profile: dict, manifest: dict) -> dict:
     }
 
 
+GOVERNANCE_SCOPES = {
+    "mbe_with_lead": {
+        "admin": (
+            "admin exits the daily hot path and acts only for 4 explicit exceptions: "
+            "cross-company/cross-group boundary conflict; BLOCKED_FOR_HUMAN or "
+            "undecidable exit 2; irreversible high-risk action (formal release, DB "
+            "deletion, public publishing) final escalation; boss offline explicit "
+            "handoff_commander takeover"
+        ),
+        "lead": (
+            "lead owns daily dispatch, independent verification coordination, and "
+            "routine task receipts/closeout in the origin group without routing to admin"
+        ),
+        "worker": (
+            "report routine results and closeout to the lead in the origin group; "
+            "NEVER send private message_bot ledger receipts to admin"
+        ),
+        "lens": (
+            "report routine results and closeout to the lead in the origin group; "
+            "NEVER send private message_bot ledger receipts to admin"
+        ),
+    },
+    "single_admin": {
+        "admin": (
+            "admin is the default commander for daily work: owns routine dispatch, "
+            "verification coordination, and public closeout in the origin group"
+        ),
+        "lead": (
+            "lead not compiled in single_admin: defer daily command to admin and "
+            "report in the origin group"
+        ),
+        "worker": (
+            "report routine results and closeout to the admin commander in the origin "
+            "group; NEVER send private message_bot ledger receipts"
+        ),
+        "lens": (
+            "report routine results and closeout to the admin commander in the origin "
+            "group; NEVER send private message_bot ledger receipts"
+        ),
+    },
+}
+
+
+def resolve_governance_variables(profile: dict) -> dict[str, str]:
+    try:
+        mode = _shared_governance_mode(profile)
+    except ProfileValidationError as exc:
+        raise BpcError(1, str(exc)) from exc
+    if mode not in GOVERNANCE_SCOPES:
+        raise BpcError(1, f"unsupported governance mode: {mode}")
+    scopes = GOVERNANCE_SCOPES[mode]
+    return {
+        "governance.mode": mode,
+        "governance.admin_scope": scopes["admin"],
+        "governance.lead_scope": scopes["lead"],
+        "governance.worker_scope": scopes["worker"],
+        "governance.lens_scope": scopes["lens"],
+    }
+
+
 def build_variables(
     profile: dict,
     manifest: dict,
@@ -674,6 +740,7 @@ def build_variables(
         "identity.anchor": role_entry["identity_anchor"],
         "interaction.mode": interaction["default"],
         "interaction.mix": mix_text,
+        **resolve_governance_variables(profile),
     }
     for name in WHITELIST:
         value = values.get(name)

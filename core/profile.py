@@ -57,6 +57,7 @@ ROLE_ENTRY_FIELDS = (
     "company",
 )
 GOVERNANCE_ROLES = ("admin", "lead", "member")
+GOVERNANCE_MODES = ("mbe_with_lead", "single_admin")
 INTERACTION_MODES = ("x-as-a-service", "collaboration", "facilitating")
 OUTREACH_FIELDS = (
     "briefing_mode",
@@ -546,6 +547,7 @@ def _validate_blackboard_block(
         "primary_group": block["primary_group"],
         "governance": {
             "admin": admin,
+            "mode": "mbe_with_lead" if lead is not None else "single_admin",
             "fallback_commander": "admin",
             "quiet_when_human_away": block["quiet_when_human_away"],
             "terminal_brief_max_chars": brief_max,
@@ -566,6 +568,45 @@ def _is_runtime_profile(profile: Any) -> bool:
         and isinstance(profile.get("lenses"), list)
         and isinstance(profile.get("transport"), dict)
     )
+
+
+def governance_mode(profile: dict) -> str:
+    """Derive the governance mode from lead presence, never a trusted field.
+
+    Raw profiles count the legacy ``lead`` slot and any member with
+    ``governance_role == "lead"`` (deduping the legacy key ``"lead"``).
+    Runtime profiles derive the mode from ``governance.lead`` presence only.
+    """
+    if not isinstance(profile, dict):
+        _fail("team_profile", "must be an object")
+    if _is_runtime_profile(profile):
+        governance = profile.get("governance")
+        lead = governance.get("lead") if isinstance(governance, dict) else None
+        if isinstance(lead, str) and lead.strip():
+            return "mbe_with_lead"
+        return "single_admin"
+    lead_ids: set[str] = set()
+    if "lead" in profile:
+        legacy = profile["lead"]
+        if not isinstance(legacy, dict):
+            _fail("team_profile.lead", "must be an object")
+        role = legacy.get("governance_role")
+        if role is not None and role != "lead":
+            _fail("team_profile.lead.governance_role", "must be 'lead'")
+        lead_ids.add("lead")
+    members = profile.get("members")
+    if isinstance(members, dict):
+        for key, entry in members.items():
+            if not isinstance(entry, dict):
+                continue
+            role = entry.get("governance_role")
+            if key == "lead" and role is not None and role != "lead" and "lead" in profile:
+                _fail("team_profile", "conflicting lead identity declarations")
+            if role == "lead":
+                lead_ids.add(key)
+    if len(lead_ids) > 1:
+        _fail("team_profile", "at most one lead identity is allowed")
+    return "mbe_with_lead" if lead_ids else "single_admin"
 
 
 def validate_team_profile(
@@ -680,6 +721,7 @@ def validate_team_profile(
             )
         return {
             "schema": TEAM_PROFILE_SCHEMA_ID,
+            "governance": {"mode": governance_mode(profile)},
             "company": company,
             **({"organization": profile["organization"]} if "organization" in profile else {}),
             **({"companies": profile.get("companies", [])}),

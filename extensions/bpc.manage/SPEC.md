@@ -1,6 +1,6 @@
 # bpc.manage Spec v1
 
-**Status: Spec v1 / compiler 0.5.0 implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。Schema 标识保持 `bpc.manage/v1`，团队配置保持加法式、向后兼容。0.5.0 在三层常驻指令模型与四节公共角色模板基础上，新增多公司选择、保留节 `rule_id` 内联标记与合并优先级、`strict-layers` 自动默认与标题/路径/孤儿校验、群镜像描述修复（`repair-mirrors`）以及 `on_demand` 安装注册表与 `--prune` 安全清理。
+**Status: Spec v1 / compiler 0.6.0 implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。Schema 标识保持 `bpc.manage/v1`，团队配置保持加法式、向后兼容。0.6.0 新增由 lead 存在性派生的 `governance.mode`（`mbe_with_lead` / `single_admin`）与五个 `governance.*` 注入变量；四套公共角色模板加入模式感知的治理范围规则、公开收尾契约和校准后的主群命令边界规则。
 
 ## 1. 命名与范围
 
@@ -12,7 +12,7 @@
 
 ### 1.1 三层模型
 
-1. **Layer 1（公开角色模板）**：`templates/roles/{admin,lead,lens,worker}.md`，只含通用角色原型行为与源码变量占位符；每套模板仅声明三个保留节 `identity`（锁定）、`core-reflexes`（非锁定）、`hard-prohibitions`（锁定），编译目标约 1000 字符。
+1. **Layer 1（公开角色模板）**：`templates/roles/{admin,lead,lens,worker}.md`，只含通用角色原型行为与源码变量占位符；每套模板仅声明三个保留节 `identity`（锁定）、`core-reflexes`（非锁定）、`hard-prohibitions`（锁定），编译目标为 1600 字符以内（含一个 `org-index` resident 指针时仍不触发 `warn_chars=1600` 告警）。
 2. **Layer 2（清单与编译器）**：每个 bot 的 manifest 绑定角色、包含片段、预算、`on_demand` 指针与部署目标；编译器按固定顺序合并保留节、校验地址/锁定/override/变量/预算、合并带有 `rule_id` 的保留节规则、检测重复规则行；当编译计划存在任何保留节贡献时自动执行 `--strict-layers` 分层扫描（可用 `--strict-layers` / `--no-strict-layers` 强制开启或关闭）。
 3. **Layer 3（本地组织/部署文档）**：公司/组织专属规则、角色档案、流程清单等放在公开仓之外的 `local:` 文档，经 `on_demand` 只读安装到 bot 工作区；常驻文档通过 `resident` 指针引用索引（如 `org-index`），非 `resident` 的层三文档 `resident: false` 仍安装并校验 hash/权限，但不进入编译后的指针节。公开层不得出现公司名、人名、组织术语或私人路径。
 
@@ -27,7 +27,7 @@
    - `companies`：可选非空数组，每项 `{ id, name }`（可选 `description`）；id 必须唯一，且必须包含与活动 `company` 的 id 与 name 完全一致的一项（两级组织模型）。`manifest.company` 可显式选择活动公司或 `companies[]` 中声明的任意公司 id；所选条目的 `id` / `name` 分别注入 `{{company.id}}` / `{{company.name}}`，未指定时活动公司仍是默认值。
    - `members`：可选成员映射（键为 slug），每个成员必须带 `governance_role ∈ {admin, lead, member}`，可选多选 `capabilities` 标签数组（最多 32 个、不可重复，元素匹配 `^(worker|lens):[a-z0-9][a-z0-9_-]{0,47}$`），可选 `company`（必须属于已知公司集合）。成员条目仍包含 `name`、`title`、`identity_anchor`，可选 `interaction_mode` 与 `notes`。使用 `members` 时至少包含 1 个成员；旧的 `admin` / `workers` / `lenses` 字段仍可与 `members` 并存并各自接受校验。
    - 旧形状（无 `members`）：`admin`、`workers`、`lenses` 均必需；`admin` 若带 `governance_role` 必须为 `admin`，`workers`/`lenses` 条目若带 `governance_role` 必须为 `member`。旧形状示例见 `schemas/examples/team_profile.legacy.example.json`。
-   - `lead`：可选单例；缺省时 `team_profile` 本身仍合法，但 `role: "lead"` 的清单在旧形状下失败，除非 `members` 中存在匹配的 `governance_role: "lead"` 成员。
+   - `lead`：可选单例；缺省时 `team_profile` 本身仍合法并派生 `single_admin`，但 `role: "lead"` 的清单在旧形状下失败，除非 `members` 中存在匹配的 `governance_role: "lead"` 成员。存在唯一 lead（旧 `lead` 槽位或 `members[*].governance_role=="lead"`）时派生 `mbe_with_lead`；同一键在旧槽位与成员中重复声明时去重；多个或冲突 lead 声明 fail closed。
    - `outreach`：可选 outreach 投影块，允许键为 `briefing_mode`（1–64 字符字符串）、`chief`（0–200 字符字符串）、`allow_cross_group_reach`（布尔）、`brief_quota_without_boss`（0–1000 整数）、`strict_workorder`（布尔）、`brief_template` / `closing_hint_template` / `closing_nudge_template`（1–4000 字符字符串）；由根入口投影到 `outreach/group_policy.json`。
    - `blackboard`：可选协作运行块（`primary_group`、`quiet_when_human_away`、`terminal_brief_max_chars` 1..150、`lenses` 1..32、`transport` 两个必须为 `false` 的开关），由 `blackboard` 扩展从同一份共享 profile 消费；`lenses` 各项含 `bot`、`scope_globs`、`allowed_patch_globs`、可选 `mode`/`rubric_path`，模式与 glob 约束与共享 Schema 一致。共享 Schema 与 `bpc.manage` 允许仅用编译/outreach 投影的 profile 省略该块；`blackboard` 运行时要求该块存在，并额外校验角色/成员标识唯一、lens bot 引用与 capability 模式一致。
    - 角色条目（含 `members` / `admin` / `lead` / `workers` / `lenses` 任一）允许键：必需 `name`、`title`、`identity_anchor`；可选 `interaction_mode`、`notes`、`governance_role`、`capabilities`、`company`。
@@ -60,7 +60,7 @@
 
 ### 3.1 语法与白名单
 
-变量写成 `{{variable.path}}`（花括号内两侧允许空白）。只允许以下 14 个变量，均为纯文本替换：
+变量写成 `{{variable.path}}`（花括号内两侧允许空白）。只允许以下 19 个变量，均为纯文本替换：
 
 | 变量 | 来源 | 说明 |
 |---|---|---|
@@ -78,19 +78,29 @@
 | `identity.anchor` | 角色条目 `identity_anchor` | Identity Anchor 正文 |
 | `interaction.mode` | 解析后的交互模式默认值 | 见 3.2 |
 | `interaction.mix` | 解析后的三档占比 | 渲染为 `x-as-a-service 80% / collaboration 15% / facilitating 5%`（按实际数值） |
+| `governance.mode` | 由 lead 存在性派生（非信任存储字段） | `mbe_with_lead`（存在唯一 lead）或 `single_admin`（无 lead） |
+| `governance.admin_scope` | 派生治理模式 | `mbe_with_lead`：admin 退出日常热路径，仅在 4 类显式例外介入（跨公司/跨群边界冲突；`BLOCKED_FOR_HUMAN` 或 exit 2 不可判定；正式发布/删库/公开推送等不可逆高风险最终升级；boss 离线时显式 `handoff_commander` 接管）；`single_admin`：admin 是日常工作默认 commander，负责例行分发、验证协调与原群公开收尾 |
+| `governance.lead_scope` | 派生治理模式 | `mbe_with_lead`：lead 负责日常分发、独立验证协调及原群例行任务收尾，不把例行任务转给 admin；`single_admin`：lead 不参与编译，日常指挥交回 admin 并在原群汇报 |
+| `governance.worker_scope` | 派生治理模式 | `mbe_with_lead`：在原群向 lead 汇报例行结果与收尾，绝不经私聊 `message_bot` 向 admin 发送账本回执；`single_admin`：在原群向 admin commander 汇报结果与收尾，绝不经私聊 `message_bot` 发送账本回执 |
+| `governance.lens_scope` | 派生治理模式 | 与 `worker_scope` 相同的汇报与收尾归属约束（按治理模式指向 lead 或 admin，禁止私聊 `message_bot` 账本回执） |
 
 ### 3.2 自动注入规则
 
 - **Identity 自动注入**：角色模板的 `identity` 保留节标记为 `locked: true`，标题固定为 `# Identity`，正文一行使用白名单变量占位符（`You are {{bot.name}} ({{role.title}}, {{role.kind}}) in {{company.name}}. Governance role: {{bot.governance_role}}. Capabilities: {{bot.capabilities}}. {{identity.anchor}}`），不得写死身份值。编译器全片段范围内要求 `identity` 恰好只有一个贡献者且锁定（>1 或未锁定 exit 1）；清单与下层片段不得重写保留节。
 - **交互模式自动注入**：按字段逐级取值，优先级 `manifest.interaction_mode` > 角色条目 `interaction_mode` > Schema 默认值。默认 `default = "x-as-a-service"`；默认占比 `x_as_a_service=80`、`collaboration=15`、`facilitating=5`。解析后的三档占比之和必须为 100，否则 exit 1。`{{interaction.mode}}` 注入默认模式名，`{{interaction.mix}}` 注入渲染后的占比字符串。
+- **治理模式自动注入**：`governance_mode(profile)` 由 lead 存在性派生，绝不信任运行态 profile 中的 `mode` 字段。原始 profile 检查旧 `lead` 槽位或 `members[*].governance_role == "lead"`（旧槽位键 `lead` 与成员键 `lead` 去重；多个或冲突 lead 抛 `ProfileValidationError`）；运行态 profile 检查 `governance.lead` 是否存在。存在唯一 lead 为 `mbe_with_lead`，否则为 `single_admin`。运行时完整校验把派生 `mode` 写入 `governance.mode`；非 blackboard 局部校验也返回 `governance: {mode: ...}` 且不要求 blackboard 块。`governance.*` 五个变量由共享 profile 派生后注入模板，模板不接收外部传入的 scope 值。
 - 替换为**单遍扫描**：变量值写入后不再被当作模板二次展开；来源值中出现 `{{` 或 `}}` 时在校验阶段拒绝，exit 1。
 
-### 3.3 缺失可选角色（如 `lead`）时的行为
+### 3.3 缺失可选角色（如 `lead`）与治理模式
 
-- 旧形状下 `team_profile.lead` 缺失时 `team_profile.json` 仍然合法；`admin`、`workers`、`lenses` 不受影响。
+- 旧形状下 `team_profile.lead` 缺失时 `team_profile.json` 仍然合法并派生 `single_admin`；`admin`、`workers`、`lenses` 不受影响。
 - 编译器**不合成** lead 身份、不回退到 admin 或其他角色；只有 `members` 中存在匹配 `governance_role: "lead"` 的成员时，`role: "lead"` 清单才会经成员回退绑定成功。
 - 任何 `role: "lead"` 的 manifest 无匹配条目时校验失败，exit 1，诊断说明可选角色 lead 未配置或缺少对应成员。
 - 变量白名单不包含任何 `lead.*` 变量；出现此类引用按未知变量处理，fail closed exit 1。
+- `single_admin` 下不编译 `lead` 模板；`admin`/`worker`/`lens` 模板仍注入 `governance.mode=single_admin` 与对应 scope 文案（admin 为默认 commander，其余向 admin 汇报并在原群收尾）。
+- 公开模板中的共享通信/命令边界规则精确文案（四套模板均嵌入，rule id 分别为 `governance.closeout` / `governance.main_chat`）：
+  - `WHEN closing a group-origin task -> DO post final receipt/closeout publicly in the origin group; NEVER close solely via private message_bot.`
+  - `WHEN running heavy builds/tests or writing production code -> DO use background add_task; NEVER mutate code or run long commands (>15s) in main group chat. Short read-only facts (e.g. git status, ls) are allowed.`
 
 ### 3.4 未知变量与 Fail Closed
 
@@ -279,16 +289,16 @@ CLI 入口（在仓库根目录执行，纯 Python 3.12 标准库）：`python3 
 `templates/roles/` 下四套通用脱敏模板：`admin.md`、`lead.md`、`worker.md`、`lens.md`。每套模板只声明三个保留节（第四个 `# On-Demand Pointers` 由编译器生成）：
 
 - `identity`（`locked: true`，`# Identity`）：单行密集身份注入，使用 `{{bot.name}}`、`{{role.title}}`、`{{role.kind}}`、`{{company.name}}`、`{{bot.governance_role}}`、`{{bot.capabilities}}`、`{{identity.anchor}}`。
-- `core-reflexes`（`locked: false`，`# Core Reflexes (WHEN -> DO)`）：5–8 条带 `rule_id` 标记的 `- WHEN ... -> DO ...` 简短角色原型反射，覆盖原生 `add_task` / `collab run` 产物、SHA、退出码 0/1/2、反幻觉/汇报与交互模式；交互模式条固定为 `WHEN routine task -> DO {{interaction.mode}}; mix {{interaction.mix}}; WHEN scope ambiguous -> DO collaboration.`（带 `<role>.mode` 标记），避免把模式写成无条件命令。
+- `core-reflexes`（`locked: false`，`# Core Reflexes (WHEN -> DO)`）：角色原型反射、模式感知治理范围条（`<role>.governance`）、共享公开收尾契约（`governance.closeout`）、共享校准命令边界（`governance.main_chat`）、反幻觉/汇报与交互模式；交互模式条固定为 `WHEN routine task -> DO {{interaction.mode}}; mix {{interaction.mix}}; WHEN scope ambiguous -> DO collaboration.`（带 `<role>.mode` 标记），避免把模式写成无条件命令。主群命令边界的 `>15s` 与“短只读事实（如 `git status`、`ls`）允许”是校准后的行为边界，不依赖运行时计时。
 - `hard-prohibitions`（`locked: true`，`# Hard Prohibitions (NEVER)`）：带 `rule_id` 标记的通用 NEVER 条目（仅经 host `updateBot` 部署、公开仓隐私、锁定/变量/冲突 fail closed、prompt 文本不是安全边界、区分观察与推断）；相同 rule_id 仅允许正文完全一致去重，禁止本地替换。
-- 公开模板 `rule_id` 约定：`shared` 为 `prohibition.deploy` / `prohibition.locks` / `prohibition.prompt-boundary`；`admin` 为 `admin.config` / `admin.change` / `admin.mode`；`lead` 为 `lead.goal` / `lead.dispatch` / `lead.mode`；`worker` 为 `worker.task` / `worker.dispatch` / `worker.mode`；`lens` 为 `lens.review` / `lens.report` / `lens.mode`。
+- 公开模板 `rule_id` 约定：`shared` 为 `prohibition.deploy` / `prohibition.locks` / `prohibition.prompt-boundary` 与 `governance.closeout` / `governance.main_chat`；`admin` 为 `admin.config` / `admin.change` / `admin.governance` / `admin.mode`；`lead` 为 `lead.goal` / `lead.dispatch` / `lead.governance` / `lead.mode`；`worker` 为 `worker.task` / `worker.dispatch` / `worker.governance` / `worker.mode`；`lens` 为 `lens.review` / `lens.report` / `lens.governance` / `lens.mode`。
 
-模板不含私人姓名、公司名、私人路径、退役工具名或真实 bot id；单模板加一个 `org-index` resident 指针的编译结果控制在约 1000 字符以内。`role: "member"` 的模板选择完全由成员 `governance_role` 与 `capabilities` 驱动（见第 2 节绑定表）；若清单未显式包含内置角色模板，编译器自动前置默认模板。
+模板不含私人姓名、公司名、私人路径、退役工具名或真实 bot id；单模板加一个 `org-index` resident 指针的编译结果控制在 1600 字符以内（当前四套模板均不触发 `warn_chars=1600` 告警）。`role: "member"` 的模板选择完全由成员 `governance_role` 与 `capabilities` 驱动（见第 2 节绑定表）；若清单未显式包含内置角色模板，编译器自动前置默认模板。
 
 **迁移说明**：内置模板已移除旧节地址 `identity-anchor`、`hard-red-lines`、`format-and-aesthetic-ruler`，改为保留四节契约（`identity`、`core-reflexes`、`hard-prohibitions` 与编译器生成的 `on-demand-pointers`）。针对旧节的 override 与 `manifest.policy` 不再适用于新模板（保留节存在时声明即 exit 1）。旧式自定义片段仍可用旧节 id 与旧 override/policy 行为，需要覆盖规则时请改用 Layer3 `on_demand` 文档（`resident: false` + resident `org-index`）。
 
 ## 8. 当前范围
 
-- 当前交付规格、Schema（含两级组织模型、多公司选择、成员治理角色/能力标签、旧形状兼容、`on_demand.resident`）、四节角色模板与 `rule_id` 标记、占位符示例、纯标准库编译器 0.5.0 实现（`validate-profile` / `validate` / `build` / `install-on-demand` / `diff` / `check-live` / `apply` / `rollback` / `repair-mirrors`、三态 `--strict-layers` / `--no-strict-layers`、安装注册表与 `--prune`）、离线单测与变异测试；不引入第三方运行时依赖；不改 `outreach` 5 个核心模块与 `blackboard` 现有行为。
+- 当前交付规格、Schema（含两级组织模型、多公司选择、成员治理角色/能力标签、旧形状兼容、`on_demand.resident`）、四节角色模板与 `rule_id` 标记、治理模式与 scope 变量、占位符示例、纯标准库编译器 0.6.0 实现（`validate-profile` / `validate` / `build` / `install-on-demand` / `diff` / `check-live` / `apply` / `rollback` / `repair-mirrors`、三态 `--strict-layers` / `--no-strict-layers`、安装注册表与 `--prune`）、离线单测与变异测试；不引入第三方运行时依赖；不改 `outreach` 5 个核心模块与 `blackboard` 现有行为。
 - `team_profile.json` 到 `outreach/group_policy.json` 与 `blackboard/team_bindings.json` 的投影、以及三端一致性联检，由仓库根入口 `codync-diy sync` / `codync-diy check` 实现；根入口只通过子进程调用扩展脚本，不跨扩展 import。
 - 示例文件中的组织名、机器名、角色名与目标均为占位符；真实部署数据永不进入公开仓库。

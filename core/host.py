@@ -118,7 +118,9 @@ def connect_ro(db_path: Path) -> sqlite3.Connection:
         raise HostError(f"cannot open host database read-only: {error}") from error
 
 
-def load_bot_rows(db_path: Path) -> list[dict]:
+def load_bot_rows(
+    db_path: Path, include_threads: bool = False
+) -> list[dict]:
     connection = connect_ro(db_path)
     try:
         rows = connection.execute("select id, deleted, config from bots").fetchall()
@@ -128,7 +130,9 @@ def load_bot_rows(db_path: Path) -> list[dict]:
         connection.close()
     parsed = []
     for bot_id, deleted, config in rows:
-        if not isinstance(bot_id, str) or bot_id.startswith("thread-"):
+        if not isinstance(bot_id, str):
+            continue
+        if not include_threads and bot_id.startswith("thread-"):
             continue
         malformed = False
         try:
@@ -144,6 +148,86 @@ def load_bot_rows(db_path: Path) -> list[dict]:
                 "id": bot_id,
                 "deleted": bool(deleted),
                 "config": cfg,
+                "malformed": malformed,
+            }
+        )
+    return parsed
+
+
+def load_all_bot_rows(db_path: Path) -> list[dict]:
+    """Return every bot row, including thread-* lanes and group rows."""
+    return load_bot_rows(db_path, include_threads=True)
+
+
+def _parse_created_ms(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed != parsed or parsed in (float("inf"), float("-inf")):
+        return None
+    return parsed
+
+
+def load_window_entries(
+    db_path: Path, since_ms: float, until_ms: float
+) -> list[dict]:
+    """Load entries within [since_ms, until_ms] read-only.
+
+    ``created_at`` is normally epoch milliseconds; numeric strings/floats are
+    tolerated and the range is enforced in Python.  Malformed JSON ``data``
+    rows are kept with ``data=None`` and ``malformed=True``.
+    """
+    connection = connect_ro(db_path)
+    try:
+        rows = connection.execute(
+            "select seq, bot_id, kind, turn, created_at, data "
+            "from entries order by seq"
+        ).fetchall()
+    except sqlite3.Error as error:
+        raise HostError(
+            f"cannot read entries table from host database: {error}"
+        ) from error
+    finally:
+        connection.close()
+    parsed: list[dict] = []
+    for seq, bot_id, kind, turn, created_at, raw_data in rows:
+        created_ms = _parse_created_ms(created_at)
+        if created_ms is None or created_ms < since_ms or created_ms > until_ms:
+            continue
+        malformed = False
+        data: dict | None
+        if raw_data is None or raw_data == "":
+            data = {}
+        else:
+            try:
+                decoded = json.loads(raw_data) if isinstance(raw_data, str) else raw_data
+            except (TypeError, ValueError):
+                decoded = None
+                malformed = True
+            if isinstance(decoded, dict):
+                data = decoded
+            else:
+                data = None
+                malformed = True
+        parsed.append(
+            {
+                "seq": seq,
+                "bot_id": bot_id,
+                "kind": kind,
+                "turn": turn,
+                "created_at": created_ms,
+                "data": data,
                 "malformed": malformed,
             }
         )
@@ -418,6 +502,8 @@ __all__ = [
     "load_token",
     "connect_ro",
     "load_bot_rows",
+    "load_all_bot_rows",
+    "load_window_entries",
     "lookup_bot_cwd",
     "check_db_schema",
     "fetch_bot_config",

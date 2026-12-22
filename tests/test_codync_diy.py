@@ -95,7 +95,7 @@ class SchemaTests(unittest.TestCase):
 
         bpc_manage = data["modules"][2]
         self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
-        self.assertEqual(bpc_manage["version"], "0.5.0")
+        self.assertEqual(bpc_manage["version"], "0.6.0")
         self.assertEqual(bpc_manage["layer"], "L2 instruction compiler")
         self.assertEqual(bpc_manage["entry"], "extensions/bpc.manage/scripts")
         self.assertIs(bpc_manage["frozen"], False)
@@ -112,7 +112,7 @@ class SchemaTests(unittest.TestCase):
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
         root = data["root"]
-        self.assertEqual(root["version"], "0.5.5")
+        self.assertEqual(root["version"], "0.6.0")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertTrue((ROOT / root["entry"]).is_file())
@@ -157,7 +157,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIsInstance(blackboard["requirements"], list)
         self.assertTrue(blackboard["requirements"])
         bpc_manage = data["modules"]["bpc.manage"]
-        self.assertEqual(bpc_manage["version"], "0.5.0")
+        self.assertEqual(bpc_manage["version"], "0.6.0")
         self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
         self.assertNotIn("pinned_tag", bpc_manage)
         self.assertNotIn("pinned_commit", bpc_manage)
@@ -166,7 +166,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("rollback", " ".join(bpc_manage["requirements"]))
         self.assertIn("on_demand", " ".join(bpc_manage["requirements"]))
         root = data["root"]
-        self.assertEqual(root["version"], "0.5.5")
+        self.assertEqual(root["version"], "0.6.0")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertIsInstance(root["requirements"], list)
@@ -926,7 +926,7 @@ class RootCliTests(unittest.TestCase):
     def test_cli_help_version_and_usage_exit_code(self):
         version = self.run_cli(["--version"], direct=True)
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.5.5")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.0")
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
         for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc"):
@@ -1613,7 +1613,7 @@ class RootCliTests(unittest.TestCase):
         self.assertIn("[ok] blackboard-hash:", ok_doctor.stdout)
 
 
-# --- shared core modules (v0.5.5) ------------------------------------------
+# --- shared core modules (v0.6.0) ------------------------------------------
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -2005,6 +2005,7 @@ class SharedCoreTests(unittest.TestCase):
             without_bb, allow_runtime=False, require_blackboard=False
         )
         self.assertNotIn("blackboard", partial)
+        self.assertEqual(partial["governance"], {"mode": "mbe_with_lead"})
         with self.assertRaises(shared.ProfileValidationError):
             shared.validate_team_profile(
                 without_bb, allow_runtime=False, require_blackboard=True
@@ -2038,7 +2039,7 @@ class SharedCoreTests(unittest.TestCase):
 
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["name"], "codync-diy")
-        self.assertEqual(data["project"]["version"], "0.5.5")
+        self.assertEqual(data["project"]["version"], "0.6.0")
         self.assertEqual(data["project"]["requires-python"], ">=3.12")
         self.assertEqual(data["project"]["dependencies"], [])
         self.assertEqual(
@@ -2053,5 +2054,873 @@ class SharedCoreTests(unittest.TestCase):
         from core import projection
         from tools import cli
 
-        self.assertEqual(projection.VERSION, "0.5.5")
-        self.assertEqual(cli.VERSION, "0.5.5")
+        self.assertEqual(projection.VERSION, "0.6.0")
+        self.assertEqual(cli.VERSION, "0.6.0")
+
+
+class GovernanceModeTests(unittest.TestCase):
+    def test_governance_mode_derivation(self):
+        from core import profile as shared
+
+        legacy = json.loads(
+            (ROOT / "schemas" / "examples" / "team_profile.legacy.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(shared.governance_mode(legacy), "mbe_with_lead")
+        self.assertEqual(shared.GOVERNANCE_MODES, ("mbe_with_lead", "single_admin"))
+        no_lead_legacy = json.loads(json.dumps(legacy))
+        del no_lead_legacy["lead"]
+        self.assertEqual(shared.governance_mode(no_lead_legacy), "single_admin")
+
+        members = json.loads(
+            (ROOT / "schemas" / "examples" / "team_profile.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(shared.governance_mode(members), "mbe_with_lead")
+        no_lead_members = json.loads(json.dumps(members))
+        del no_lead_members["members"]["example-lead"]
+        self.assertEqual(shared.governance_mode(no_lead_members), "single_admin")
+
+        runtime = shared.validate_team_profile(members, allow_runtime=False)
+        self.assertEqual(runtime["governance"]["mode"], "mbe_with_lead")
+        self.assertEqual(shared.governance_mode(runtime), "mbe_with_lead")
+        runtime_no_lead = shared.validate_team_profile(
+            no_lead_members, allow_runtime=False
+        )
+        self.assertEqual(runtime_no_lead["governance"]["mode"], "single_admin")
+        self.assertEqual(shared.governance_mode(runtime_no_lead), "single_admin")
+
+        # Runtime governance mode is derived from lead presence, not trusted.
+        forged = json.loads(json.dumps(runtime_no_lead))
+        forged["governance"]["mode"] = "mbe_with_lead"
+        self.assertEqual(shared.governance_mode(forged), "single_admin")
+        forged_lead = json.loads(json.dumps(runtime))
+        forged_lead["governance"].pop("lead", None)
+        self.assertEqual(shared.governance_mode(forged_lead), "single_admin")
+
+        partial_src = json.loads(json.dumps(members))
+        del partial_src["blackboard"]
+        partial = shared.validate_team_profile(
+            partial_src, allow_runtime=False, require_blackboard=False
+        )
+        self.assertEqual(partial["governance"], {"mode": "mbe_with_lead"})
+
+        conflict = json.loads(json.dumps(members))
+        conflict["members"]["other-lead"] = json.loads(
+            json.dumps(conflict["members"]["example-lead"])
+        )
+        with self.assertRaises(shared.ProfileValidationError):
+            shared.governance_mode(conflict)
+        with self.assertRaises(shared.ProfileValidationError):
+            shared.validate_team_profile(conflict, allow_runtime=False)
+
+        legacy_conflict = json.loads(json.dumps(legacy))
+        legacy_conflict["members"] = {
+            "other-lead": {
+                "name": "Example Lead Two",
+                "title": "Team Lead",
+                "identity_anchor": "Coordinate.",
+                "governance_role": "lead",
+            }
+        }
+        with self.assertRaises(shared.ProfileValidationError):
+            shared.governance_mode(legacy_conflict)
+
+        dedupe = json.loads(json.dumps(legacy))
+        dedupe["members"] = {
+            "lead": {
+                "name": "Example Lead",
+                "title": "Team Lead",
+                "identity_anchor": "Coordinate.",
+                "governance_role": "lead",
+            }
+        }
+        self.assertEqual(shared.governance_mode(dedupe), "mbe_with_lead")
+
+
+class SanitizationTests(unittest.TestCase):
+    def test_public_repo_clean_and_decoy_detected(self):
+        from tools import sanitization
+
+        self.assertEqual(sanitization.scan_root(ROOT), [])
+        regex = sanitization.forbidden_regex()
+        new_tokens = [
+            "".join(map(chr, [88, 97, 115, 105])),
+            "".join(map(chr, [88, 105, 32, 72, 97, 110])),
+        ]
+        for token in new_tokens:
+            self.assertTrue(regex.search(token))
+        self.assertIsNone(regex.search("x1han"))
+        with tempfile.TemporaryDirectory(prefix="codync-sanitization-") as td:
+            decoy = Path(td) / "decoy.txt"
+            decoy.write_text(
+                "contact @user and " + new_tokens[0] + "\n", encoding="utf-8"
+            )
+            findings = sanitization.scan_root(td)
+            self.assertTrue(findings)
+            self.assertIn("decoy.txt", findings[0])
+
+
+class AuditIoTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(prefix="codync-audit-")
+        self.addCleanup(td.cleanup)
+        self.base = Path(td.name)
+        self.home = self.base / "home"
+        self.diy = self.home / "diy"
+        self.manifests = self.diy / "manifests"
+        self.manifests.mkdir(parents=True)
+        self.profile_path = self.diy / "team_profile.json"
+        self.db_path = self.home / "codync.db"
+        self.admin_id = "bot-admin-0001"
+        self.lead_id = "bot-lead-0001"
+        self.worker_id = "bot-worker-0001"
+        self.lens_id = "bot-lens-0001"
+        self.group_id = "group-example-0001"
+        self.env = os.environ.copy()
+        self.env["CODYNC_HOME"] = str(self.home)
+        self.env["CODYNC_PORT"] = "1"
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            self.env.pop(key, None)
+
+    def reset(self):
+        if self.home.exists():
+            shutil.rmtree(self.home)
+        self.manifests.mkdir(parents=True)
+
+    def write_profile(
+        self, *, lead=True, blackboard=True, primary_group="group-example-0001"
+    ):
+        members = {
+            "example-admin": {
+                "name": "Example Admin",
+                "title": "Team Administrator",
+                "governance_role": "admin",
+                "capabilities": [],
+                "identity_anchor": "Maintain configuration.",
+            },
+            "example-worker-code": {
+                "name": "Example Worker",
+                "title": "Implementation Worker",
+                "governance_role": "member",
+                "capabilities": ["worker:code"],
+                "identity_anchor": "Execute assigned work.",
+            },
+            "example-lens-verdict": {
+                "name": "Example Lens",
+                "title": "Independent Reviewer",
+                "governance_role": "member",
+                "capabilities": ["lens:verdict_only"],
+                "identity_anchor": "Review claims independently.",
+            },
+        }
+        if lead:
+            members["example-lead"] = {
+                "name": "Example Lead",
+                "title": "Team Lead",
+                "governance_role": "lead",
+                "capabilities": [],
+                "identity_anchor": "Coordinate bounded work.",
+            }
+        data = {
+            "schema": "bpc.manage/v1",
+            "organization": {"id": "example-org", "name": "Example Organization"},
+            "company": {"id": "example-org", "name": "Example Organization"},
+            "members": members,
+        }
+        if blackboard:
+            data["blackboard"] = {
+                "primary_group": primary_group,
+                "quiet_when_human_away": True,
+                "terminal_brief_max_chars": 150,
+                "lenses": {
+                    "example-lens-verdict": {
+                        "bot": "example-lens-verdict",
+                        "scope_globs": ["**"],
+                        "allowed_patch_globs": [],
+                        "mode": "VERDICT_ONLY",
+                    }
+                },
+                "transport": {
+                    "allow_message_bot_for_formal_deliverables": False,
+                    "allow_brief_in_pair_groups": False,
+                },
+            }
+        self.profile_path.write_text(
+            json.dumps(data, indent=2) + "\n", encoding="utf-8"
+        )
+
+    def write_manifests(self, specs=None):
+        if specs is None:
+            specs = [
+                ("admin", self.admin_id),
+                ("lead", self.lead_id),
+                ("worker", self.worker_id),
+                ("lens", self.lens_id),
+            ]
+        for path in self.manifests.glob("*.json"):
+            path.unlink()
+        for role, target in specs:
+            manifest = {
+                "schema": "bpc.manage/v1",
+                "id": f"example-{role}",
+                "company": "example-org",
+                "role": role,
+                "includes": [f"builtin:templates/roles/{role}.md"],
+                "deploy": {"target": target, "via": "updateBot"},
+            }
+            (self.manifests / f"{role}-{target}.json").write_text(
+                json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+            )
+
+    def write_db(
+        self,
+        entries=(),
+        *,
+        extra_bots=(),
+        schema_mode="full",
+    ):
+        import time
+
+        if self.db_path.exists():
+            self.db_path.unlink()
+        connection = sqlite3.connect(str(self.db_path))
+        try:
+            connection.execute(
+                "create table bots (id text primary key, deleted integer default 0, config text)"
+            )
+            connection.execute("create table kv (k text primary key, v text)")
+            if schema_mode != "missing_entries":
+                connection.execute(
+                    "create table entries (seq integer primary key, bot_id text, kind text, "
+                    "turn integer, created_at text, data text)"
+                )
+            bots = [
+                (self.admin_id, 0, {"name": "Example Admin - Ops", "kind": "agent"}),
+                (self.lead_id, 0, {"name": "Example Lead", "kind": "agent"}),
+                (self.worker_id, 0, {"name": "Example Worker", "kind": "agent"}),
+                (self.lens_id, 0, {"name": "Example Lens", "kind": "agent"}),
+                (
+                    self.group_id,
+                    0,
+                    {
+                        "name": "Example Team",
+                        "kind": "group",
+                        "members": [
+                            self.admin_id,
+                            self.lead_id,
+                            self.worker_id,
+                            self.lens_id,
+                        ],
+                    },
+                ),
+            ]
+            bots.extend(extra_bots)
+            for bot_id, deleted, config in bots:
+                raw_config = config if isinstance(config, str) else json.dumps(config)
+                connection.execute(
+                    "insert into bots (id, deleted, config) values (?, ?, ?)",
+                    (bot_id, deleted, raw_config),
+                )
+            now = int(time.time() * 1000)
+            if schema_mode != "missing_entries":
+                for index, spec in enumerate(entries, 1):
+                    if len(spec) == 4:
+                        seq, bot_id, kind, data = spec
+                        created_at = now - 60_000 - index
+                    else:
+                        seq, bot_id, kind, data, created_at = spec
+                    if data is None:
+                        raw_data = None
+                    elif isinstance(data, str):
+                        raw_data = data
+                    else:
+                        raw_data = json.dumps(data)
+                    connection.execute(
+                        "insert into entries (seq, bot_id, kind, turn, created_at, data) "
+                        "values (?, ?, ?, ?, ?, ?)",
+                        (seq, bot_id, kind, seq, str(created_at), raw_data),
+                    )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def run_audit(self, extra=None, profile_path=None, manifests_dir=None):
+        env = dict(self.env)
+        command = [
+            sys.executable,
+            str(ROOT_SCRIPT),
+            "doctor",
+            "--audit-io",
+            "--codync-home",
+            str(self.home),
+            "--profile",
+            str(profile_path or self.profile_path),
+            "--manifests-dir",
+            str(manifests_dir or self.manifests),
+        ]
+        if extra:
+            command.extend(extra)
+        return subprocess.run(
+            command,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
+    def setup_clean(self, entries=(), *, lead=True):
+        self.reset()
+        self.write_profile(lead=lead)
+        specs = [
+            ("admin", self.admin_id),
+            ("worker", self.worker_id),
+            ("lens", self.lens_id),
+        ]
+        if lead:
+            specs.insert(1, ("lead", self.lead_id))
+        self.write_manifests(specs)
+        self.write_db(entries)
+
+    def test_audit_io_clean_run_all_metrics_read_only(self):
+        self.setup_clean(
+            [
+                (1, self.group_id, "agent", {"author": self.lead_id, "text": "working"}),
+                (2, self.group_id, "agent", {"author": self.admin_id, "text": "(pass)"}),
+                (3, self.group_id, "agent", {"author": self.lead_id, "text": "(pass)"}),
+                (4, self.group_id, "agent", {"author": self.lead_id, "text": "done"}),
+                (5, self.group_id, "tool", "{not json"),
+            ]
+        )
+        before_files = sorted(
+            path.relative_to(self.home).as_posix()
+            for path in self.home.rglob("*")
+            if path.is_file()
+        )
+        before_bytes = self.db_path.read_bytes()
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("codync-diy doctor --audit-io (window=24h):", proc.stdout)
+        for name in (
+            "admin_hot_path_ratio",
+            "private_admin_receipts",
+            "main_chat_heavy_exec",
+            "group_task_truncated_without_artifact",
+        ):
+            self.assertIn(f"[ok] {name}:", proc.stdout)
+        self.assertIn("admin_messages=0/2 (0.0%)", proc.stdout)
+        self.assertIn("codync-diy doctor --audit-io: ok (warnings=0)", proc.stdout)
+        after_files = sorted(
+            path.relative_to(self.home).as_posix()
+            for path in self.home.rglob("*")
+            if path.is_file()
+        )
+        self.assertEqual(before_files, after_files)
+        self.assertEqual(before_bytes, self.db_path.read_bytes())
+
+    def test_audit_io_admin_hot_path_warns_each_signal(self):
+        cases = [
+            (
+                "admin_share",
+                [
+                    (seq, self.group_id, "agent", {"author": self.admin_id, "text": "admin"})
+                    for seq in range(1, 5)
+                ]
+                + [
+                    (seq, self.group_id, "agent", {"author": self.lead_id, "text": "lead"})
+                    for seq in range(5, 12)
+                ],
+                "admin_messages=4/11 (36.4%)",
+            ),
+            (
+                "mentions",
+                [
+                    (
+                        1,
+                        self.group_id,
+                        "agent",
+                        {"author": self.lead_id, "text": "ping @Example Admin now"},
+                    ),
+                    (
+                        2,
+                        self.group_id,
+                        "agent",
+                        {"author": self.lead_id, "text": "plain"},
+                    ),
+                    (
+                        3,
+                        self.group_id,
+                        "agent",
+                        {"author": self.worker_id, "text": "@example admin check"},
+                    ),
+                ],
+                "admin_mentions=2/3 (66.7%)",
+            ),
+            (
+                "admin_gt_lead",
+                [
+                    (seq, self.group_id, "agent", {"author": self.admin_id, "text": "a"})
+                    for seq in range(1, 3)
+                ]
+                + [(3, self.group_id, "agent", {"author": self.lead_id, "text": "l"})]
+                + [
+                    (seq, self.group_id, "agent", {"author": self.worker_id, "text": "w"})
+                    for seq in range(4, 14)
+                ],
+                "lead_messages=1",
+            ),
+        ]
+        for label, entries, needle in cases:
+            with self.subTest(signal=label):
+                self.setup_clean(entries)
+                proc = self.run_audit()
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("[WARN] admin_hot_path_ratio:", proc.stdout)
+                self.assertIn(needle, proc.stdout)
+                self.assertIn("warnings=1", proc.stdout)
+
+    def test_audit_io_private_receipt_warns_with_seq(self):
+        self.setup_clean(
+            [
+                (
+                    7,
+                    "thread-lane-1",
+                    "tool",
+                    {
+                        "author": self.lead_id,
+                        "title": "mcp__team__message_bot",
+                        "tool": {"name": "message_bot"},
+                        "input": {
+                            "botId": self.admin_id,
+                            "message": "secret-ledger-message",
+                        },
+                    },
+                ),
+                (
+                    8,
+                    "thread-lane-1",
+                    "tool",
+                    {
+                        "author": self.lead_id,
+                        "title": "mcp__team__message_bot",
+                        "tool": {"name": "message_bot"},
+                        "input": {"botId": self.worker_id, "message": "not admin"},
+                    },
+                ),
+                (
+                    9,
+                    "thread-lane-2",
+                    "tool",
+                    {
+                        "author": self.lead_id,
+                        "title": "mcp__team__message_bot",
+                        "arguments": json.dumps({"bot_id": self.admin_id}),
+                    },
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[WARN] private_admin_receipts: count=2 seqs=7,9", proc.stdout
+        )
+        self.assertNotIn("secret-ledger-message", proc.stdout)
+
+    def test_audit_io_main_chat_heavy_exec_and_write_ops(self):
+        exec_entries = [
+            (
+                seq,
+                self.group_id,
+                "tool",
+                {
+                    "author": self.admin_id,
+                    "toolKind": "execute",
+                    "title": "Bash",
+                    "tool": {"name": "Bash"},
+                    "input": {"command": "ls -la"},
+                },
+            )
+            for seq in range(1, 7)
+        ]
+        self.setup_clean(exec_entries)
+        freq = self.run_audit()
+        self.assertEqual(freq.returncode, 0, freq.stdout + freq.stderr)
+        self.assertIn("[WARN] main_chat_heavy_exec:", freq.stdout)
+        self.assertIn("exec_admin=6", freq.stdout)
+        self.assertIn("write_ops=0", freq.stdout)
+
+        write_entries = [
+            (
+                10,
+                self.group_id,
+                "tool",
+                {
+                    "author": self.lead_id,
+                    "toolKind": "execute",
+                    "title": "Bash",
+                    "tool": {"name": "Bash"},
+                    "input": {"command": "rm -rf build"},
+                },
+            ),
+            (
+                11,
+                self.group_id,
+                "tool",
+                {
+                    "author": self.lens_id,
+                    "title": "Bash",
+                    "tool": {"name": "Bash"},
+                    "input": {"cmd": "echo ok 2>&1"},
+                },
+            ),
+            (
+                12,
+                self.group_id,
+                "tool",
+                {
+                    "author": self.admin_id,
+                    "toolKind": "execute",
+                    "title": "Bash",
+                    "tool": {"name": "Bash"},
+                    "input": {"command": "echo hi > secret-file.txt"},
+                },
+            ),
+            (
+                13,
+                self.group_id,
+                "tool",
+                {
+                    "author": self.worker_id,
+                    "toolKind": "execute",
+                    "input": {"command": "rm -rf ignored"},
+                },
+            ),
+        ]
+        self.reset()
+        self.write_profile()
+        self.write_manifests()
+        self.write_db(write_entries)
+        writes = self.run_audit()
+        self.assertEqual(writes.returncode, 0, writes.stdout + writes.stderr)
+        self.assertIn("[WARN] main_chat_heavy_exec:", writes.stdout)
+        self.assertIn("exec_admin=1", writes.stdout)
+        self.assertIn("exec_lead=1", writes.stdout)
+        self.assertIn("exec_lens=1", writes.stdout)
+        self.assertIn("write_ops=2", writes.stdout)
+        self.assertIn("write_op_seqs=10,12", writes.stdout)
+        self.assertNotIn("secret-file.txt", writes.stdout)
+        self.assertNotIn("rm -rf", writes.stdout)
+
+    def test_audit_io_group_task_truncated_artifact(self):
+        entries = [
+            (
+                21,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": "Finished: task summary",
+                    "groupTask": {"summary": "x" * 200 + "…"},
+                },
+            ),
+            (
+                22,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": "Finished: task summary",
+                    "groupTask": {"summary": "y" * 201},
+                },
+            ),
+            (
+                23,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": "Finished: see artifacts/report.md",
+                    "groupTask": {"summary": "z" * 200 + "..."},
+                },
+            ),
+            (
+                24,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": "Finished: all clear",
+                    "groupTask": {"summary": "short summary"},
+                },
+            ),
+        ]
+        self.setup_clean(entries)
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("[WARN] group_task_truncated_without_artifact:", proc.stdout)
+        self.assertIn("truncated=3", proc.stdout)
+        self.assertIn("truncated_without_artifact=2 seqs=21,22", proc.stdout)
+
+        self.reset()
+        self.write_profile()
+        self.write_manifests()
+        self.write_db([entries[2]])
+        with_artifact = self.run_audit()
+        self.assertEqual(with_artifact.returncode, 0, with_artifact.stdout)
+        self.assertIn("[ok] group_task_truncated_without_artifact:", with_artifact.stdout)
+        self.assertIn("truncated=1", with_artifact.stdout)
+        self.assertIn("truncated_without_artifact=0", with_artifact.stdout)
+
+    def test_audit_io_single_admin_skips_admin_hot_path(self):
+        self.setup_clean(
+            [
+                (1, self.group_id, "agent", {"author": self.admin_id, "text": "hi"}),
+            ],
+            lead=False,
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[skipped] admin_hot_path_ratio: governance.mode=single_admin",
+            proc.stdout,
+        )
+        self.assertIn("codync-diy doctor --audit-io: ok (warnings=0)", proc.stdout)
+
+    def test_audit_io_invalid_hours(self):
+        self.setup_clean()
+        for hours in ("0", "721", "-1"):
+            with self.subTest(hours=hours):
+                proc = self.run_audit(["--hours", hours])
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("invalid --hours", proc.stderr)
+                self.assertNotIn(str(self.home), proc.stdout + proc.stderr)
+
+    def test_audit_io_prerequisite_failures_and_ambiguity(self):
+        # Missing profile.
+        self.reset()
+        self.write_manifests()
+        self.write_db()
+        missing_profile = self.run_audit()
+        self.assertEqual(missing_profile.returncode, 2)
+        self.assertIn("[UNDECIDABLE] profile:", missing_profile.stdout)
+        self.assertNotIn(str(self.home), missing_profile.stdout + missing_profile.stderr)
+
+        # Missing manifests directory.
+        self.reset()
+        self.write_profile()
+        self.write_db()
+        self.manifests.rmdir()
+        missing_manifests = self.run_audit()
+        self.assertEqual(missing_manifests.returncode, 2)
+        self.assertIn("[UNDECIDABLE] manifests:", missing_manifests.stdout)
+
+        # Missing host database.
+        self.reset()
+        self.write_profile()
+        self.write_manifests()
+        missing_db = self.run_audit()
+        self.assertEqual(missing_db.returncode, 2)
+        self.assertIn("[UNDECIDABLE] db-schema:", missing_db.stdout)
+
+        # Malformed schema/table is a FAIL (exit 1).
+        self.reset()
+        self.write_profile()
+        self.write_manifests()
+        self.write_db(schema_mode="missing_entries")
+        bad_schema = self.run_audit()
+        self.assertEqual(bad_schema.returncode, 1)
+        self.assertIn("[FAIL] db-schema:", bad_schema.stdout)
+
+        # Duplicate target with conflicting roles -> UNDECIDABLE role map.
+        self.reset()
+        self.write_profile()
+        self.write_manifests(
+            [("admin", self.admin_id), ("lead", self.lead_id), ("worker", self.admin_id)]
+        )
+        self.write_db()
+        conflict = self.run_audit()
+        self.assertEqual(conflict.returncode, 2)
+        self.assertIn("[UNDECIDABLE] role-map:", conflict.stdout)
+
+        # Multiple admin targets -> UNDECIDABLE.
+        self.reset()
+        self.write_profile()
+        self.write_manifests(
+            [
+                ("admin", self.admin_id),
+                ("admin", "bot-admin-0002"),
+                ("lead", self.lead_id),
+                ("worker", self.worker_id),
+            ]
+        )
+        self.write_db(
+            extra_bots=[
+                (
+                    "bot-admin-0002",
+                    0,
+                    {"name": "Example Admin Two", "kind": "agent"},
+                )
+            ]
+        )
+        multi_admin = self.run_audit()
+        self.assertEqual(multi_admin.returncode, 2)
+        self.assertIn("[UNDECIDABLE] role-map:", multi_admin.stdout)
+
+        # mbe_with_lead missing lead manifest -> UNDECIDABLE.
+        self.reset()
+        self.write_profile()
+        self.write_manifests([("admin", self.admin_id), ("worker", self.worker_id)])
+        self.write_db()
+        missing_lead = self.run_audit()
+        self.assertEqual(missing_lead.returncode, 2)
+        self.assertIn("[UNDECIDABLE] role-map:", missing_lead.stdout)
+
+        # Multiple lead-containing main groups without blackboard -> UNDECIDABLE.
+        self.reset()
+        self.write_profile(blackboard=False)
+        self.write_manifests(
+            [
+                ("admin", self.admin_id),
+                ("lead", self.lead_id),
+                ("worker", self.worker_id),
+            ]
+        )
+        self.write_db(
+            extra_bots=[
+                (
+                    "group-example-0002",
+                    0,
+                    {
+                        "name": "Example Team Two",
+                        "kind": "group",
+                        "members": [self.admin_id, self.lead_id, self.worker_id],
+                    },
+                )
+            ]
+        )
+        ambiguous = self.run_audit()
+        self.assertEqual(ambiguous.returncode, 2)
+        self.assertIn("[UNDECIDABLE] main-group:", ambiguous.stdout)
+
+        # primary_group matching nothing -> UNDECIDABLE.
+        self.reset()
+        self.write_profile(primary_group="missing-group")
+        self.write_manifests()
+        self.write_db()
+        missing_group = self.run_audit()
+        self.assertEqual(missing_group.returncode, 2)
+        self.assertIn("[UNDECIDABLE] main-group:", missing_group.stdout)
+
+    def test_audit_io_output_has_no_private_names_or_paths(self):
+        self.setup_clean(
+            [
+                (
+                    1,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "secret-message-text @Example Admin",
+                    },
+                ),
+                (
+                    2,
+                    self.group_id,
+                    "tool",
+                    {
+                        "author": self.lead_id,
+                        "toolKind": "execute",
+                        "title": "Bash",
+                        "tool": {"name": "Bash"},
+                        "input": {"command": "secret-command-token > secret-file.txt"},
+                    },
+                ),
+                (
+                    3,
+                    "thread-lane-1",
+                    "tool",
+                    {
+                        "author": self.lead_id,
+                        "title": "mcp__team__message_bot",
+                        "tool": {"name": "message_bot"},
+                        "input": {"botId": self.admin_id, "message": "secret-ledger"},
+                    },
+                ),
+                (
+                    4,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.worker_id,
+                        "text": "Finished: secret-finished-text",
+                        "groupTask": {"summary": "short"},
+                    },
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        output = proc.stdout + proc.stderr
+        for forbidden in (
+            "Example Admin",
+            "Example Lead",
+            "Example Worker",
+            "Example Lens",
+            "Example Team",
+            self.admin_id,
+            self.lead_id,
+            self.worker_id,
+            self.lens_id,
+            self.group_id,
+            "thread-lane-1",
+            "secret-message-text",
+            "secret-command-token",
+            "secret-file.txt",
+            "secret-ledger",
+            "secret-finished-text",
+            str(self.home),
+            str(self.db_path),
+        ):
+            self.assertNotIn(forbidden, output)
+
+    def test_audit_host_read_only_uri_and_window_helpers(self):
+        from unittest import mock
+
+        from core import host
+
+        self.reset()
+        now = 1_700_000_000_000
+        self.write_db(
+            [
+                (1, self.group_id, "agent", {"author": self.admin_id, "text": "hi"}, now),
+                (2, self.group_id, "agent", {"author": self.admin_id, "text": "hi"}, str(now)),
+                (3, self.group_id, "agent", {"author": self.admin_id, "text": "hi"}, float(now)),
+                (4, self.group_id, "agent", {"author": self.admin_id, "text": "hi"}, "bad-time"),
+                (5, self.group_id, "tool", "{not json", now),
+            ],
+            extra_bots=[("thread-lane-1", 0, {"name": "Thread Lane"})],
+        )
+        uris = []
+        real_connect = host.sqlite3.connect
+
+        def spy(database, *args, **kwargs):
+            uris.append((database, kwargs.get("uri")))
+            return real_connect(database, *args, **kwargs)
+
+        with mock.patch.object(host.sqlite3, "connect", side_effect=spy):
+            default_rows = {row["id"] for row in host.load_bot_rows(self.db_path)}
+            all_rows = {row["id"] for row in host.load_all_bot_rows(self.db_path)}
+            entries = host.load_window_entries(self.db_path, now - 1000, now + 1000)
+        self.assertNotIn("thread-lane-1", default_rows)
+        self.assertIn("thread-lane-1", all_rows)
+        self.assertEqual(len(entries), 4)
+        malformed = [entry for entry in entries if entry["seq"] == 5][0]
+        self.assertTrue(malformed["malformed"])
+        self.assertIsNone(malformed["data"])
+        self.assertEqual(len(uris), 3)
+        for database, uri in uris:
+            self.assertTrue(uri)
+            self.assertTrue(str(database).startswith("file:"))
+            self.assertIn("mode=ro", str(database))

@@ -23,44 +23,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import base64
-          import os
-          import re
-          import sys
-
-          # The forbidden-token pattern is encoded so this workflow file
-          # itself never contains a literal token; the scan covers the whole
-          # repo including .github and only skips .git and __pycache__.
-          pattern = base64.b64decode(
-              "c0FJdHVybnxkZXZhbXzlhrDnrrHkuInljLp8XGJFdmVcYnxcYklyZW5cYnxcYk9yZW5cYnxcYktzaVxifFxiRmllblxifFxiU2llblxifFxiQm9cYnxcYkFHRU5UU1wubWFuYWdlXGI="
-          ).decode("utf-8")
-          rx = re.compile(pattern)
-          bad = []
-          for root, dirs, files in os.walk("."):
-              dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
-              for name in files:
-                  path = os.path.join(root, name)
-                  try:
-                      data = open(path, "rb").read()
-                  except OSError:
-                      continue
-                  if b"\x00" in data:
-                      continue
-                  try:
-                      text = data.decode("utf-8")
-                  except UnicodeDecodeError:
-                      continue
-                  for lineno, line in enumerate(text.splitlines(), 1):
-                      if rx.search(line):
-                          rel = path.replace(os.sep, "/")
-                          bad.append("%s:%d: %s" % (rel, lineno, line[:160]))
-          if bad:
-              print("\n".join(bad))
-              print("::error::sanitization gate failed: internal names/paths found in public files")
-              sys.exit(1)
-          print("sanitization gate: clean")
-          PY
+          python3 tools/sanitization.py .
 
       - name: Compile Python files
         shell: bash
@@ -188,6 +151,7 @@ jobs:
           required = [
               "core/projection.py",
               "tools/cli.py",
+              "tools/sanitization.py",
               "extensions/__init__.py",
               "schemas/__init__.py",
               "extensions/bpc.manage/scripts/bpc_manage.py",
@@ -237,7 +201,7 @@ jobs:
           cd "$smoke"
           cli="$target/bin/codync-diy"
           version="$("$cli" --version)"
-          test "$version" = "codync-diy 0.5.5"
+          test "$version" = "codync-diy 0.6.0"
           "$cli" init --codync-home "$home"
           test -f "$home/diy/team_profile.json"
           "$cli" run --help >/dev/null

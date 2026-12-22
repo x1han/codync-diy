@@ -75,6 +75,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="diagnose host connectivity, DB schema, projection drift, on-demand docs, and timer state",
     )
     add_common_options(doctor_parser)
+    doctor_parser.add_argument(
+        "--audit-io",
+        action="store_true",
+        help="run the read-only group I/O audit metrics only (no preflight, HTTP, sync, rollback, or timer checks)",
+    )
+    doctor_parser.add_argument(
+        "--hours",
+        type=int,
+        default=24,
+        help="audit window in hours for --audit-io (1-720, default 24)",
+    )
 
     sync_parser = sub.add_parser(
         "sync",

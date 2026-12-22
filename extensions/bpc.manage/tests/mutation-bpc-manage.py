@@ -496,6 +496,19 @@ MUTANTS = [
         config = row["config"]
         if config.get("kind") == "group" or config.get("hidden"):""",
     ),
+    (
+        "governance mode variable value broken",
+        "test_governance_mode_variables_and_role_templates",
+        '        "governance.mode": mode,',
+        '        "governance.mode": "single_admin",',
+    ),
+    (
+        "admin template governance scope variable broken",
+        "test_governance_mode_variables_and_role_templates",
+        "{{governance.admin_scope}}",
+        "{{governance.lead_scope}}",
+        "extensions/bpc.manage/templates/roles/admin.md",
+    ),
 ]
 
 

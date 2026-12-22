@@ -173,6 +173,68 @@ MUTANTS = [
         "        if value is True:",
         "        if False:",
     ),
+    (
+        "governance mode derivation ignores lead presence",
+        "tests",
+        "test_governance_mode_derivation",
+        "core/profile.py",
+        '    return "mbe_with_lead" if lead_ids else "single_admin"',
+        '    return "single_admin"',
+    ),
+    (
+        "audit admin hot-path ratio threshold disabled",
+        "tests",
+        "test_audit_io_admin_hot_path_warns_each_signal",
+        "core/projection.py",
+        "AUDIT_ADMIN_HOT_PATH_SHARE_THRESHOLD = 0.30",
+        "AUDIT_ADMIN_HOT_PATH_SHARE_THRESHOLD = 0.99",
+    ),
+    (
+        "audit private admin receipt warning disabled",
+        "tests",
+        "test_audit_io_private_receipt_warns_with_seq",
+        "core/projection.py",
+        '''    if seqs:
+        return "WARN", f"count={len(seqs)} seqs={_audit_seqs(seqs)}", True''',
+        '''    if False:
+        return "WARN", f"count={len(seqs)} seqs={_audit_seqs(seqs)}", True''',
+    ),
+    (
+        "audit main-chat heavy execute threshold disabled",
+        "tests",
+        "test_audit_io_main_chat_heavy_exec_and_write_ops",
+        "core/projection.py",
+        "AUDIT_MAIN_CHAT_EXEC_WARN_THRESHOLD = 5",
+        "AUDIT_MAIN_CHAT_EXEC_WARN_THRESHOLD = 1000",
+    ),
+    (
+        "audit main-chat write-op detection disabled",
+        "tests",
+        "test_audit_io_main_chat_heavy_exec_and_write_ops",
+        "core/projection.py",
+        "        if _command_is_write_op(command):",
+        "        if False:",
+    ),
+    (
+        "audit truncated group task detection disabled",
+        "tests",
+        "test_audit_io_group_task_truncated_artifact",
+        "core/projection.py",
+        """        is_truncated = (
+            stripped.endswith("…")
+            or stripped.endswith("...")
+            or len(summary) >= AUDIT_TRUNCATED_SUMMARY_CHARS
+        )""",
+        "        is_truncated = False",
+    ),
+    (
+        "sanitization scanner match detection disabled",
+        "tests",
+        "test_public_repo_clean_and_decoy_detected",
+        "tools/sanitization.py",
+        "        if regex.search(line):",
+        "        if False:",
+    ),
 ]
 
 

@@ -38,6 +38,7 @@ CAPABILITY_RE = _SHARED.CAPABILITY_RE
 IDENTITY_ANCHOR_FIELDS = _SHARED.IDENTITY_ANCHOR_FIELDS
 ROLE_ENTRY_FIELDS = _SHARED.ROLE_ENTRY_FIELDS
 GOVERNANCE_ROLES = _SHARED.GOVERNANCE_ROLES
+GOVERNANCE_MODES = _SHARED.GOVERNANCE_MODES
 INTERACTION_MODES = _SHARED.INTERACTION_MODES
 OUTREACH_FIELDS = _SHARED.OUTREACH_FIELDS
 LEAD_ACTIONS = _SHARED.LEAD_ACTIONS
@@ -65,6 +66,10 @@ def validate_team_profile(profile: Any, *, allow_runtime: bool = True) -> dict:
 
 def load_team_profile(path: str | Path | None = None, *, required: bool = True) -> dict | None:
     return _translate(_SHARED.load_team_profile, path, required=required)
+
+
+def governance_mode(profile: dict) -> str:
+    return _translate(_SHARED.governance_mode, profile)
 
 
 def default_commander(profile: dict) -> str:
@@ -102,6 +107,7 @@ __all__ = [
     "EMERGENCY_ADMIN_ACTIONS",
     "validate_team_profile",
     "load_team_profile",
+    "governance_mode",
     "default_commander",
     "validate_identity",
     "role_of",

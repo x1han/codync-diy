@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:codync-diy:schema:team-profile:v1",
   "title": "codync-diy shared team profile",
-  "description": "Single shared organization profile (team_profile.json) consumed by bpc.manage, blackboard, outreach projection, and codync-diy sync/check. Supports the legacy role-slot shape (admin, optional lead, workers, lenses) or the member shape (governance_role plus multi-select capabilities/lens tags). Optional organization and companies[] declare the two-level organization/company structure; single-company users may keep only company. The optional blackboard block configures the collaboration runtime (primary group, lens scopes/direct-patch permissions, quiet terminal brief, transport policy) without introducing a second profile schema; it is optional for bpc.manage/outreach-only profiles, while the blackboard runtime requires it when loading a profile. Real names, handles, and identities live only in private deployment configuration, never in the public repository.",
+  "description": "Single shared organization profile (team_profile.json) consumed by bpc.manage, blackboard, outreach projection, and codync-diy sync/check. Supports the legacy role-slot shape (admin, optional lead, workers, lenses) or the member shape (governance_role plus multi-select capabilities/lens tags). Governance mode is derived from lead presence: a single lead (legacy lead slot or members governance_role=lead) yields mbe_with_lead; no lead yields single_admin; multiple or conflicting leads are rejected. Optional organization and companies[] declare the two-level organization/company structure; single-company users may keep only company. The optional blackboard block configures the collaboration runtime (primary group, lens scopes/direct-patch permissions, quiet terminal brief, transport policy) without introducing a second profile schema; it is optional for bpc.manage/outreach-only profiles, while the blackboard runtime requires it when loading a profile. Real names, handles, and identities live only in private deployment configuration, never in the public repository.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -24,7 +24,7 @@
     },
     "lead": {
       "$ref": "#/$defs/roleEntry",
-      "description": "Optional lead role entry (legacy slot or a member entry with governance_role lead). When absent the profile is still valid, but no lead bot can be compiled and a manifest with role 'lead' fails validation with exit 1."
+      "description": "Optional lead role entry (legacy slot or a member entry with governance_role lead). Lead presence derives governance.mode: a single lead yields mbe_with_lead; no lead yields single_admin; multiple or conflicting leads are rejected. When absent the profile is still valid as single_admin, no lead bot can be compiled, and a manifest with role 'lead' fails validation with exit 1."
     },
     "workers": {
       "type": "object",
