@@ -15,14 +15,19 @@ and records only backups created by the successful run in ``projections.json``.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
 
@@ -34,19 +39,33 @@ from .profile import (
 )
 from .storage import (
     StorageLockTimeout,
+    StoragePathError,
     atomic_exclusive_backup,
     atomic_write_bytes as _shared_atomic_write_bytes,
     file_lock,
+    path_is_within,
+    resolve_path_checked,
 )
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 SYNC_LOCK_TIMEOUT = 30.0
 AUDIT_HOURS_MIN = 1
 AUDIT_HOURS_MAX = 720
 AUDIT_ADMIN_HOT_PATH_SHARE_THRESHOLD = 0.30
 AUDIT_MAIN_CHAT_EXEC_WARN_THRESHOLD = 5
 AUDIT_TRUNCATED_SUMMARY_CHARS = 201
+AUDIT_GROUP_BOT_MSG_BYTES_THRESHOLD = 1800
 AUDIT_SEQ_DISPLAY_LIMIT = 20
+INTAKE_TOOL_NONCE_PREFIXES = (
+    "outreach-brief-",
+    "outreach-deliver-",
+    "outreach-heartbeat-",
+    "outreach-stuck-",
+    "outreach-close-",
+    "reach-",
+    "speak-",
+)
+AUDIT_THREAD_GROUP_PREFIXES = ("thread-", "groupchat-", "thread-room-")
 # Documented heuristic: a path-like token with a slash/backslash and a
 # filename extension (for example artifacts/report.md or C:\tmp\a.log).
 AUDIT_ARTIFACT_PATH_RE = re.compile(
@@ -1337,6 +1356,25 @@ def _audit_active_groups(bot_rows: list[dict]) -> list[dict]:
     return groups
 
 
+def _resolve_active_group_ref(
+    groups: list[dict], ref: str
+) -> tuple[dict | None, str | None]:
+    matches = [
+        group
+        for group in groups
+        if group["id"] == ref
+        or (
+            isinstance(group["config"].get("name"), str)
+            and group["config"]["name"] == ref
+        )
+    ]
+    if len(matches) == 1:
+        return matches[0], None
+    if not matches:
+        return None, "group not found"
+    return None, "group reference not uniquely resolved"
+
+
 def _audit_main_group(
     profile: dict, mode: str, groups: list[dict], lead_id: str | None
 ) -> tuple[dict | None, str | None]:
@@ -1347,18 +1385,10 @@ def _audit_main_group(
         if isinstance(value, str) and value.strip():
             primary = value
     if primary is not None:
-        matches = [
-            group
-            for group in groups
-            if group["id"] == primary
-            or (
-                isinstance(group["config"].get("name"), str)
-                and group["config"]["name"] == primary
-            )
-        ]
-        if len(matches) == 1:
-            return matches[0], None
-        return None, "primary group not uniquely resolved"
+        group, error = _resolve_active_group_ref(groups, primary)
+        if group is not None:
+            return group, None
+        return None, f"primary group {error}"
     if mode == "mbe_with_lead" and lead_id is not None:
         matches = [group for group in groups if lead_id in group["config"]["members"]]
         if len(matches) == 1:
@@ -1563,6 +1593,67 @@ def _audit_metric_group_tasks(
     return ("WARN" if warn else "ok"), detail, warn
 
 
+def _audit_is_thread_lane_group(group: dict) -> bool:
+    group_id = group.get("id")
+    if isinstance(group_id, str) and group_id.startswith(
+        AUDIT_THREAD_GROUP_PREFIXES
+    ):
+        return True
+    config = group.get("config")
+    return isinstance(config, dict) and bool(config.get("threadOf"))
+
+
+def _audit_metric_group_bot_bytes(
+    groups: list[dict], entries: list[dict], role_map: dict[str, str]
+) -> tuple[str, str, bool]:
+    group_ids = {
+        group["id"]
+        for group in groups
+        if not _audit_is_thread_lane_group(group)
+    }
+    count = 0
+    role_counts: dict[str, int] = {}
+    max_bytes = 0
+    seqs: list = []
+    for entry in entries:
+        if entry.get("kind") != "agent":
+            continue
+        if entry.get("bot_id") not in group_ids:
+            continue
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        text = data.get("text")
+        if not isinstance(text, str):
+            continue
+        if text.strip() == "(pass)":
+            continue
+        try:
+            size = len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            continue
+        if size > max_bytes:
+            max_bytes = size
+        if size > AUDIT_GROUP_BOT_MSG_BYTES_THRESHOLD:
+            count += 1
+            author = data.get("author")
+            role = role_map.get(author, "other") if isinstance(author, str) else "other"
+            if not isinstance(role, str):
+                role = "other"
+            role_counts[role] = role_counts.get(role, 0) + 1
+            seqs.append(entry.get("seq"))
+    warn = count > 0
+    roles_text = (
+        ",".join(f"{role}:{role_counts[role]}" for role in sorted(role_counts))
+        or "none"
+    )
+    detail = (
+        f"count={count} roles={roles_text} max_bytes={max_bytes} "
+        f"seqs={_audit_seqs(seqs)}"
+    )
+    return ("WARN" if warn else "ok"), detail, warn
+
+
 def command_doctor_audit_io(
     args, codync_home: Path, profile_path: Path, manifests_dir: Path
 ) -> int:
@@ -1682,6 +1773,12 @@ def command_doctor_audit_io(
     add_metric(
         "group_task_truncated_without_artifact",
         _audit_metric_group_tasks(main_group, entries),
+    )
+    add_metric(
+        "group_bot_msg_over_byte_limit",
+        _audit_metric_group_bot_bytes(
+            groups, entries, context["role_map"]
+        ),
     )
     return finish(warnings)
 
@@ -1961,6 +2058,479 @@ def command_doctor(args) -> int:
     print("codync-diy doctor: ok")
     if untracked:
         print(f"  untracked manifests (run sync): {', '.join(untracked)}")
+    return 0
+
+
+# --- read-only group intake save ---------------------------------------------
+
+
+def _intake_decode_data(raw) -> tuple[dict | None, bool]:
+    if raw is None:
+        return None, True
+    if isinstance(raw, str):
+        if raw == "":
+            return None, True
+        try:
+            decoded = json.loads(raw)
+        except (TypeError, ValueError):
+            return None, True
+    else:
+        decoded = raw
+    if not isinstance(decoded, dict):
+        return None, True
+    return decoded, False
+
+
+def _intake_nonce_is_tool(nonce: str) -> bool:
+    return any(nonce.startswith(prefix) for prefix in INTAKE_TOOL_NONCE_PREFIXES)
+
+
+def _intake_parse_created_ms(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed != parsed or parsed in (float("inf"), float("-inf")):
+        return None
+    return parsed
+
+
+def _intake_entry_from_data(seq, created_at, data: dict) -> dict:
+    nonce = data.get("clientNonce")
+    if nonce is not None and not isinstance(nonce, str):
+        raise CliError(1, "intake: message clientNonce is not a string")
+    if isinstance(nonce, str) and _intake_nonce_is_tool(nonce):
+        raise CliError(2, "intake: message is a tool/non-human post")
+    if data.get("from") == "host":
+        raise CliError(2, "intake: message is from host (refused)")
+    text = data.get("text")
+    if not isinstance(text, str):
+        raise CliError(1, "intake: message text is not a string")
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise CliError(1, "intake: message text is not UTF-8 encodable") from error
+    return {
+        "seq": seq,
+        "created_at": created_at,
+        "text": text,
+        "encoded": encoded,
+    }
+
+
+def _intake_select_entry(connection, group_id: str, seq: int) -> dict:
+    try:
+        row = connection.execute(
+            "select seq, bot_id, kind, created_at, data from entries where seq = ?",
+            (seq,),
+        ).fetchone()
+    except sqlite3.Error as error:
+        raise CliError(
+            2, f"intake: cannot read entries from host database: {error}"
+        ) from error
+    if row is None:
+        raise CliError(2, "intake: message not found")
+    row_seq, bot_id, kind, created_at, raw_data = row
+    if bot_id != group_id:
+        raise CliError(2, "intake: message is not in the resolved group")
+    if kind != "user":
+        raise CliError(2, "intake: message is not a user entry")
+    data, malformed = _intake_decode_data(raw_data)
+    if malformed or data is None:
+        raise CliError(1, "intake: message data is malformed")
+    return _intake_entry_from_data(row_seq, created_at, data)
+
+
+def _intake_is_completed_agent(data: dict) -> bool:
+    if data.get("final") is not True:
+        return False
+    text = data.get("text")
+    if isinstance(text, str) and text.strip() == "(pass)":
+        return False
+    return True
+
+
+def _intake_is_default_human(data: dict) -> bool:
+    nonce = data.get("clientNonce")
+    if nonce is not None:
+        if not isinstance(nonce, str):
+            return False
+        if _intake_nonce_is_tool(nonce):
+            return False
+    if data.get("from") == "host":
+        return False
+    return True
+
+
+def _intake_select_batch(connection, group_id: str) -> list[dict]:
+    try:
+        cursor = connection.execute(
+            "select seq, kind, created_at, data from entries "
+            "where bot_id = ? order by seq",
+            (group_id,),
+        )
+    except sqlite3.Error as error:
+        raise CliError(
+            2, f"intake: cannot read entries from host database: {error}"
+        ) from error
+    candidates: list[tuple] = []
+    try:
+        for row_seq, kind, created_at, raw_data in cursor:
+            if kind == "agent":
+                data, malformed = _intake_decode_data(raw_data)
+                if malformed or data is None:
+                    continue
+                if _intake_is_completed_agent(data):
+                    candidates = []
+                continue
+            if kind != "user":
+                continue
+            data, malformed = _intake_decode_data(raw_data)
+            if malformed or data is None:
+                continue
+            if not _intake_is_default_human(data):
+                continue
+            candidates.append((row_seq, created_at, data))
+    except sqlite3.Error as error:
+        raise CliError(
+            2, f"intake: cannot read entries from host database: {error}"
+        ) from error
+    entries = []
+    for row_seq, created_at, data in candidates:
+        entries.append(_intake_entry_from_data(row_seq, created_at, data))
+    if not entries:
+        raise CliError(2, "intake: no human user message found in resolved group")
+    return entries
+
+
+def _intake_check_directory(path: Path, label: str) -> None:
+    try:
+        info = os.lstat(str(path))
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise CliError(2, f"intake: cannot inspect {label}: {error}") from error
+    if stat.S_ISLNK(info.st_mode):
+        raise CliError(2, f"intake: {label} is a symlink (refused)")
+    if not stat.S_ISDIR(info.st_mode):
+        raise CliError(2, f"intake: {label} is not a directory (refused)")
+
+
+def _intake_prepare_default_inbox(home_real: Path) -> Path:
+    shared = home_real / "shared"
+    inbox = shared / "inbox"
+    _intake_check_directory(shared, "shared directory")
+    _intake_check_directory(inbox, "inbox directory")
+    try:
+        inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as error:
+        raise CliError(
+            2, f"intake: cannot create target directory: {error}"
+        ) from error
+    _intake_check_directory(shared, "shared directory")
+    _intake_check_directory(inbox, "inbox directory")
+    if os.name == "posix":
+        try:
+            os.chmod(str(inbox), 0o700)
+        except OSError as error:
+            raise CliError(
+                2, f"intake: cannot secure inbox directory: {error}"
+            ) from error
+    return inbox
+
+
+def _intake_check_target(target: Path) -> None:
+    try:
+        info = os.lstat(str(target))
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise CliError(2, f"intake: cannot inspect target: {error}") from error
+    if stat.S_ISLNK(info.st_mode):
+        raise CliError(2, "intake: target is a symlink (refused)")
+    if not stat.S_ISREG(info.st_mode):
+        raise CliError(2, "intake: target is not a regular file (refused)")
+
+
+def _intake_compare_existing(target: Path, data: bytes) -> str:
+    try:
+        info = os.lstat(str(target))
+    except OSError as error:
+        raise CliError(
+            2, f"intake: cannot inspect existing target: {error}"
+        ) from error
+    if stat.S_ISLNK(info.st_mode):
+        raise CliError(2, "intake: target is a symlink (refused)")
+    if not stat.S_ISREG(info.st_mode):
+        raise CliError(2, "intake: target is not a regular file (refused)")
+    try:
+        existing = target.read_bytes()
+    except OSError as error:
+        raise CliError(2, f"intake: cannot read existing target: {error}") from error
+    if existing != data:
+        raise CliError(2, "intake: target already exists with different content")
+    if os.name == "posix":
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+            try:
+                os.chmod(str(target), 0o444)
+            except OSError as error:
+                raise CliError(
+                    2, f"intake: cannot make target read-only: {error}"
+                ) from error
+    return "unchanged"
+
+
+def _intake_remove_temp(tmp_name: str) -> None:
+    try:
+        os.unlink(tmp_name)
+        return
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    try:
+        os.chmod(tmp_name, 0o600)
+    except OSError:
+        pass
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+
+
+def _intake_publish_exclusive(target: Path, data: bytes) -> str:
+    try:
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+    except OSError as error:
+        if error.errno == errno.EEXIST:
+            return _intake_compare_existing(target, data)
+        raise CliError(2, f"intake: cannot create target file: {error}") from error
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(str(target), 0o444)
+    except BaseException as error:
+        try:
+            os.chmod(str(target), 0o600)
+        except OSError:
+            pass
+        try:
+            os.unlink(str(target))
+        except OSError:
+            pass
+        if isinstance(error, CliError):
+            raise
+        if isinstance(error, OSError):
+            raise CliError(
+                2, f"intake: cannot write target file: {error}"
+            ) from error
+        raise
+    return "saved"
+
+
+def _intake_publish(target: Path, data: bytes) -> str:
+    parent = target.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise CliError(
+            2, f"intake: cannot create target directory: {error}"
+        ) from error
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=str(parent)
+        )
+    except OSError as error:
+        raise CliError(2, f"intake: cannot create temporary file: {error}") from error
+    published = False
+    status = "saved"
+    try:
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, 0o444)
+        except OSError as error:
+            raise CliError(
+                2, f"intake: cannot write temporary file: {error}"
+            ) from error
+        try:
+            os.link(tmp_name, str(target))
+            published = True
+        except OSError as error:
+            if error.errno == errno.EEXIST:
+                status = _intake_compare_existing(target, data)
+            elif error.errno in (
+                errno.EPERM,
+                errno.EOPNOTSUPP,
+                errno.ENOSYS,
+                errno.EXDEV,
+            ):
+                status = _intake_publish_exclusive(target, data)
+                published = status == "saved"
+            else:
+                raise CliError(2, f"intake: cannot publish file: {error}") from error
+    finally:
+        _intake_remove_temp(tmp_name)
+    if published and os.name != "posix":
+        try:
+            os.chmod(str(target), 0o444)
+        except OSError as error:
+            raise CliError(2, f"intake: cannot set target mode: {error}") from error
+    return status
+
+
+def command_intake_save(args) -> int:
+    codync_home = resolve_codync_home(getattr(args, "codync_home", None))
+    ensure_home_outside_repo(codync_home)
+    db_path = codync_home / "codync.db"
+    try:
+        bot_rows = _host.load_all_bot_rows(db_path)
+    except _host.HostError as error:
+        raise CliError(2, f"intake: {error}") from error
+    groups_all: list[dict] = []
+    for row in bot_rows:
+        if row.get("deleted") or row.get("malformed"):
+            continue
+        if not isinstance(row.get("id"), str):
+            continue
+        config = row.get("config")
+        if not isinstance(config, dict) or config.get("kind") != "group":
+            continue
+        groups_all.append(row)
+    group_arg = getattr(args, "group", None)
+    if group_arg is not None:
+        if not isinstance(group_arg, str) or not group_arg:
+            raise CliError(2, "intake: --group must not be empty")
+        group, group_error = _resolve_active_group_ref(groups_all, group_arg)
+        if group_error is not None:
+            raise CliError(2, f"intake: {group_error}")
+    else:
+        profile_path = (
+            Path(args.profile)
+            if getattr(args, "profile", None)
+            else codync_home / "diy" / "team_profile.json"
+        )
+        try:
+            profile, _profile_sha = load_profile(profile_path)
+        except CliError as error:
+            if (
+                error.code == 1
+                and "team_profile.blackboard" in error.message
+                and "primary_group" in error.message
+            ):
+                raise CliError(2, f"intake: {error.message}") from error
+            raise
+        blackboard = profile.get("blackboard")
+        if not isinstance(blackboard, dict):
+            raise CliError(2, "intake: team profile has no blackboard block")
+        primary = blackboard.get("primary_group")
+        if not isinstance(primary, str) or not primary.strip():
+            raise CliError(2, "intake: team profile has no blackboard.primary_group")
+        active_groups = _audit_active_groups(bot_rows)
+        group, group_error = _resolve_active_group_ref(active_groups, primary)
+        if group_error is not None:
+            raise CliError(2, f"intake: primary {group_error}")
+    try:
+        connection = _host.connect_ro(db_path)
+    except _host.HostError as error:
+        raise CliError(2, f"intake: {error}") from error
+    entries: list[dict] = []
+    try:
+        seq_arg = getattr(args, "seq", None)
+        if seq_arg is not None:
+            entries = [_intake_select_entry(connection, group["id"], seq_arg)]
+        else:
+            entries = _intake_select_batch(connection, group["id"])
+    finally:
+        connection.close()
+    out_arg = getattr(args, "out", None)
+    if out_arg is not None:
+        candidate = Path(os.path.expanduser(str(out_arg)))
+        if not candidate.is_absolute():
+            candidate = Path.cwd() / candidate
+        if candidate.name in ("", ".", ".."):
+            raise CliError(2, "intake: invalid --out path")
+        try:
+            parent = resolve_path_checked(candidate.parent, "output directory")
+        except StoragePathError as error:
+            raise CliError(2, f"intake: {error}") from error
+        target = parent / candidate.name
+    else:
+        first = entries[0]
+        created_ms = _intake_parse_created_ms(first["created_at"])
+        if created_ms is None:
+            raise CliError(1, "intake: message created_at is invalid")
+        try:
+            utc_date = datetime.fromtimestamp(
+                created_ms / 1000.0, tz=timezone.utc
+            ).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError) as error:
+            raise CliError(1, "intake: message created_at is out of range") from error
+        if len(entries) == 1:
+            filename = f"{utc_date}-{first['seq']}.md"
+        else:
+            filename = f"{utc_date}-{first['seq']}-{entries[-1]['seq']}.md"
+        home_real = Path(os.path.realpath(str(codync_home)))
+        inbox = _intake_prepare_default_inbox(home_real)
+        target = inbox / filename
+    if not target.is_absolute():
+        target = Path.cwd() / target
+    if PACKAGE_ROOT is not None and path_is_within(target, PACKAGE_ROOT):
+        raise CliError(2, "intake: refusing to write inside the public repository")
+    if len(entries) == 1:
+        data = entries[0]["encoded"]
+        chars = len(entries[0]["text"])
+    else:
+        parts: list[bytes] = []
+        for entry in entries:
+            seq = entry["seq"]
+            raw = entry["encoded"]
+            parts.append(
+                f"<!-- codync-diy intake seq={seq} bytes={len(raw)} -->\n".encode(
+                    "utf-8"
+                )
+            )
+            parts.append(raw)
+            parts.append(
+                f"\n<!-- /codync-diy intake seq={seq} -->\n".encode("utf-8")
+            )
+        data = b"".join(parts)
+        chars = sum(len(entry["text"]) for entry in entries)
+    _intake_check_target(target)
+    status = _intake_publish(target, data)
+    seq_values = [entry["seq"] for entry in entries]
+    if len(entries) == 1:
+        line = (
+            f"codync-diy intake save: status={status} "
+            f"path={json.dumps(str(target), ensure_ascii=False)} "
+            f"sha256={sha256_bytes(data)} seq={seq_values[0]} "
+            f"chars={chars} bytes={len(data)}"
+        )
+    else:
+        line = (
+            f"codync-diy intake save: status={status} "
+            f"path={json.dumps(str(target), ensure_ascii=False)} "
+            f"sha256={sha256_bytes(data)} "
+            f"seq={seq_values[0]}-{seq_values[-1]} "
+            f"seqs={','.join(str(seq) for seq in seq_values)} "
+            f"entries={len(entries)} chars={chars} bytes={len(data)}"
+        )
+    print(line)
     return 0
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified codync-diy CLI (stdlib only, Python 3.12+).
 
-Verbs: init, doctor, sync, check, status, run, rollback, gc, collab.
+Verbs: init, doctor, sync, check, status, run, rollback, gc, collab, intake.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from core.projection import (  # noqa: E402
     command_doctor,
     command_gc,
     command_init,
+    command_intake_save,
     command_rollback,
     command_run,
     command_status,
@@ -62,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="store_true", help="print version and exit")
     sub = parser.add_subparsers(
         dest="command",
-        metavar="{init,doctor,sync,check,status,run,rollback,gc,collab}",
+        metavar="{init,doctor,sync,check,status,run,rollback,gc,collab,intake}",
     )
 
     init_parser = sub.add_parser(
@@ -190,6 +191,35 @@ def build_parser() -> argparse.ArgumentParser:
         "--codync-home",
         help="Codync home directory (default: CODYNC_HOME or ~/.codync)",
     )
+
+    intake_parser = sub.add_parser(
+        "intake", help="read-only group intake helpers"
+    )
+    intake_sub = intake_parser.add_subparsers(dest="intake_command", required=True)
+    intake_save = intake_sub.add_parser(
+        "save",
+        help="save unanswered human messages after the latest completed agent entry "
+        "from the resolved group to a read-only file (byte-exact single, framed batch)",
+    )
+    intake_save.add_argument(
+        "--group", help="explicit group id or exact group name (default: profile primary_group)"
+    )
+    intake_save.add_argument(
+        "--seq", type=int, help="exact single user entry seq in the resolved group"
+    )
+    intake_save.add_argument(
+        "--out",
+        help="output file path for single or batch (default: "
+        "$CODYNC_HOME/shared/inbox/<utc-date>-<seq>.md or <utc-date>-<first>-<last>.md)",
+    )
+    intake_save.add_argument(
+        "--codync-home",
+        help="Codync home directory (default: CODYNC_HOME or ~/.codync)",
+    )
+    intake_save.add_argument(
+        "--profile",
+        help="team_profile.json path (default: $CODYNC_HOME/diy/team_profile.json)",
+    )
     return parser
 
 
@@ -212,6 +242,7 @@ def main(argv=None) -> int:
         "collab": command_collab,
         "rollback": command_rollback,
         "gc": command_gc,
+        "intake": command_intake_save,
     }
     try:
         return handlers[args.command](args)

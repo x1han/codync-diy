@@ -431,7 +431,20 @@ class ExampleAndTemplateTests(unittest.TestCase):
                 )
                 self.assertNotIn("WHEN mode ->", text)
                 self.assertNotIn("bpc.manage:rule", text)
+                self.assertIn(
+                    "Group msg >500 chars or >1600 UTF-8 bytes: save to file; "
+                    "post <=400-char summary + absolute path + sha256.",
+                    text,
+                )
+                if role == "lead":
+                    self.assertIn(
+                        "WHEN human review >500 chars or >1600 UTF-8 bytes -> "
+                        "DO first codync-diy intake save; post <=400-char summary "
+                        "+ absolute path + sha256.",
+                        text,
+                    )
                 self.assertLessEqual(len(text), 1600)
+                self.assertLessEqual(len(text.encode("utf-8")), 1600)
                 headings = [
                     line for line in text.splitlines() if line.startswith("# ")
                 ]
@@ -490,13 +503,26 @@ class ExampleAndTemplateTests(unittest.TestCase):
             self.assertNotIn("WARNING", proc.stderr)
             text = out.read_text(encoding="utf-8")
             self.assertLessEqual(len(text), 1600)
+            self.assertLessEqual(len(text.encode("utf-8")), 1600)
             for sentence in contracts:
                 self.assertIn(sentence, text)
             self.assertIn(
-                "Short read-only facts (e.g. git status, ls) are allowed.", text
+                "Short read-only facts (e.g. git status, ls) are allowed. "
+                "Group msg >500 chars or >1600 UTF-8 bytes: save to file; "
+                "post <=400-char summary + absolute path + sha256.",
+                text,
             )
+            if role == "lead":
+                self.assertIn(
+                    "WHEN human review >500 chars or >1600 UTF-8 bytes -> "
+                    "DO first codync-diy intake save; post <=400-char summary "
+                    "+ absolute path + sha256.",
+                    text,
+                )
             for term in forbidden:
                 self.assertNotIn(term, text)
+            summary = parse_summary(proc.stdout)
+            self.assertEqual(summary["budget"], "ok")
             return text
 
         lead_profile = compact_profile()
@@ -3759,7 +3785,7 @@ def new_shape_profile():
 class SchemaUpgradeTests(unittest.TestCase):
     def test_member_profile_compiles_and_selects_templates(self):
         cases = [
-            ("admin-one", [], "own profile, locks, budgets.", "admin", "(none)"),
+            ("admin-one", [], "profile/locks/budgets.", "admin", "(none)"),
             ("lead-one", [], "bound tasks with acceptance criteria", "lead", "(none)"),
             ("worker-code", [], "execute and report outcome", "member", "worker:code"),
             ("lens-verdict", [], "external criteria, not proposer framing", "member", "lens:verdict_only"),

@@ -41,7 +41,7 @@
       ]
     },
     "bpc.manage": {
-      "version": "0.6.0",
+      "version": "0.6.1",
       "path": "extensions/bpc.manage",
       "requirements": [
         "Python 3.12 (stdlib only; no third-party runtime dependencies)",
@@ -57,7 +57,7 @@
     }
   },
   "root": {
-    "version": "0.6.0",
+    "version": "0.6.1",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "requirements": [

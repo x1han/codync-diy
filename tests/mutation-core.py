@@ -228,6 +228,156 @@ MUTANTS = [
         "        is_truncated = False",
     ),
     (
+        "audit group bot message byte threshold disabled",
+        "tests",
+        "test_audit_io_group_bot_msg_over_byte_limit",
+        "core/projection.py",
+        "AUDIT_GROUP_BOT_MSG_BYTES_THRESHOLD = 1800",
+        "AUDIT_GROUP_BOT_MSG_BYTES_THRESHOLD = 2000",
+    ),
+    (
+        "intake default non-human filter disabled",
+        "tests",
+        "test_intake_save_default_skips_tool_prefixes_and_malformed",
+        "core/projection.py",
+        """        if _intake_nonce_is_tool(nonce):
+            return False""",
+        """        if False:
+            return False""",
+    ),
+    (
+        "intake explicit tool post fail-closed check disabled",
+        "tests",
+        "test_intake_save_explicit_group_seq_and_failures",
+        "core/projection.py",
+        "    if isinstance(nonce, str) and _intake_nonce_is_tool(nonce):",
+        "    if False:",
+    ),
+    (
+        "intake byte-exact output adds a trailing newline",
+        "tests",
+        "test_intake_save_default_byte_exact_read_only_and_uuid_human",
+        "core/projection.py",
+        """    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError as error:""",
+        """    try:
+        encoded = (text + "\\n").encode("utf-8")
+    except UnicodeEncodeError as error:""",
+    ),
+    (
+        "intake overwrite mismatch refusal disabled",
+        "tests",
+        "test_intake_save_out_path_relative_mode_idempotent_mismatch",
+        "core/projection.py",
+        """    if existing != data:
+        raise CliError(2, "intake: target already exists with different content")""",
+        """    if False:
+        raise CliError(2, "intake: target already exists with different content")""",
+    ),
+    (
+        "intake default host filter disabled",
+        "tests",
+        "test_intake_save_default_batch_after_completed_agent",
+        "core/projection.py",
+        """    if data.get("from") == "host":
+        return False""",
+        """    if False:
+        return False""",
+    ),
+    (
+        "intake explicit host fail-closed check disabled",
+        "tests",
+        "test_intake_save_explicit_group_seq_and_failures",
+        "core/projection.py",
+        """    if data.get("from") == "host":
+        raise CliError(2, "intake: message is from host (refused)")""",
+        """    if False:
+        raise CliError(2, "intake: message is from host (refused)")""",
+    ),
+    (
+        "intake completed-agent reset boundary disabled",
+        "tests",
+        "test_intake_save_default_batch_after_completed_agent",
+        "core/projection.py",
+        """                if _intake_is_completed_agent(data):
+                    candidates = []""",
+        """                if _intake_is_completed_agent(data):
+                    pass""",
+    ),
+    (
+        "intake pass agent treated as completed boundary",
+        "tests",
+        "test_intake_save_default_batch_after_completed_agent",
+        "core/projection.py",
+        """    if isinstance(text, str) and text.strip() == "(pass)":
+        return False""",
+        """    if False:
+        return False""",
+    ),
+    (
+        "intake heartbeat and stuck tool prefix filters disabled",
+        "tests",
+        "test_intake_save_default_batch_after_completed_agent",
+        "core/projection.py",
+        """    "outreach-heartbeat-",
+    "outreach-stuck-",""",
+        """    "outreach-heartbeat-disabled-",
+    "outreach-stuck-disabled-",""",
+    ),
+    (
+        "intake close tool prefix filter disabled",
+        "tests",
+        "test_intake_save_default_batch_after_completed_agent",
+        "core/projection.py",
+        '    "outreach-close-",',
+        '    "outreach-close-disabled-",',
+    ),
+    (
+        "intake default inbox 0700 tightening disabled",
+        "tests",
+        "test_intake_save_default_inbox_modes_and_refusals",
+        "core/projection.py",
+        """    if os.name == "posix":
+        try:
+            os.chmod(str(inbox), 0o700)""",
+        """    if False:
+        try:
+            os.chmod(str(inbox), 0o700)""",
+    ),
+    (
+        "audit thread lane prefix exclusion disabled",
+        "tests",
+        "test_audit_io_group_bot_msg_covers_all_active_groups",
+        "core/projection.py",
+        """    if isinstance(group_id, str) and group_id.startswith(
+        AUDIT_THREAD_GROUP_PREFIXES
+    ):
+        return True""",
+        """    if False:
+        return True""",
+    ),
+    (
+        "audit threadOf lane exclusion disabled",
+        "tests",
+        "test_audit_io_group_bot_msg_covers_all_active_groups",
+        "core/projection.py",
+        '    return isinstance(config, dict) and bool(config.get("threadOf"))',
+        "    return False",
+    ),
+    (
+        "audit group bot metric limited to first active group",
+        "tests",
+        "test_audit_io_group_bot_msg_covers_all_active_groups",
+        "core/projection.py",
+        """    group_ids = {
+        group["id"]
+        for group in groups
+        if not _audit_is_thread_lane_group(group)
+    }""",
+        """    group_ids = {groups[0]["id"]}""",
+    ),
+    (
         "sanitization scanner match detection disabled",
         "tests",
         "test_public_repo_clean_and_decoy_detected",

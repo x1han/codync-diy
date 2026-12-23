@@ -1,6 +1,6 @@
 # bpc.manage Spec v1
 
-**Status: Spec v1 / compiler 0.6.0 implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。Schema 标识保持 `bpc.manage/v1`，团队配置保持加法式、向后兼容。0.6.0 新增由 lead 存在性派生的 `governance.mode`（`mbe_with_lead` / `single_admin`）与五个 `governance.*` 注入变量；四套公共角色模板加入模式感知的治理范围规则、公开收尾契约和校准后的主群命令边界规则。
+**Status: Spec v1 / compiler 0.6.1 implemented.** 本文件是 `bpc.manage` 常驻指令与规则编译器的规范；编译器入口为 `scripts/bpc_manage.py`，离线单测与变异测试位于 `tests/`。Schema 标识保持 `bpc.manage/v1`，团队配置保持加法式、向后兼容。0.6.0 新增由 lead 存在性派生的 `governance.mode`（`mbe_with_lead` / `single_admin`）与五个 `governance.*` 注入变量；四套公共角色模板加入模式感知的治理范围规则、公开收尾契约和校准后的主群命令边界规则（含群消息体量边界精确句子，lead 另有 `lead.intake` 规则）。
 
 ## 1. 命名与范围
 
@@ -100,7 +100,9 @@
 - `single_admin` 下不编译 `lead` 模板；`admin`/`worker`/`lens` 模板仍注入 `governance.mode=single_admin` 与对应 scope 文案（admin 为默认 commander，其余向 admin 汇报并在原群收尾）。
 - 公开模板中的共享通信/命令边界规则精确文案（四套模板均嵌入，rule id 分别为 `governance.closeout` / `governance.main_chat`）：
   - `WHEN closing a group-origin task -> DO post final receipt/closeout publicly in the origin group; NEVER close solely via private message_bot.`
-  - `WHEN running heavy builds/tests or writing production code -> DO use background add_task; NEVER mutate code or run long commands (>15s) in main group chat. Short read-only facts (e.g. git status, ls) are allowed.`
+  - `WHEN running heavy builds/tests or writing production code -> DO use background add_task; NEVER mutate code or run long commands (>15s) in main group chat. Short read-only facts (e.g. git status, ls) are allowed. Group msg >500 chars or >1600 UTF-8 bytes: save to file; post <=400-char summary + absolute path + sha256.`
+  - lead 模板另有 rule id `lead.intake`：`WHEN human review >500 chars or >1600 UTF-8 bytes -> DO first codync-diy intake save; post <=400-char summary + absolute path + sha256.`
+  - 本地 override `governance.main_chat` 时必须包含精确句子 `Group msg >500 chars or >1600 UTF-8 bytes: save to file; post <=400-char summary + absolute path + sha256.`，不得丢弃群消息体量边界契约。
 
 ### 3.4 未知变量与 Fail Closed
 
@@ -289,9 +291,9 @@ CLI 入口（在仓库根目录执行，纯 Python 3.12 标准库）：`python3 
 `templates/roles/` 下四套通用脱敏模板：`admin.md`、`lead.md`、`worker.md`、`lens.md`。每套模板只声明三个保留节（第四个 `# On-Demand Pointers` 由编译器生成）：
 
 - `identity`（`locked: true`，`# Identity`）：单行密集身份注入，使用 `{{bot.name}}`、`{{role.title}}`、`{{role.kind}}`、`{{company.name}}`、`{{bot.governance_role}}`、`{{bot.capabilities}}`、`{{identity.anchor}}`。
-- `core-reflexes`（`locked: false`，`# Core Reflexes (WHEN -> DO)`）：角色原型反射、模式感知治理范围条（`<role>.governance`）、共享公开收尾契约（`governance.closeout`）、共享校准命令边界（`governance.main_chat`）、反幻觉/汇报与交互模式；交互模式条固定为 `WHEN routine task -> DO {{interaction.mode}}; mix {{interaction.mix}}; WHEN scope ambiguous -> DO collaboration.`（带 `<role>.mode` 标记），避免把模式写成无条件命令。主群命令边界的 `>15s` 与“短只读事实（如 `git status`、`ls`）允许”是校准后的行为边界，不依赖运行时计时。
+- `core-reflexes`（`locked: false`，`# Core Reflexes (WHEN -> DO)`）：角色原型反射、模式感知治理范围条（`<role>.governance`）、共享公开收尾契约（`governance.closeout`）、共享校准命令边界（`governance.main_chat`）、反幻觉/汇报与交互模式；交互模式条固定为 `WHEN routine task -> DO {{interaction.mode}}; mix {{interaction.mix}}; WHEN scope ambiguous -> DO collaboration.`（带 `<role>.mode` 标记），避免把模式写成无条件命令。主群命令边界的 `>15s` 与“短只读事实（如 `git status`、`ls`）允许”是校准后的行为边界，不依赖运行时计时；同一规则还包含群消息体量边界精确句子 `Group msg >500 chars or >1600 UTF-8 bytes: save to file; post <=400-char summary + absolute path + sha256.`。lead 模板另有 `lead.intake` 规则行；本地 override `governance.main_chat` 时必须包含该精确句子。
 - `hard-prohibitions`（`locked: true`，`# Hard Prohibitions (NEVER)`）：带 `rule_id` 标记的通用 NEVER 条目（仅经 host `updateBot` 部署、公开仓隐私、锁定/变量/冲突 fail closed、prompt 文本不是安全边界、区分观察与推断）；相同 rule_id 仅允许正文完全一致去重，禁止本地替换。
-- 公开模板 `rule_id` 约定：`shared` 为 `prohibition.deploy` / `prohibition.locks` / `prohibition.prompt-boundary` 与 `governance.closeout` / `governance.main_chat`；`admin` 为 `admin.config` / `admin.change` / `admin.governance` / `admin.mode`；`lead` 为 `lead.goal` / `lead.dispatch` / `lead.governance` / `lead.mode`；`worker` 为 `worker.task` / `worker.dispatch` / `worker.governance` / `worker.mode`；`lens` 为 `lens.review` / `lens.report` / `lens.governance` / `lens.mode`。
+- 公开模板 `rule_id` 约定：`shared` 为 `prohibition.deploy` / `prohibition.locks` / `prohibition.prompt-boundary` 与 `governance.closeout` / `governance.main_chat`；`admin` 为 `admin.config` / `admin.change` / `admin.governance` / `admin.mode`；`lead` 为 `lead.goal` / `lead.dispatch` / `lead.intake` / `lead.governance` / `lead.mode`；`worker` 为 `worker.task` / `worker.dispatch` / `worker.governance` / `worker.mode`；`lens` 为 `lens.review` / `lens.report` / `lens.governance` / `lens.mode`。
 
 模板不含私人姓名、公司名、私人路径、退役工具名或真实 bot id；单模板加一个 `org-index` resident 指针的编译结果控制在 1600 字符以内（当前四套模板均不触发 `warn_chars=1600` 告警）。`role: "member"` 的模板选择完全由成员 `governance_role` 与 `capabilities` 驱动（见第 2 节绑定表）；若清单未显式包含内置角色模板，编译器自动前置默认模板。
 
@@ -299,6 +301,6 @@ CLI 入口（在仓库根目录执行，纯 Python 3.12 标准库）：`python3 
 
 ## 8. 当前范围
 
-- 当前交付规格、Schema（含两级组织模型、多公司选择、成员治理角色/能力标签、旧形状兼容、`on_demand.resident`）、四节角色模板与 `rule_id` 标记、治理模式与 scope 变量、占位符示例、纯标准库编译器 0.6.0 实现（`validate-profile` / `validate` / `build` / `install-on-demand` / `diff` / `check-live` / `apply` / `rollback` / `repair-mirrors`、三态 `--strict-layers` / `--no-strict-layers`、安装注册表与 `--prune`）、离线单测与变异测试；不引入第三方运行时依赖；不改 `outreach` 5 个核心模块与 `blackboard` 现有行为。
+- 当前交付规格、Schema（含两级组织模型、多公司选择、成员治理角色/能力标签、旧形状兼容、`on_demand.resident`）、四节角色模板与 `rule_id` 标记、治理模式与 scope 变量、占位符示例、纯标准库编译器 0.6.1 实现（`validate-profile` / `validate` / `build` / `install-on-demand` / `diff` / `check-live` / `apply` / `rollback` / `repair-mirrors`、三态 `--strict-layers` / `--no-strict-layers`、安装注册表与 `--prune`）、离线单测与变异测试；不引入第三方运行时依赖；不改 `outreach` 5 个核心模块与 `blackboard` 现有行为。
 - `team_profile.json` 到 `outreach/group_policy.json` 与 `blackboard/team_bindings.json` 的投影、以及三端一致性联检，由仓库根入口 `codync-diy sync` / `codync-diy check` 实现；根入口只通过子进程调用扩展脚本，不跨扩展 import。
 - 示例文件中的组织名、机器名、角色名与目标均为占位符；真实部署数据永不进入公开仓库。

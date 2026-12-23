@@ -95,7 +95,7 @@ class SchemaTests(unittest.TestCase):
 
         bpc_manage = data["modules"][2]
         self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
-        self.assertEqual(bpc_manage["version"], "0.6.0")
+        self.assertEqual(bpc_manage["version"], "0.6.1")
         self.assertEqual(bpc_manage["layer"], "L2 instruction compiler")
         self.assertEqual(bpc_manage["entry"], "extensions/bpc.manage/scripts")
         self.assertIs(bpc_manage["frozen"], False)
@@ -112,7 +112,7 @@ class SchemaTests(unittest.TestCase):
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
         root = data["root"]
-        self.assertEqual(root["version"], "0.6.0")
+        self.assertEqual(root["version"], "0.6.1")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertTrue((ROOT / root["entry"]).is_file())
@@ -157,7 +157,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIsInstance(blackboard["requirements"], list)
         self.assertTrue(blackboard["requirements"])
         bpc_manage = data["modules"]["bpc.manage"]
-        self.assertEqual(bpc_manage["version"], "0.6.0")
+        self.assertEqual(bpc_manage["version"], "0.6.1")
         self.assertEqual(bpc_manage["path"], "extensions/bpc.manage")
         self.assertNotIn("pinned_tag", bpc_manage)
         self.assertNotIn("pinned_commit", bpc_manage)
@@ -166,7 +166,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("rollback", " ".join(bpc_manage["requirements"]))
         self.assertIn("on_demand", " ".join(bpc_manage["requirements"]))
         root = data["root"]
-        self.assertEqual(root["version"], "0.6.0")
+        self.assertEqual(root["version"], "0.6.1")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertIsInstance(root["requirements"], list)
@@ -926,10 +926,10 @@ class RootCliTests(unittest.TestCase):
     def test_cli_help_version_and_usage_exit_code(self):
         version = self.run_cli(["--version"], direct=True)
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.0")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.1")
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
-        for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc"):
+        for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc", "collab", "intake"):
             self.assertIn(verb, help_proc.stdout)
         bad = self.run_cli(["unknown-command"])
         self.assertEqual(bad.returncode, 2)
@@ -1613,7 +1613,7 @@ class RootCliTests(unittest.TestCase):
         self.assertIn("[ok] blackboard-hash:", ok_doctor.stdout)
 
 
-# --- shared core modules (v0.6.0) ------------------------------------------
+# --- shared core modules (v0.6.1) ------------------------------------------
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -2039,7 +2039,7 @@ class SharedCoreTests(unittest.TestCase):
 
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["name"], "codync-diy")
-        self.assertEqual(data["project"]["version"], "0.6.0")
+        self.assertEqual(data["project"]["version"], "0.6.1")
         self.assertEqual(data["project"]["requires-python"], ">=3.12")
         self.assertEqual(data["project"]["dependencies"], [])
         self.assertEqual(
@@ -2054,8 +2054,8 @@ class SharedCoreTests(unittest.TestCase):
         from core import projection
         from tools import cli
 
-        self.assertEqual(projection.VERSION, "0.6.0")
-        self.assertEqual(cli.VERSION, "0.6.0")
+        self.assertEqual(projection.VERSION, "0.6.1")
+        self.assertEqual(cli.VERSION, "0.6.1")
 
 
 class GovernanceModeTests(unittest.TestCase):
@@ -2371,7 +2371,7 @@ class AuditIoTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def setup_clean(self, entries=(), *, lead=True):
+    def setup_clean(self, entries=(), *, lead=True, extra_bots=()):
         self.reset()
         self.write_profile(lead=lead)
         specs = [
@@ -2382,7 +2382,7 @@ class AuditIoTests(unittest.TestCase):
         if lead:
             specs.insert(1, ("lead", self.lead_id))
         self.write_manifests(specs)
-        self.write_db(entries)
+        self.write_db(entries, extra_bots=extra_bots)
 
     def test_audit_io_clean_run_all_metrics_read_only(self):
         self.setup_clean(
@@ -2408,6 +2408,7 @@ class AuditIoTests(unittest.TestCase):
             "private_admin_receipts",
             "main_chat_heavy_exec",
             "group_task_truncated_without_artifact",
+            "group_bot_msg_over_byte_limit",
         ):
             self.assertIn(f"[ok] {name}:", proc.stdout)
         self.assertIn("admin_messages=0/2 (0.0%)", proc.stdout)
@@ -2673,6 +2674,196 @@ class AuditIoTests(unittest.TestCase):
         self.assertIn("truncated=1", with_artifact.stdout)
         self.assertIn("truncated_without_artifact=0", with_artifact.stdout)
 
+    def test_audit_io_group_bot_msg_over_byte_limit(self):
+        self.setup_clean(
+            [
+                (
+                    31,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "text": "a" * 1800},
+                ),
+                (
+                    32,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.worker_id,
+                        "text": " " * 1900 + "(pass)",
+                    },
+                ),
+            ]
+        )
+        clean = self.run_audit()
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        self.assertIn("[ok] group_bot_msg_over_byte_limit:", clean.stdout)
+        self.assertIn(
+            "[ok] group_bot_msg_over_byte_limit: count=0 roles=none "
+            "max_bytes=1800 seqs=none",
+            clean.stdout,
+        )
+        self.assertIn("warnings=0", clean.stdout)
+
+        self.setup_clean(
+            [
+                (
+                    33,
+                    self.group_id,
+                    "agent",
+                    {"author": "bot-unmapped-0001", "text": "a" * 1801},
+                ),
+                (
+                    34,
+                    self.group_id,
+                    "agent",
+                    {"text": "b" * 1900},
+                ),
+            ]
+        )
+        warn = self.run_audit()
+        self.assertEqual(warn.returncode, 0, warn.stdout + warn.stderr)
+        self.assertIn("[WARN] group_bot_msg_over_byte_limit:", warn.stdout)
+        self.assertIn(
+            "[WARN] group_bot_msg_over_byte_limit: count=2 roles=other:2 "
+            "max_bytes=1900 seqs=33,34",
+            warn.stdout,
+        )
+        self.assertIn("warnings=1", warn.stdout)
+
+    def test_audit_io_group_bot_msg_covers_all_active_groups(self):
+        secret_text = "secret-second-group-text-" + "z" * 1900
+        expected_max = len(secret_text.encode("utf-8"))
+        self.setup_clean(
+            [
+                (
+                    31,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "text": "a" * 1801},
+                ),
+                (
+                    40,
+                    "group-secret-second-0001",
+                    "agent",
+                    {"author": "bot-secret-author-9f3a", "text": secret_text},
+                ),
+                (
+                    41,
+                    "thread-room-lane-0001",
+                    "agent",
+                    {"author": self.worker_id, "text": "t" * 2000},
+                ),
+                (
+                    42,
+                    "groupchat-lane-0001",
+                    "agent",
+                    {"author": self.worker_id, "text": "g" * 2000},
+                ),
+                (
+                    43,
+                    "thread-prefix-lane-0001",
+                    "agent",
+                    {"author": self.worker_id, "text": "p" * 2000},
+                ),
+                (
+                    44,
+                    "threadof-lane-0001",
+                    "agent",
+                    {"author": self.worker_id, "text": "o" * 2000},
+                ),
+                (
+                    45,
+                    "group-two-members-0001",
+                    "agent",
+                    {"author": self.worker_id, "text": "m" * 2200},
+                ),
+            ],
+            extra_bots=[
+                (
+                    "group-secret-second-0001",
+                    0,
+                    {
+                        "name": "Secret Second Team",
+                        "kind": "group",
+                        "members": [self.admin_id, self.lead_id, self.worker_id],
+                    },
+                ),
+                (
+                    "thread-room-lane-0001",
+                    0,
+                    {
+                        "name": "Thread Room",
+                        "kind": "group",
+                        "members": [self.admin_id, self.lead_id, self.worker_id],
+                    },
+                ),
+                (
+                    "groupchat-lane-0001",
+                    0,
+                    {
+                        "name": "Groupchat Lane",
+                        "kind": "group",
+                        "members": [self.admin_id, self.lead_id, self.worker_id],
+                    },
+                ),
+                (
+                    "thread-prefix-lane-0001",
+                    0,
+                    {
+                        "name": "Thread Prefix",
+                        "kind": "group",
+                        "members": [self.admin_id, self.lead_id, self.worker_id],
+                    },
+                ),
+                (
+                    "threadof-lane-0001",
+                    0,
+                    {
+                        "name": "ThreadOf Lane",
+                        "kind": "group",
+                        "threadOf": "bot-parent-0001",
+                        "members": [self.admin_id, self.lead_id, self.worker_id],
+                    },
+                ),
+                (
+                    "group-two-members-0001",
+                    0,
+                    {
+                        "name": "Two Member Team",
+                        "kind": "group",
+                        "members": [self.admin_id, self.lead_id],
+                    },
+                ),
+            ],
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[WARN] group_bot_msg_over_byte_limit: count=2 "
+            f"roles=other:1,worker:1 max_bytes={expected_max} seqs=31,40",
+            proc.stdout,
+        )
+        self.assertIn("warnings=1", proc.stdout)
+        output = proc.stdout + proc.stderr
+        for forbidden in (
+            "Secret Second Team",
+            "group-secret-second-0001",
+            "bot-secret-author-9f3a",
+            "secret-second-group-text",
+            "Thread Room",
+            "Groupchat Lane",
+            "Thread Prefix",
+            "ThreadOf Lane",
+            "Two Member Team",
+            "thread-room-lane-0001",
+            "groupchat-lane-0001",
+            "thread-prefix-lane-0001",
+            "threadof-lane-0001",
+            "group-two-members-0001",
+            str(self.home),
+        ):
+            self.assertNotIn(forbidden, output)
+
     def test_audit_io_single_admin_skips_admin_hot_path(self):
         self.setup_clean(
             [
@@ -2858,6 +3049,23 @@ class AuditIoTests(unittest.TestCase):
                         "groupTask": {"summary": "short"},
                     },
                 ),
+                (
+                    5,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": "bot-unmapped-privacy-0001",
+                        "text": "secret-overlong-text-" + "z" * 1900,
+                    },
+                ),
+                (
+                    6,
+                    self.group_id,
+                    "agent",
+                    {
+                        "text": "secret-unknown-author-" + "q" * 1900,
+                    },
+                ),
             ]
         )
         proc = self.run_audit()
@@ -2880,6 +3088,9 @@ class AuditIoTests(unittest.TestCase):
             "secret-file.txt",
             "secret-ledger",
             "secret-finished-text",
+            "secret-overlong-text",
+            "secret-unknown-author",
+            "bot-unmapped-privacy-0001",
             str(self.home),
             str(self.db_path),
         ):
@@ -2924,3 +3135,1046 @@ class AuditIoTests(unittest.TestCase):
             self.assertTrue(uri)
             self.assertTrue(str(database).startswith("file:"))
             self.assertIn("mode=ro", str(database))
+
+
+class IntakeSaveTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+
+        self._td = tempfile.TemporaryDirectory(prefix="codync-intake-")
+        self.base = Path(self._td.name)
+        self.addCleanup(self._cleanup)
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.db_path = self.home / "codync.db"
+        self.profile_path = self.home / "diy" / "team_profile.json"
+        self.profile_path.parent.mkdir(parents=True)
+        self.admin_id = "bot-admin-0001"
+        self.lead_id = "bot-lead-0001"
+        self.worker_id = "bot-worker-0001"
+        self.lens_id = "bot-lens-0001"
+        self.group_id = "group-example-0001"
+        self.other_group_id = "group-other-0001"
+        self.small_group_id = "group-small-0001"
+        self.uuid_nonce = "123e4567-e89b-12d3-a456-426614174000"
+        self.created_ms = int(
+            datetime(2026, 1, 2, 0, 30, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        self.write_profile()
+        self.write_db()
+
+    def _cleanup(self):
+        if self.base.exists():
+            for current, dirs, files in os.walk(self.base, topdown=False):
+                for name in files:
+                    try:
+                        os.chmod(Path(current) / name, 0o666)
+                    except OSError:
+                        pass
+                for name in dirs:
+                    try:
+                        os.chmod(Path(current) / name, 0o700)
+                    except OSError:
+                        pass
+        self._td.cleanup()
+
+    def write_profile(self, *, blackboard=True, primary_group=None):
+        data = json.loads(
+            (ROOT / "schemas" / "examples" / "team_profile.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        if blackboard:
+            data["blackboard"]["primary_group"] = (
+                self.group_id if primary_group is None else primary_group
+            )
+        else:
+            data.pop("blackboard", None)
+        self.profile_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    def write_db(self, entries=(), *, extra_bots=(), deleted=()):
+        if self.db_path.exists():
+            self.db_path.unlink()
+        connection = sqlite3.connect(str(self.db_path))
+        try:
+            connection.execute(
+                "create table bots (id text primary key, deleted integer default 0, config text)"
+            )
+            connection.execute(
+                "create table entries (seq integer primary key, bot_id text, kind text, "
+                "turn integer, created_at text, data text)"
+            )
+            connection.execute("create table kv (k text primary key, v text)")
+            bots = [
+                (self.admin_id, 0, {"name": "Example Admin", "kind": "agent"}),
+                (self.lead_id, 0, {"name": "Example Lead", "kind": "agent"}),
+                (self.worker_id, 0, {"name": "Example Worker", "kind": "agent"}),
+                (self.lens_id, 0, {"name": "Example Lens", "kind": "agent"}),
+                (
+                    self.group_id,
+                    0,
+                    {
+                        "name": "Example Team",
+                        "kind": "group",
+                        "members": [
+                            self.admin_id,
+                            self.lead_id,
+                            self.worker_id,
+                            self.lens_id,
+                        ],
+                    },
+                ),
+            ]
+            bots.extend(extra_bots)
+            for bot_id, bot_deleted, config in bots:
+                if bot_id in deleted:
+                    bot_deleted = 1
+                raw_config = config if isinstance(config, str) else json.dumps(config)
+                connection.execute(
+                    "insert into bots (id, deleted, config) values (?, ?, ?)",
+                    (bot_id, bot_deleted, raw_config),
+                )
+            for spec in entries:
+                if len(spec) == 4:
+                    seq, bot_id, kind, data = spec
+                    created_at = self.created_ms
+                else:
+                    seq, bot_id, kind, data, created_at = spec
+                if data is None:
+                    raw_data = None
+                elif isinstance(data, str):
+                    raw_data = data
+                else:
+                    raw_data = json.dumps(data)
+                connection.execute(
+                    "insert into entries (seq, bot_id, kind, turn, created_at, data) "
+                    "values (?, ?, ?, ?, ?, ?)",
+                    (seq, bot_id, kind, seq, created_at, raw_data),
+                )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def run_intake(self, extra, *, cwd=None, home=None):
+        active_home = self.home if home is None else home
+        env = os.environ.copy()
+        env["CODYNC_HOME"] = str(active_home)
+        env["CODYNC_PORT"] = "1"
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            env.pop(key, None)
+        command = [
+            sys.executable,
+            str(ROOT_SCRIPT),
+            "intake",
+            "save",
+            "--codync-home",
+            str(active_home),
+        ] + list(extra)
+        return subprocess.run(
+            command,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            cwd=str(cwd) if cwd else None,
+        )
+
+    def expected_line(self, status, path, text, seq):
+        raw = text.encode("utf-8")
+        return (
+            f"codync-diy intake save: status={status} "
+            f"path={json.dumps(str(path), ensure_ascii=False)} "
+            f"sha256={hashlib.sha256(raw).hexdigest()} "
+            f"seq={seq} chars={len(text)} bytes={len(raw)}"
+        )
+
+    def framed_record(self, seq, text):
+        raw = text.encode("utf-8")
+        return (
+            f"<!-- codync-diy intake seq={seq} bytes={len(raw)} -->\n".encode("utf-8")
+            + raw
+            + f"\n<!-- /codync-diy intake seq={seq} -->\n".encode("utf-8")
+        )
+
+    def expected_batch_line(self, status, path, data, seqs, chars):
+        return (
+            f"codync-diy intake save: status={status} "
+            f"path={json.dumps(str(path), ensure_ascii=False)} "
+            f"sha256={hashlib.sha256(data).hexdigest()} "
+            f"seq={seqs[0]}-{seqs[-1]} "
+            f"seqs={','.join(str(seq) for seq in seqs)} "
+            f"entries={len(seqs)} chars={chars} bytes={len(data)}"
+        )
+
+    def test_intake_save_default_byte_exact_read_only_and_uuid_human(self):
+        text = "Human review π\r\nsecond line\n"
+        self.write_db(
+            [
+                (
+                    10,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-brief-1", "text": "tool 1"},
+                ),
+                (
+                    11,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "reach-1", "text": "tool 2"},
+                ),
+                (
+                    12,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "speak-1", "text": "tool 3"},
+                ),
+                (
+                    13,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-deliver-1", "text": "tool 4"},
+                ),
+                (14, self.group_id, "user", "{not json"),
+                (15, self.group_id, "user", "[]"),
+                (
+                    16,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": 123, "text": "non-string nonce"},
+                ),
+                (
+                    17,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": self.uuid_nonce, "text": text},
+                ),
+                (
+                    18,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "text": "agent entry"},
+                ),
+            ]
+        )
+        before_bytes = self.db_path.read_bytes()
+        before_stat = self.db_path.stat()
+        proc = self.run_intake([])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        expected_path = (
+            Path(os.path.realpath(str(self.home)))
+            / "shared"
+            / "inbox"
+            / "2026-01-02-17.md"
+        )
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(
+            lines[0], self.expected_line("saved", expected_path, text, 17)
+        )
+        self.assertEqual(expected_path.read_bytes(), text.encode("utf-8"))
+        self.assertFalse(expected_path.read_bytes().endswith(b"\n\n"))
+        if os.name == "posix":
+            self.assertEqual(
+                stat.S_IMODE(expected_path.stat().st_mode), 0o444
+            )
+        self.assertEqual(list(expected_path.parent.iterdir()), [expected_path])
+        self.assertEqual(self.db_path.read_bytes(), before_bytes)
+        self.assertEqual(self.db_path.stat().st_mtime_ns, before_stat.st_mtime_ns)
+
+    def test_intake_save_default_skips_tool_prefixes_and_malformed(self):
+        self.write_db(
+            [
+                (
+                    5,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": self.uuid_nonce, "text": "human uuid"},
+                ),
+                (
+                    6,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "speak-3", "text": "newer tool"},
+                ),
+                (7, self.group_id, "user", "{not json"),
+                (8, self.group_id, "user", "[]"),
+                (
+                    9,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": 123, "text": "non-string nonce"},
+                ),
+            ]
+        )
+        out = self.base / "default-tool-skip.md"
+        proc = self.run_intake(["--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(out.read_bytes(), b"human uuid")
+        self.assertIn("seq=5", proc.stdout)
+        self.assertEqual(
+            self.run_intake(["--out", str(out)]).returncode, 0
+        )
+
+    def test_intake_save_default_batch_after_completed_agent(self):
+        text_one = "first human\r\nline\n"
+        text_probe = "probe human"
+        text_live = "live-smoke human"
+        second_created = self.created_ms + 24 * 3600 * 1000
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": "already answered"}),
+                (
+                    2,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-brief-1", "text": "tool brief"},
+                ),
+                (
+                    3,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "reach-1", "text": "tool reach"},
+                ),
+                (
+                    4,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "speak-1", "text": "tool speak"},
+                ),
+                (
+                    5,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-deliver-1", "text": "tool deliver"},
+                ),
+                (
+                    6,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": False, "text": "not final"},
+                ),
+                (
+                    7,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "text": "partial progress"},
+                ),
+                (
+                    8,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "completed"},
+                ),
+                (
+                    9,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": self.uuid_nonce, "text": text_one},
+                ),
+                (
+                    10,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-heartbeat-1", "text": "heartbeat"},
+                ),
+                (
+                    11,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-stuck-1", "text": "stuck"},
+                ),
+                (
+                    12,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-close-1", "text": "close"},
+                ),
+                (13, self.group_id, "user", {"from": "host", "text": "host row"}),
+                (14, self.group_id, "user", "{bad json"),
+                (15, self.group_id, "user", "[]"),
+                (16, self.group_id, "user", {"clientNonce": 123, "text": "bad nonce"}),
+                (
+                    17,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": False, "text": "not final"},
+                ),
+                (
+                    18,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": " (pass) "},
+                ),
+                (
+                    19,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "probe-1", "text": text_probe},
+                    second_created,
+                ),
+                (
+                    20,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "live-smoke-1", "text": text_live},
+                ),
+                (
+                    21,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "probe-2", "from": "host", "text": "host probe"},
+                ),
+            ]
+        )
+        before_bytes = self.db_path.read_bytes()
+        before_stat = self.db_path.stat()
+        expected_entries = [
+            (9, text_one),
+            (19, text_probe),
+            (20, text_live),
+        ]
+        expected_data = b"".join(
+            self.framed_record(seq, text) for seq, text in expected_entries
+        )
+        expected_chars = sum(len(text) for _, text in expected_entries)
+        expected_path = (
+            Path(os.path.realpath(str(self.home)))
+            / "shared"
+            / "inbox"
+            / "2026-01-02-9-20.md"
+        )
+        proc = self.run_intake([])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                self.expected_batch_line(
+                    "saved", expected_path, expected_data, [9, 19, 20], expected_chars
+                )
+            ],
+        )
+        self.assertEqual(expected_path.read_bytes(), expected_data)
+        self.assertIn(b"seq=9 bytes=", expected_data)
+        self.assertIn(b"seq=19 bytes=", expected_data)
+        self.assertIn(b"seq=20 bytes=", expected_data)
+        self.assertNotIn(b"already answered", expected_data)
+        self.assertNotIn(b"heartbeat", expected_data)
+        self.assertNotIn(b"host row", expected_data)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(expected_path.stat().st_mode), 0o444)
+            self.assertEqual(
+                stat.S_IMODE(expected_path.parent.stat().st_mode), 0o700
+            )
+        self.assertEqual(list(expected_path.parent.iterdir()), [expected_path])
+        self.assertEqual(self.db_path.read_bytes(), before_bytes)
+        self.assertEqual(self.db_path.stat().st_mtime_ns, before_stat.st_mtime_ns)
+
+        again = self.run_intake([])
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(
+            again.stdout.splitlines(),
+            [
+                self.expected_batch_line(
+                    "unchanged",
+                    expected_path,
+                    expected_data,
+                    [9, 19, 20],
+                    expected_chars,
+                )
+            ],
+        )
+
+        if os.name == "posix":
+            os.chmod(expected_path, 0o644)
+        expected_path.write_bytes(b"different bytes")
+        mismatch = self.run_intake([])
+        self.assertEqual(mismatch.returncode, 2)
+        self.assertIn("different content", mismatch.stderr)
+        self.assertNotIn("Traceback", mismatch.stderr)
+        self.assertEqual(expected_path.read_bytes(), b"different bytes")
+
+    def test_intake_save_batch_boundaries_zero_candidates_and_bad_text(self):
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": "first human"}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": False, "text": "progress"},
+                ),
+                (
+                    3,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "(pass)"},
+                ),
+                (4, self.group_id, "user", {"text": "second human"}),
+            ]
+        )
+        expected_data = self.framed_record(1, "first human") + self.framed_record(
+            4, "second human"
+        )
+        expected_path = (
+            Path(os.path.realpath(str(self.home)))
+            / "shared"
+            / "inbox"
+            / "2026-01-02-1-4.md"
+        )
+        proc = self.run_intake([])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(expected_path.read_bytes(), expected_data)
+        self.assertIn("seq=1-4 seqs=1,4 entries=2", proc.stdout)
+
+        shutil.rmtree(self.home / "shared")
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": "answered"}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        zero = self.run_intake([])
+        self.assertEqual(zero.returncode, 2, zero.stdout + zero.stderr)
+        self.assertNotIn("Traceback", zero.stderr)
+        self.assertFalse((self.home / "shared").exists())
+
+        self.write_db(
+            [
+                (
+                    1,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (2, self.group_id, "user", {"text": 7}),
+            ]
+        )
+        bad_text = self.run_intake([])
+        self.assertEqual(bad_text.returncode, 1, bad_text.stdout + bad_text.stderr)
+        self.assertNotIn("Traceback", bad_text.stderr)
+        self.assertFalse((self.home / "shared").exists())
+
+        self.write_db(
+            [
+                (
+                    1,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (2, self.group_id, "user", {"text": "bad\ud800"}),
+            ]
+        )
+        bad_utf8 = self.run_intake([])
+        self.assertEqual(bad_utf8.returncode, 1, bad_utf8.stdout + bad_utf8.stderr)
+        self.assertNotIn("Traceback", bad_utf8.stderr)
+        self.assertFalse((self.home / "shared").exists())
+
+    def test_intake_save_batch_out_preserves_parent_mode(self):
+        text_one = "batch one"
+        text_two = "batch two π"
+        self.write_db(
+            [
+                (31, self.group_id, "user", {"text": text_one}),
+                (32, self.group_id, "user", {"text": text_two}),
+            ]
+        )
+        parent = self.base / "custom-parent"
+        parent.mkdir()
+        if os.name == "posix":
+            os.chmod(parent, 0o750)
+            before_mode = stat.S_IMODE(parent.stat().st_mode)
+        target = parent / "batch.md"
+        expected_data = self.framed_record(31, text_one) + self.framed_record(
+            32, text_two
+        )
+        expected_chars = len(text_one) + len(text_two)
+        proc = self.run_intake(["--out", str(target)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        expected_path = Path(os.path.realpath(str(parent))) / "batch.md"
+        self.assertEqual(proc.stdout.splitlines(), [
+            self.expected_batch_line(
+                "saved", expected_path, expected_data, [31, 32], expected_chars
+            )
+        ])
+        self.assertEqual(expected_path.read_bytes(), expected_data)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), before_mode)
+            self.assertEqual(stat.S_IMODE(expected_path.stat().st_mode), 0o444)
+        self.assertFalse((self.home / "shared").exists())
+
+        empty_out = self.run_intake(["--out", ""])
+        self.assertEqual(empty_out.returncode, 2)
+        self.assertNotIn("Traceback", empty_out.stderr)
+        self.assertFalse((self.home / "shared").exists())
+
+    def test_intake_save_default_inbox_modes_and_refusals(self):
+        text = "single inbox human"
+        self.write_db([(40, self.group_id, "user", {"text": text})])
+        shared = self.home / "shared"
+        inbox = shared / "inbox"
+        inbox.mkdir(parents=True)
+        if os.name == "posix":
+            os.chmod(shared, 0o755)
+            os.chmod(inbox, 0o755)
+        proc = self.run_intake([])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        expected_path = inbox / "2026-01-02-40.md"
+        self.assertEqual(expected_path.read_bytes(), text.encode("utf-8"))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(inbox.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(expected_path.stat().st_mode), 0o444)
+        if os.name == "posix":
+            os.chmod(expected_path, 0o666)
+        shutil.rmtree(shared)
+
+        outside = self.base / "outside-inbox"
+        outside.mkdir()
+        shared.mkdir()
+        try:
+            os.symlink(outside, inbox)
+            symlink_available = True
+        except (OSError, NotImplementedError):
+            symlink_available = False
+        if symlink_available:
+            linked = self.run_intake([])
+            self.assertEqual(linked.returncode, 2, linked.stdout + linked.stderr)
+            self.assertNotIn("Traceback", linked.stderr)
+            self.assertEqual(list(outside.iterdir()), [])
+            inbox.unlink()
+        else:
+            inbox.rmdir()
+
+        inbox.write_bytes(b"not a directory")
+        file_at_inbox = self.run_intake([])
+        self.assertEqual(
+            file_at_inbox.returncode, 2, file_at_inbox.stdout + file_at_inbox.stderr
+        )
+        self.assertNotIn("Traceback", file_at_inbox.stderr)
+        inbox.unlink()
+        shutil.rmtree(shared)
+
+        shared.write_bytes(b"not a directory")
+        file_at_shared = self.run_intake([])
+        self.assertEqual(
+            file_at_shared.returncode, 2, file_at_shared.stdout + file_at_shared.stderr
+        )
+        self.assertNotIn("Traceback", file_at_shared.stderr)
+
+    def test_intake_save_explicit_group_seq_and_failures(self):
+        self.write_db(
+            [
+                (
+                    40,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "uuid", "text": "explicit hello"},
+                ),
+                (41, self.other_group_id, "user", {"text": "other group"}),
+                (42, self.small_group_id, "user", {"text": "small group text"}),
+                (43, "group-dup-0001", "user", {"text": "dup group text"}),
+                (
+                    44,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-brief-x", "text": "tool nonce"},
+                ),
+                (
+                    45,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "text": "agent row"},
+                ),
+                (46, self.group_id, "tool", {"title": "tool row"}),
+                (47, self.group_id, "user", "{bad json"),
+                (48, self.group_id, "user", "[]"),
+                (
+                    49,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": 3, "text": "bad nonce type"},
+                ),
+                (50, self.group_id, "user", {"text": 5}),
+                (51, self.group_id, "user", {"text": "bad\ud800"}),
+                (
+                    52,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": None, "text": "none nonce"},
+                ),
+                (53, self.group_id, "user", {"text": "missing nonce"}),
+                (
+                    54,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "", "text": "empty nonce"},
+                ),
+                (
+                    55,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": self.uuid_nonce, "text": "uuid nonce"},
+                ),
+                (
+                    56,
+                    self.group_id,
+                    "user",
+                    {"from": "host", "text": "host message"},
+                ),
+                (
+                    57,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-heartbeat-1", "text": "heartbeat tool"},
+                ),
+                (
+                    58,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-stuck-1", "text": "stuck tool"},
+                ),
+                (
+                    59,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-close-1", "text": "close tool"},
+                ),
+            ],
+            extra_bots=[
+                (
+                    self.other_group_id,
+                    0,
+                    {
+                        "name": "Other Team",
+                        "kind": "group",
+                        "members": [
+                            self.admin_id,
+                            self.lead_id,
+                            self.worker_id,
+                        ],
+                    },
+                ),
+                (
+                    self.small_group_id,
+                    0,
+                    {
+                        "name": "Small Team",
+                        "kind": "group",
+                        "members": ["bot-only-0001"],
+                    },
+                ),
+                (
+                    "group-dup-0001",
+                    0,
+                    {
+                        "name": "Duplicate Team",
+                        "kind": "group",
+                        "members": [self.admin_id, self.lead_id, self.worker_id],
+                    },
+                ),
+                (
+                    "group-dup-0002",
+                    0,
+                    {
+                        "name": "Duplicate Team",
+                        "kind": "group",
+                        "members": [self.admin_id, self.lead_id, self.worker_id],
+                    },
+                ),
+            ],
+        )
+        out = self.base / "explicit.md"
+        by_id = self.run_intake(
+            ["--group", self.group_id, "--seq", "40", "--out", str(out)]
+        )
+        self.assertEqual(by_id.returncode, 0, by_id.stdout + by_id.stderr)
+        self.assertEqual(out.read_bytes(), b"explicit hello")
+        by_name = self.run_intake(
+            ["--group", "Example Team", "--seq", "40", "--out", str(out)]
+        )
+        self.assertEqual(by_name.returncode, 0, by_name.stdout + by_name.stderr)
+        self.assertIn("status=unchanged", by_name.stdout)
+
+        small_by_name = self.run_intake(
+            [
+                "--group",
+                "Small Team",
+                "--seq",
+                "42",
+                "--out",
+                str(self.base / "small.md"),
+            ]
+        )
+        self.assertEqual(
+            small_by_name.returncode, 0, small_by_name.stdout + small_by_name.stderr
+        )
+        self.assertEqual((self.base / "small.md").read_bytes(), b"small group text")
+
+        dup_by_id = self.run_intake(
+            [
+                "--group",
+                "group-dup-0001",
+                "--seq",
+                "43",
+                "--out",
+                str(self.base / "dup.md"),
+            ]
+        )
+        self.assertEqual(
+            dup_by_id.returncode, 0, dup_by_id.stdout + dup_by_id.stderr
+        )
+
+        for seq in ("52", "53", "54", "55"):
+            with self.subTest(human_nonce_seq=seq):
+                target = self.base / f"human-{seq}.md"
+                proc = self.run_intake(
+                    [
+                        "--group",
+                        self.group_id,
+                        "--seq",
+                        seq,
+                        "--out",
+                        str(target),
+                    ]
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertTrue(target.is_file())
+
+        # Missing / ambiguous groups and invalid --seq are exit 2.
+        for args in (
+            ["--group", "Missing Team", "--seq", "40"],
+            ["--group", "Duplicate Team", "--seq", "43"],
+            ["--group", self.group_id, "--seq", "999"],
+            ["--group", self.group_id, "--seq", "41"],
+            ["--group", self.group_id, "--seq", "45"],
+            ["--group", self.group_id, "--seq", "46"],
+            ["--group", self.group_id, "--seq", "44"],
+            ["--group", self.group_id, "--seq", "56"],
+            ["--group", self.group_id, "--seq", "57"],
+            ["--group", self.group_id, "--seq", "58"],
+            ["--group", self.group_id, "--seq", "59"],
+            ["--group", self.group_id, "--seq", "not-an-int"],
+        ):
+            with self.subTest(args=args):
+                proc = self.run_intake(args)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+        # Malformed/non-string/non-UTF8 message data is exit 1.
+        for seq in ("47", "48", "49", "50", "51"):
+            with self.subTest(malformed_seq=seq):
+                proc = self.run_intake(
+                    ["--group", self.group_id, "--seq", seq]
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+
+    def test_intake_save_out_path_relative_mode_idempotent_mismatch(self):
+        text = "relative output without trailing newline"
+        self.write_db(
+            [(60, self.group_id, "user", {"clientNonce": "uuid", "text": text})]
+        )
+        cwd = self.base / "cwd"
+        cwd.mkdir()
+        proc = self.run_intake(
+            [
+                "--group",
+                self.group_id,
+                "--seq",
+                "60",
+                "--out",
+                "rel/out/sub/review.md",
+            ],
+            cwd=cwd,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        expected_path = (
+            Path(os.path.realpath(str(cwd)))
+            / "rel"
+            / "out"
+            / "sub"
+            / "review.md"
+        )
+        self.assertEqual(
+            proc.stdout.strip(),
+            self.expected_line("saved", expected_path, text, 60),
+        )
+        self.assertEqual(expected_path.read_bytes(), text.encode("utf-8"))
+        if os.name == "posix":
+            self.assertEqual(
+                stat.S_IMODE(expected_path.stat().st_mode), 0o444
+            )
+
+        again = self.run_intake(
+            [
+                "--group",
+                self.group_id,
+                "--seq",
+                "60",
+                "--out",
+                "rel/out/sub/review.md",
+            ],
+            cwd=cwd,
+        )
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(
+            again.stdout.strip(),
+            self.expected_line("unchanged", expected_path, text, 60),
+        )
+
+        if os.name == "posix":
+            os.chmod(expected_path, 0o644)
+            fixed = self.run_intake(
+                [
+                    "--group",
+                    self.group_id,
+                    "--seq",
+                    "60",
+                    "--out",
+                    str(expected_path),
+                ]
+            )
+            self.assertEqual(fixed.returncode, 0, fixed.stdout + fixed.stderr)
+            self.assertIn("status=unchanged", fixed.stdout)
+            self.assertEqual(
+                stat.S_IMODE(expected_path.stat().st_mode), 0o444
+            )
+
+        try:
+            os.chmod(expected_path, 0o644)
+        except OSError:
+            pass
+        expected_path.write_bytes(b"different bytes")
+        mismatch = self.run_intake(
+            [
+                "--group",
+                self.group_id,
+                "--seq",
+                "60",
+                "--out",
+                str(expected_path),
+            ]
+        )
+        self.assertEqual(mismatch.returncode, 2)
+        self.assertIn("different content", mismatch.stderr)
+        self.assertNotIn("Traceback", mismatch.stderr)
+        self.assertEqual(expected_path.read_bytes(), b"different bytes")
+
+    def test_intake_save_refuses_symlink_dir_and_invalid_created_at(self):
+        self.write_db(
+            [
+                (70, self.group_id, "user", {"text": "symlink content"}),
+                (
+                    71,
+                    self.group_id,
+                    "user",
+                    {"text": "bad time"},
+                    "not-a-timestamp",
+                ),
+            ]
+        )
+        dir_target = self.base / "existing-dir"
+        dir_target.mkdir()
+        dir_proc = self.run_intake(
+            [
+                "--group",
+                self.group_id,
+                "--seq",
+                "70",
+                "--out",
+                str(dir_target),
+            ]
+        )
+        self.assertEqual(dir_proc.returncode, 2)
+        self.assertNotIn("Traceback", dir_proc.stderr)
+
+        bad_time = self.run_intake(["--group", self.group_id, "--seq", "71"])
+        self.assertEqual(bad_time.returncode, 1, bad_time.stdout + bad_time.stderr)
+        self.assertNotIn("Traceback", bad_time.stderr)
+
+        real = self.base / "real-target.md"
+        real.write_bytes(b"original")
+        link = self.base / "link-target.md"
+        try:
+            os.symlink(real, link)
+        except (OSError, NotImplementedError):
+            return
+        link_proc = self.run_intake(
+            [
+                "--group",
+                self.group_id,
+                "--seq",
+                "70",
+                "--out",
+                str(link),
+            ]
+        )
+        self.assertEqual(link_proc.returncode, 2)
+        self.assertNotIn("Traceback", link_proc.stderr)
+        self.assertEqual(real.read_bytes(), b"original")
+
+    def test_intake_save_public_repo_and_profile_failures(self):
+        self.write_db(
+            [(80, self.group_id, "user", {"text": "repo refusal"})]
+        )
+        inside = ROOT / "tmp-intake-save-refusal.md"
+        if inside.exists():
+            inside.unlink()
+        try:
+            proc = self.run_intake(
+                [
+                    "--group",
+                    self.group_id,
+                    "--seq",
+                    "80",
+                    "--out",
+                    str(inside),
+                ]
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertFalse(inside.exists())
+        finally:
+            if inside.exists():
+                inside.unlink()
+
+        inside_home = ROOT / "tmp-intake-save-home"
+        proc_home = self.run_intake(
+            ["--group", self.group_id, "--seq", "80"],
+            home=inside_home,
+        )
+        self.assertEqual(proc_home.returncode, 2, proc_home.stdout + proc_home.stderr)
+        self.assertNotIn("Traceback", proc_home.stderr)
+        self.assertFalse(inside_home.exists())
+
+        self.write_profile(blackboard=False)
+        no_blackboard = self.run_intake([])
+        self.assertEqual(no_blackboard.returncode, 2)
+        self.assertNotIn("Traceback", no_blackboard.stderr)
+
+        self.write_profile()
+        data = json.loads(self.profile_path.read_text(encoding="utf-8"))
+        del data["blackboard"]["primary_group"]
+        self.profile_path.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        no_primary = self.run_intake([])
+        self.assertEqual(no_primary.returncode, 2)
+        self.assertNotIn("Traceback", no_primary.stderr)
+
+        self.write_profile(primary_group="missing-primary-group")
+        missing_primary = self.run_intake([])
+        self.assertEqual(missing_primary.returncode, 2)
+        self.assertIn("group not found", missing_primary.stderr)
+
+        self.profile_path.unlink()
+        missing_profile = self.run_intake([])
+        self.assertEqual(missing_profile.returncode, 2)
+        self.assertNotIn("Traceback", missing_profile.stderr)

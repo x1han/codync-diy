@@ -5,6 +5,88 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.6.1 — 2026-12-23
+
+- Read-only `codync-diy intake save [--group ID|NAME] [--seq N] [--out PATH]
+  [--codync-home DIR] [--profile FILE]`:
+  - Opens `$CODYNC_HOME/codync.db` strictly with `mode=ro`; no DB writes and
+    no host API calls. Resolves the group from an explicit `--group` (unique
+    non-deleted/non-malformed `kind=group` row by id or exact `config.name`,
+    without a member-count restriction) or from
+    `team_profile.json:blackboard.primary_group` through the shared active-group
+    resolver (`_resolve_active_group_ref`, members list >= 3).
+  - Default selection is the unanswered human batch: a single streaming
+    `SELECT seq, kind, created_at, data FROM entries WHERE bot_id = ? ORDER BY
+    seq` pass (no unbounded `fetchall()`) tracks the latest completed agent
+    entry (`kind='agent'`, valid dict data, `data.get("final") is True`, and
+    text not `(pass)` where `text.strip() == "(pass)"` is pass and missing or
+    non-string text still counts completed), resetting candidates there and
+    collecting every human `kind='user'` entry after it in `seq ASC` order (or
+    from seq 0 when no completed agent exists). Default skips malformed
+    non-dict rows, non-string `clientNonce`, `data.get("from") == "host"`, and
+    machine nonce prefixes `outreach-brief-`, `outreach-deliver-`,
+    `outreach-heartbeat-`, `outreach-stuck-`, `outreach-close-`, `reach-`, and
+    `speak-`; QA-only `probe-`/`live-smoke` remain human unless marked host.
+    Post-boundary human rows with non-string or non-UTF-8 text fail closed
+    (exit 1); zero candidates exit 2 and create no file. The database
+    connection is closed on every path.
+  - Exactly one human entry preserves the single-file contract: content is
+    the exact UTF-8 bytes of `data.text` (no added newline, trailing newline
+    preserved), default target is
+    `<realpath(CODYNC_HOME)>/shared/inbox/<created_at UTC YYYY-MM-DD>-<seq>.md`,
+    and the single output line is unchanged:
+    `codync-diy intake save: status=saved|unchanged path="<json abs path>"
+    sha256=<file hex> seq=<seq> chars=<len(text)> bytes=<len(utf8)>`.
+  - Multiple human entries are merged in `seq ASC` order with the
+    length-framed record `<!-- codync-diy intake seq=<S> bytes=<B> -->\n` +
+    exactly B raw UTF-8 bytes of `data.text` +
+    `\n<!-- /codync-diy intake seq=<S> -->\n`, default target
+    `<realpath(CODYNC_HOME)>/shared/inbox/<first created_at UTC YYYY-MM-DD>-<first_seq>-<last_seq>.md`,
+    and output
+    `codync-diy intake save: status=saved|unchanged path="<json abs path>"
+    sha256=<file hex> seq=<first>-<last> seqs=<csv> entries=<N>
+    chars=<sum raw chars> bytes=<total file bytes>`.
+  - `--out PATH` applies to both single and batch (single writes exact raw
+    bytes; batch writes merged content to that exact path) and never changes a
+    custom `--out` parent directory mode; `--out ""` remains an explicit path
+    via `is not None`. Default targets are used only when `--out` is absent:
+    `<realpath(CODYNC_HOME)>/shared` and `/inbox` are lstat-checked when
+    present (symlink or non-directory refused exit 2), missing directories are
+    created, and POSIX tightens/forces `inbox` to `0700` while files remain
+    `0444`. Publication keeps the same-directory temp file, `fsync`, exclusive
+    hard-link (with `O_EXCL` fallback), read-only byte comparison/`unchanged`
+    behavior, and symlink/non-regular target refusal.
+  - `--seq N` remains single byte-exact export and now fails closed (exit 2)
+    for `kind='user'` rows with `data.get("from") == "host"` as well as
+    tool-prefix nonces; malformed data, non-string nonce/text, or non-UTF-8
+    text exit 1.
+- Role template updates in `bpc.manage`:
+  - All four templates append `Group msg >500 chars or >1600 UTF-8 bytes: save
+    to file; post <=400-char summary + absolute path + sha256.` to the
+    `governance.main_chat` rule. Local overrides of that rule must include the
+    exact sentence.
+  - Lead adds the `lead.intake` rule: `WHEN human review >500 chars or >1600
+    UTF-8 bytes -> DO first codync-diy intake save; post <=400-char summary +
+    absolute path + sha256.`
+  - Admin `admin.config`/`admin.change` and lead `lead.dispatch` bodies are
+    compacted; compiled templates remain within 1600 chars and UTF-8 bytes with
+    `budget=ok`.
+- Audit metric `group_bot_msg_over_byte_limit`: the fifth `doctor --audit-io`
+  metric now covers all active multi-person groups from `_audit_active_groups`
+  (non-deleted/non-malformed, `kind=group`, >=3 non-empty string members)
+  rather than only the primary main group, excluding thread lanes explicitly
+  (`id` starting `thread-`, `groupchat-`, `thread-room-`, or non-empty config
+  `threadOf`). It keeps the 1800 UTF-8 byte threshold over whole `data.text`
+  (summary+path+sha included), skips `(pass)`, maps unknown/missing authors to
+  `other`, aggregates roles/counts/max_bytes/seqs across groups, and stays
+  privacy-safe (no names, UUIDs, text, or paths).
+- Tests, mutation seeds, and documentation cover intake batch framing and
+  boundary rules, host/tool-prefix exclusions, streaming selection, default
+  inbox `0700`/symlink/non-directory handling, `--out` batch and custom parent
+  mode preservation, explicit `--seq` host fail-closed behavior, active-group
+  audit scope/thread exclusion/privacy, the new template sentence/rules, and
+  the 0.6.1 version metadata.
+
 ## 0.6.0 — 2026-12-22
 
 - Governance mode and channel/command boundary:
