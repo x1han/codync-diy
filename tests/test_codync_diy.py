@@ -112,7 +112,7 @@ class SchemaTests(unittest.TestCase):
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
         root = data["root"]
-        self.assertEqual(root["version"], "0.6.2")
+        self.assertEqual(root["version"], "0.6.3")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertTrue((ROOT / root["entry"]).is_file())
@@ -166,7 +166,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("rollback", " ".join(bpc_manage["requirements"]))
         self.assertIn("on_demand", " ".join(bpc_manage["requirements"]))
         root = data["root"]
-        self.assertEqual(root["version"], "0.6.2")
+        self.assertEqual(root["version"], "0.6.3")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertIsInstance(root["requirements"], list)
@@ -926,7 +926,7 @@ class RootCliTests(unittest.TestCase):
     def test_cli_help_version_and_usage_exit_code(self):
         version = self.run_cli(["--version"], direct=True)
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.2")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.3")
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
         for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc", "collab", "intake"):
@@ -2039,7 +2039,7 @@ class SharedCoreTests(unittest.TestCase):
 
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["name"], "codync-diy")
-        self.assertEqual(data["project"]["version"], "0.6.2")
+        self.assertEqual(data["project"]["version"], "0.6.3")
         self.assertEqual(data["project"]["requires-python"], ">=3.12")
         self.assertEqual(data["project"]["dependencies"], [])
         self.assertEqual(
@@ -2054,8 +2054,8 @@ class SharedCoreTests(unittest.TestCase):
         from core import projection
         from tools import cli
 
-        self.assertEqual(projection.VERSION, "0.6.2")
-        self.assertEqual(cli.VERSION, "0.6.2")
+        self.assertEqual(projection.VERSION, "0.6.3")
+        self.assertEqual(cli.VERSION, "0.6.3")
 
 
 class GovernanceModeTests(unittest.TestCase):
@@ -2409,6 +2409,7 @@ class AuditIoTests(unittest.TestCase):
             "main_chat_heavy_exec",
             "group_task_truncated_without_artifact",
             "group_bot_msg_over_byte_limit",
+            "unanswered_agent_mentions",
         ):
             self.assertIn(f"[ok] {name}:", proc.stdout)
         self.assertIn("admin_messages=0/2 (0.0%)", proc.stdout)
@@ -2420,6 +2421,66 @@ class AuditIoTests(unittest.TestCase):
         )
         self.assertEqual(before_files, after_files)
         self.assertEqual(before_bytes, self.db_path.read_bytes())
+
+        # Prove the audit command loads the extended 25h range exactly once
+        # and gives only the 1h window slice to the five normal metrics.
+        import contextlib
+        import io
+        import time
+        import types
+        from unittest import mock
+
+        from core import projection
+
+        self.write_db(
+            [
+                (
+                    1,
+                    self.group_id,
+                    "agent",
+                    {"author": self.lead_id, "text": "x" * 2000},
+                    int(time.time() * 1000) - 2 * 3600 * 1000,
+                ),
+            ]
+        )
+        loaded = []
+        captured = {}
+        real_load = projection._host.load_window_entries
+        real_unanswered = projection._audit_metric_unanswered_agent_mentions
+
+        def spy_load(db_path, since_ms, until_ms):
+            loaded.append((since_ms, until_ms))
+            return real_load(db_path, since_ms, until_ms)
+
+        def capture_unanswered(groups, entries, bot_rows, since_ms, until_ms):
+            captured["link_entries"] = entries
+            return real_unanswered(groups, entries, bot_rows, since_ms, until_ms)
+
+        buffer = io.StringIO()
+        with (
+            mock.patch.object(
+                projection._host, "load_window_entries", side_effect=spy_load
+            ),
+            mock.patch.object(
+                projection,
+                "_audit_metric_unanswered_agent_mentions",
+                side_effect=capture_unanswered,
+            ),
+            contextlib.redirect_stdout(buffer),
+        ):
+            code = projection.command_doctor_audit_io(
+                types.SimpleNamespace(hours=1),
+                self.home,
+                self.profile_path,
+                self.manifests,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0][1] - loaded[0][0], 25 * 3600 * 1000)
+        self.assertIn("[ok] group_bot_msg_over_byte_limit:", buffer.getvalue())
+        self.assertEqual(
+            [entry["seq"] for entry in captured["link_entries"]], [1]
+        )
 
     def test_audit_io_admin_hot_path_warns_each_signal(self):
         cases = [
@@ -2864,6 +2925,938 @@ class AuditIoTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, output)
 
+    def test_audit_io_unanswered_agent_mentions_report_wave(self):
+        import time
+
+        now = int(time.time() * 1000)
+        base = now - 3 * 3600 * 1000
+        entries = [
+            (
+                100,
+                self.group_id,
+                "user",
+                {"text": "go"},
+                base - 1000,
+            ),
+            (
+                101,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.lead_id,
+                    "text": "Finished: done @Example Worker",
+                    "final": True,
+                },
+                base,
+            ),
+            (
+                102,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": "@Example Lens 麻烦改一下 README.md",
+                    "final": True,
+                },
+                base + 1000,
+            ),
+            (
+                103,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": "感谢 @Example Worker，已处理",
+                    "final": True,
+                },
+                base + 2000,
+            ),
+            (
+                104,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": (
+                        "感谢 @Example Lens 负责本次发布；"
+                        "感谢 @Example Lens 邀请；"
+                        "感谢 @Example Lens 申请已通过；"
+                        "感谢 @Example Lens 帮忙；"
+                        "感谢 @Example Lens 尽快处理；"
+                        "感谢 @Example Lens 麻烦你了"
+                    ),
+                    "final": True,
+                },
+                base + 3000,
+            ),
+            (
+                105,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": (
+                        "抄送 @Example Lens，请知悉；"
+                        "感谢 @Example Lens，请查收；"
+                        "Thanks @Example Lens for the update/fix; "
+                        "cc @Example Lens 已处理"
+                    ),
+                    "final": True,
+                },
+                base + 4000,
+            ),
+        ]
+        self.setup_clean(entries)
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[WARN] unanswered_agent_mentions: count=1 seqs=102",
+            proc.stdout,
+        )
+        self.assertIn("warnings=1", proc.stdout)
+        self.assertNotIn("README.md", proc.stdout)
+        self.assertNotIn("Example Lens", proc.stdout)
+
+    def test_audit_io_unanswered_agent_mentions_comma_split_and_cc_word(self):
+        import time
+
+        now = int(time.time() * 1000)
+        base = now - 3 * 3600 * 1000
+
+        def scenario(responded):
+            entries = [
+                (
+                    201,
+                    self.group_id,
+                    "user",
+                    {"text": "go"},
+                    base - 1000,
+                ),
+                (
+                    202,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lead_id,
+                        "text": "Finished: done @Example Admin - Ops",
+                        "final": True,
+                    },
+                    base,
+                ),
+                (
+                    203,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "感谢 @Example Worker，请 @Example Lens 处理发布",
+                        "final": True,
+                    },
+                    base + 1000,
+                ),
+            ]
+            if responded:
+                entries.append(
+                    (
+                        204,
+                        self.group_id,
+                        "agent",
+                        {
+                            "author": self.lens_id,
+                            "text": "收到",
+                            "final": True,
+                        },
+                        base + 5000,
+                    )
+                )
+            return entries
+
+        self.setup_clean(scenario(True))
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
+        self.setup_clean(scenario(False))
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[WARN] unanswered_agent_mentions: count=1 seqs=203",
+            proc.stdout,
+        )
+
+        self.setup_clean(
+            [
+                (
+                    211,
+                    self.group_id,
+                    "user",
+                    {"text": "go"},
+                    base - 1000,
+                ),
+                (
+                    212,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lead_id,
+                        "text": "Finished: done @Example Admin - Ops",
+                        "final": True,
+                    },
+                    base,
+                ),
+                (
+                    213,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "according to plan @Example Lens 麻烦改一下",
+                        "final": True,
+                    },
+                    base + 1000,
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[WARN] unanswered_agent_mentions: count=1 seqs=213",
+            proc.stdout,
+        )
+
+    def test_audit_io_unanswered_agent_mentions_mention_boundary_and_unknown(self):
+        import time
+
+        now = int(time.time() * 1000)
+        base = now - 3 * 3600 * 1000
+        entries = [
+            (
+                221,
+                self.group_id,
+                "user",
+                {"text": "go"},
+                base - 1000,
+            ),
+            (
+                222,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.lead_id,
+                    "text": "Finished: done @Example Admin - Ops",
+                    "final": True,
+                },
+                base,
+            ),
+            (
+                223,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.admin_id,
+                    "text": "foo@Example Lens 麻烦改一下",
+                    "final": True,
+                },
+                base + 1000,
+            ),
+            (
+                224,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.admin_id,
+                    "text": "@Unknown Outsider 麻烦改一下",
+                    "final": True,
+                },
+                base + 2000,
+            ),
+        ]
+        self.setup_clean(entries)
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
+    def test_audit_io_unanswered_agent_mentions_thread_linked_and_dispatch(self):
+        import time
+
+        now = int(time.time() * 1000)
+        base = now - 3 * 3600 * 1000
+        thread_id = "thread-lane-91001"
+        extra_bots = [
+            (
+                thread_id,
+                0,
+                {
+                    "name": "Thread Worker",
+                    "kind": "agent",
+                    "threadOf": self.worker_id,
+                },
+            )
+        ]
+        entries = [
+            (
+                301,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": "Started: Task title",
+                    "groupTask": {
+                        "bot": self.worker_id,
+                        "task": "task-1",
+                        "title": "Task title",
+                        "status": "started",
+                    },
+                    "final": True,
+                },
+                base,
+            ),
+            (
+                302,
+                thread_id,
+                "user",
+                {
+                    "text": (
+                        '<task_brief title="Task title" turn="first">\n'
+                        "do the task"
+                    )
+                },
+                base + 500,
+            ),
+            (
+                303,
+                thread_id,
+                "agent",
+                {
+                    "author": thread_id,
+                    "text": "Task title done",
+                    "final": True,
+                },
+                base + 1000,
+            ),
+            (
+                304,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": "@Example Lead @Example Admin - Ops 任务完成，请知悉",
+                    "final": True,
+                },
+                base + 1500,
+            ),
+            (
+                305,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.admin_id,
+                    "text": "@Example Lens 麻烦改一下 README.md",
+                    "final": True,
+                },
+                base + 2000,
+            ),
+        ]
+        self.setup_clean(entries, extra_bots=extra_bots)
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[WARN] unanswered_agent_mentions: count=1 seqs=305",
+            proc.stdout,
+        )
+
+        self.setup_clean(
+            [
+                (
+                    311,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.worker_id,
+                        "text": "Started: Task title",
+                        "groupTask": {
+                            "bot": self.worker_id,
+                            "task": "task-1",
+                            "title": "Task title",
+                            "status": "started",
+                        },
+                        "final": True,
+                    },
+                    base,
+                ),
+                (
+                    312,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "@Example Lens 麻烦改一下 README.md",
+                        "final": True,
+                    },
+                    base + 1000,
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
+        duplicate_entries = [
+            (
+                321,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": "Started: Task title",
+                    "groupTask": {
+                        "bot": self.worker_id,
+                        "task": "task-1",
+                        "title": "Task title",
+                        "status": "started",
+                    },
+                    "final": True,
+                },
+                base,
+            ),
+            (
+                322,
+                thread_id,
+                "user",
+                {"text": '<task_brief title="Task title">'},
+                base + 200,
+            ),
+            (
+                323,
+                thread_id,
+                "agent",
+                {"author": thread_id, "text": "done", "final": True},
+                base + 400,
+            ),
+            (
+                324,
+                "thread-lane-91002",
+                "user",
+                {"text": '<task_brief title="Task title">'},
+                base + 250,
+            ),
+            (
+                325,
+                "thread-lane-91002",
+                "agent",
+                {"author": "thread-lane-91002", "text": "done", "final": True},
+                base + 450,
+            ),
+            (
+                326,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.worker_id,
+                    "text": "@Example Lead @Example Admin - Ops done",
+                    "final": True,
+                },
+                base + 600,
+            ),
+            (
+                327,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.admin_id,
+                    "text": "@Example Lens 麻烦改一下",
+                    "final": True,
+                },
+                base + 800,
+            ),
+        ]
+        duplicate_extra = extra_bots + [
+            (
+                "thread-lane-91002",
+                0,
+                {
+                    "name": "Thread Worker Two",
+                    "kind": "agent",
+                    "threadOf": self.worker_id,
+                },
+            )
+        ]
+        self.setup_clean(duplicate_entries, extra_bots=duplicate_extra)
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
+    def test_audit_io_unanswered_agent_mentions_report_precedence_and_target_windows(self):
+        import time
+
+        now = int(time.time() * 1000)
+        base = now - 3 * 3600 * 1000
+        self.setup_clean(
+            [
+                (
+                    401,
+                    self.group_id,
+                    "user",
+                    {"text": "go"},
+                    base - 1000,
+                ),
+                (
+                    402,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lead_id,
+                        "text": "Finished: r1 @Example Worker",
+                        "final": True,
+                    },
+                    base,
+                ),
+                (
+                    403,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "Finished: r2 @Example Lens",
+                        "final": True,
+                    },
+                    base + 1000,
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
+        self.setup_clean(
+            [
+                (
+                    411,
+                    self.group_id,
+                    "user",
+                    {"text": "go"},
+                    base - 1000,
+                ),
+                (
+                    412,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lead_id,
+                        "text": "Finished: done @Example Admin - Ops",
+                        "final": True,
+                    },
+                    base,
+                ),
+                (
+                    413,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "@Example Lens 麻烦改一下",
+                        "final": True,
+                    },
+                    base + 1000,
+                ),
+                (
+                    414,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lens_id,
+                        "text": "收到",
+                        "final": True,
+                    },
+                    base + 1000 + 10 * 60 * 1000 + 1000,
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[WARN] unanswered_agent_mentions: count=1 seqs=413",
+            proc.stdout,
+        )
+
+        self.setup_clean(
+            [
+                (
+                    421,
+                    self.group_id,
+                    "user",
+                    {"text": "go"},
+                    base - 1000,
+                ),
+                (
+                    422,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lead_id,
+                        "text": "Finished: done @Example Admin - Ops",
+                        "final": True,
+                    },
+                    base,
+                ),
+                (
+                    423,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "@Example Lens 麻烦改一下",
+                        "final": True,
+                    },
+                    base + 11 * 60 * 1000,
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
+        recent_base = now - 60_000
+        self.setup_clean(
+            [
+                (
+                    431,
+                    self.group_id,
+                    "user",
+                    {"text": "go"},
+                    recent_base - 1000,
+                ),
+                (
+                    432,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lead_id,
+                        "text": "Finished: done @Example Admin - Ops",
+                        "final": True,
+                    },
+                    recent_base,
+                ),
+                (
+                    433,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "@Example Lens 麻烦改一下",
+                        "final": True,
+                    },
+                    recent_base + 1000,
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
+    def test_audit_io_unanswered_agent_mentions_reply_wave_membership_and_target_time(self):
+        import time
+
+        now = int(time.time() * 1000)
+        base = now - 3 * 3600 * 1000
+        self.setup_clean(
+            [
+                (
+                    601,
+                    self.group_id,
+                    "user",
+                    {"text": "go"},
+                    base - 1000,
+                ),
+                (
+                    602,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lead_id,
+                        "text": "Finished: done @Example Worker",
+                        "final": True,
+                    },
+                    base,
+                ),
+                (
+                    603,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "@Example Lens 麻烦改一下",
+                        "final": True,
+                    },
+                    base + 1000,
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
+        self.setup_clean(
+            [
+                (
+                    611,
+                    self.group_id,
+                    "user",
+                    {"text": "go"},
+                    base - 1000,
+                ),
+                (
+                    612,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lead_id,
+                        "text": "Finished: done @Example Admin - Ops",
+                        "final": True,
+                    },
+                    base,
+                ),
+                (
+                    613,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lens_id,
+                        "text": "working",
+                        "final": True,
+                    },
+                    base + 6000,
+                ),
+                (
+                    614,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "@Example Lens 麻烦改一下",
+                        "final": True,
+                    },
+                    base + 5000,
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[WARN] unanswered_agent_mentions: count=1 seqs=614",
+            proc.stdout,
+        )
+
+        self.setup_clean(
+            [
+                (
+                    615,
+                    self.group_id,
+                    "user",
+                    {"text": "go"},
+                    base - 1000,
+                ),
+                (
+                    616,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.lead_id,
+                        "text": "Finished: done @Example Admin - Ops",
+                        "final": True,
+                    },
+                    base,
+                ),
+                (
+                    617,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "@Example Lead 收到",
+                        "final": True,
+                    },
+                    base + 1000,
+                ),
+            ]
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
+        thread_id = "thread-lane-93001"
+        self.setup_clean(
+            [
+                (
+                    621,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.worker_id,
+                        "text": "Started: Task title",
+                        "groupTask": {
+                            "bot": self.worker_id,
+                            "task": "task-1",
+                            "title": "Task title",
+                            "status": "started",
+                        },
+                        "final": True,
+                    },
+                    base,
+                ),
+                (
+                    622,
+                    thread_id,
+                    "user",
+                    {"text": '<task_brief title="Task title">'},
+                    base + 200,
+                ),
+                (
+                    623,
+                    thread_id,
+                    "agent",
+                    {"author": thread_id, "text": "done", "final": True},
+                    base + 400,
+                ),
+                (
+                    624,
+                    self.group_id,
+                    "user",
+                    {"text": "human message"},
+                    base + 600,
+                ),
+                (
+                    625,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.worker_id,
+                        "text": "@Example Admin - Ops done",
+                        "final": True,
+                    },
+                    base + 800,
+                ),
+                (
+                    626,
+                    self.group_id,
+                    "agent",
+                    {
+                        "author": self.admin_id,
+                        "text": "@Example Lens 麻烦改一下",
+                        "final": True,
+                    },
+                    base + 1000,
+                ),
+            ],
+            extra_bots=[
+                (
+                    thread_id,
+                    0,
+                    {
+                        "name": "Thread Worker",
+                        "kind": "agent",
+                        "threadOf": self.worker_id,
+                    },
+                )
+            ],
+        )
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
+    def test_audit_io_unanswered_agent_mentions_target_thread_lane_activity(self):
+        import time
+
+        now = int(time.time() * 1000)
+        base = now - 3 * 3600 * 1000
+        thread_id = "thread-lens-92001"
+        extra_bots = [
+            (
+                thread_id,
+                0,
+                {
+                    "name": "Thread Lens",
+                    "kind": "agent",
+                    "threadOf": self.lens_id,
+                },
+            )
+        ]
+        entries = [
+            (
+                501,
+                self.group_id,
+                "user",
+                {"text": "go"},
+                base - 1000,
+            ),
+            (
+                502,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.lead_id,
+                    "text": "Finished: done @Example Admin - Ops",
+                    "final": True,
+                },
+                base,
+            ),
+            (
+                503,
+                self.group_id,
+                "agent",
+                {
+                    "author": self.admin_id,
+                    "text": "@Example Lens 麻烦改一下",
+                    "final": True,
+                },
+                base + 1000,
+            ),
+            (
+                504,
+                thread_id,
+                "tool",
+                {"author": thread_id, "title": "working"},
+                base + 5000,
+            ),
+        ]
+        self.setup_clean(entries, extra_bots=extra_bots)
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[ok] unanswered_agent_mentions: count=0",
+            proc.stdout,
+        )
+
     def test_audit_io_single_admin_skips_admin_hot_path(self):
         self.setup_clean(
             [
@@ -3110,17 +4103,38 @@ class AuditIoTests(unittest.TestCase):
                 (3, self.group_id, "agent", {"author": self.admin_id, "text": "hi"}, float(now)),
                 (4, self.group_id, "agent", {"author": self.admin_id, "text": "hi"}, "bad-time"),
                 (5, self.group_id, "tool", "{not json", now),
+                (6, self.group_id, "agent", {"author": self.admin_id, "text": "old"}, now - 2000),
+                (7, self.group_id, "agent", {"author": self.admin_id, "text": "new"}, now + 2000),
             ],
             extra_bots=[("thread-lane-1", 0, {"name": "Thread Lane"})],
         )
         uris = []
+        statements = []
         real_connect = host.sqlite3.connect
+        real_connect_ro = host.connect_ro
 
         def spy(database, *args, **kwargs):
             uris.append((database, kwargs.get("uri")))
             return real_connect(database, *args, **kwargs)
 
-        with mock.patch.object(host.sqlite3, "connect", side_effect=spy):
+        class SpyConnection:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def execute(self, sql, params=()):
+                statements.append((sql, params))
+                return self.inner.execute(sql, params)
+
+            def close(self):
+                self.inner.close()
+
+        def spy_connect_ro(db_path):
+            return SpyConnection(real_connect_ro(db_path))
+
+        with (
+            mock.patch.object(host.sqlite3, "connect", side_effect=spy),
+            mock.patch.object(host, "connect_ro", side_effect=spy_connect_ro),
+        ):
             default_rows = {row["id"] for row in host.load_bot_rows(self.db_path)}
             all_rows = {row["id"] for row in host.load_all_bot_rows(self.db_path)}
             entries = host.load_window_entries(self.db_path, now - 1000, now + 1000)
@@ -3135,6 +4149,17 @@ class AuditIoTests(unittest.TestCase):
             self.assertTrue(uri)
             self.assertTrue(str(database).startswith("file:"))
             self.assertIn("mode=ro", str(database))
+        entry_queries = [
+            (sql, params)
+            for sql, params in statements
+            if "from entries" in sql.lower()
+        ]
+        self.assertEqual(len(entry_queries), 1)
+        sql, params = entry_queries[0]
+        self.assertIn(
+            "where created_at >= ? and created_at <= ?", sql.lower()
+        )
+        self.assertEqual(params, (now - 1000, now + 1000))
 
 
 class IntakeSaveTests(unittest.TestCase):
@@ -5275,7 +6300,7 @@ class IntakeSyncTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertEqual(version.returncode, 0)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.2")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.3")
 
         service = ROOT / "ops" / "systemd" / "codync-diy-intake.service"
         timer = ROOT / "ops" / "systemd" / "codync-diy-intake.timer"

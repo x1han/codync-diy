@@ -5,6 +5,28 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.6.3 — 2026-12-24
+
+- Read-only `doctor --audit-io` adds a sixth WARN-only metric,
+  `unanswered_agent_mentions`, covering active multi-member groups (thread
+  lanes excluded). Report waves start from classic `Finished:` agent reports or
+  uniquely linked thread-task reports (unique started group task title, unique
+  thread `<task_brief title="...">`, unique `final=true` thread completion
+  within 10 minutes); user entries or new reports reset the wave. Only agent
+  replies from members named on the report's @ list within 10 minutes are
+  inspected; unambiguous `@handle` targets outside the report/reply authors and
+  report @ list are WARNed when the target has no group-lane or own-thread-lane
+  entry in the following 10 minutes. Thanks/cc segments are skipped unless a
+  narrow direct request is adjacent to the target. Output stays limited to
+  `count=N seqs=...`; malformed/unknown authors are ignored.
+- `doctor --audit-io` now performs one read-only `entries` load over the
+  extended `[since_ms - 24h, until_ms]` range with SQL
+  `WHERE created_at >= ? AND created_at <= ?` prefiltering, then slices the
+  `[since_ms, until_ms]` window in memory for the five existing metrics while
+  `unanswered_agent_mentions` receives the extended list. This removes the
+  previous two full-table scans without changing audit outputs or writing the
+  host database. No bot instructions, templates, or host APIs are changed.
+
 ## 0.6.2 — 2026-12-24
 
 - Deterministic read-only `codync-diy intake sync [--codync-home DIR]

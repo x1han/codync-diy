@@ -378,6 +378,95 @@ MUTANTS = [
         """    group_ids = {groups[0]["id"]}""",
     ),
     (
+        "audit unanswered mention wave window disabled",
+        "tests",
+        "test_audit_io_unanswered_agent_mentions_report_precedence_and_target_windows",
+        "core/projection.py",
+        "AUDIT_UNANSWERED_WAVE_WINDOW_MS = 10 * 60 * 1000",
+        "AUDIT_UNANSWERED_WAVE_WINDOW_MS = 10**12",
+    ),
+    (
+        "audit unanswered mention target window disabled",
+        "tests",
+        "test_audit_io_unanswered_agent_mentions_comma_split_and_cc_word",
+        "core/projection.py",
+        "AUDIT_UNANSWERED_TARGET_WINDOW_MS = 10 * 60 * 1000",
+        "AUDIT_UNANSWERED_TARGET_WINDOW_MS = 0",
+    ),
+    (
+        "audit unanswered mention thanks/cc guard disabled",
+        "tests",
+        "test_audit_io_unanswered_agent_mentions_report_wave",
+        "core/projection.py",
+        "            if guarded and not _audit_direct_request_to_mention(",
+        "            if False and not _audit_direct_request_to_mention(",
+    ),
+    (
+        "audit unanswered mention thread-linked report disabled",
+        "tests",
+        "test_audit_io_unanswered_agent_mentions_thread_linked_and_dispatch",
+        "core/projection.py",
+        '                if entry.get("seq") in linked_reports or text.startswith("Finished:"):',
+        '                if text.startswith("Finished:"):',
+    ),
+    (
+        "audit unanswered mention target thread-lane activity disabled",
+        "tests",
+        "test_audit_io_unanswered_agent_mentions_target_thread_lane_activity",
+        "core/projection.py",
+        "    for thread_id in thread_ids:",
+        "    for thread_id in ():",
+    ),
+    (
+        "audit unanswered mention reply membership gate disabled",
+        "tests",
+        "test_audit_io_unanswered_agent_mentions_reply_wave_membership_and_target_time",
+        "core/projection.py",
+        '        if author not in current["mentions"]:',
+        "        if False:",
+    ),
+    (
+        "audit unanswered mention target seq gate disabled",
+        "tests",
+        "test_audit_io_unanswered_agent_mentions_reply_wave_membership_and_target_time",
+        "core/projection.py",
+        '''        if (
+            not isinstance(seq, int)
+            or seq <= mention_seq
+            or created is None
+            or created < mention_ms
+            or created > end_ms
+        ):
+            continue
+        data = entry.get("data")''',
+        '''        if (
+            not isinstance(seq, int)
+            or False
+            or created is None
+            or created < mention_ms
+            or created > end_ms
+        ):
+            continue
+        data = entry.get("data")''',
+    ),
+    (
+        "audit unanswered mention human-between-thread-and-report check disabled",
+        "tests",
+        "test_audit_io_unanswered_agent_mentions_reply_wave_membership_and_target_time",
+        "core/projection.py",
+        "                if any(c_seq < user_seq < seq for user_seq in group_user_seqs):",
+        "                if False:",
+    ),
+    (
+        "audit unanswered mention report-author exclusion disabled",
+        "tests",
+        "test_audit_io_unanswered_agent_mentions_reply_wave_membership_and_target_time",
+        "core/projection.py",
+        '''                or target == current["author"]
+                or target in current["mentions"]''',
+        '''                target in current["mentions"]''',
+    ),
+    (
         "sanitization scanner match detection disabled",
         "tests",
         "test_public_repo_clean_and_decoy_detected",

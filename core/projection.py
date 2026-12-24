@@ -16,6 +16,7 @@ and records only backups created by the successful run in ``projections.json``.
 from __future__ import annotations
 
 import errno
+import html
 import json
 import os
 import re
@@ -47,7 +48,7 @@ from .storage import (
     resolve_path_checked,
 )
 
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 SYNC_LOCK_TIMEOUT = 30.0
 AUDIT_HOURS_MIN = 1
 AUDIT_HOURS_MAX = 720
@@ -97,6 +98,16 @@ AUDIT_GIT_MUTATION_RE = re.compile(
 )
 AUDIT_REDIRECT_EXCLUDE_RE = re.compile(r"2\s*>\s*&1")
 AUDIT_REDIRECT_RE = re.compile(r"(?<![<>&-])>>?")
+AUDIT_UNANSWERED_WAVE_WINDOW_MS = 10 * 60 * 1000
+AUDIT_UNANSWERED_TARGET_WINDOW_MS = 10 * 60 * 1000
+AUDIT_UNANSWERED_REPORT_LINK_LOOKBACK_MS = 24 * 3600 * 1000
+AUDIT_UNANSWERED_CLAUSE_SPLIT_RE = re.compile(r"[。！？!?；;，,\n]+")
+AUDIT_UNANSWERED_THANKS_CC_RE = re.compile(
+    r"(?:感谢|谢谢|多谢|致谢|抄送|供参考|知悉|已同步|同步给|已处理|已修复|已确认"
+    r"|\bcc\b|\bfyi\b|\bthanks?\b|\bthank\s+you\b|\bthx\b)",
+    re.IGNORECASE,
+)
+AUDIT_UNANSWERED_TASK_TITLE_RE = re.compile(r'<task_brief\b[^>]*\btitle="([^"]*)"')
 
 OUTREACH_DEFAULTS = {
     "briefing_mode": "dri",
@@ -1660,6 +1671,450 @@ def _audit_metric_group_bot_bytes(
     return ("WARN" if warn else "ok"), detail, warn
 
 
+def _audit_compile_group_mentions(
+    bot_rows: list[dict], members: set[str]
+) -> tuple[object | None, dict[str, str]]:
+    rows: dict[str, dict] = {}
+    for row in bot_rows:
+        if row.get("deleted") or row.get("malformed"):
+            continue
+        row_id = row.get("id")
+        if isinstance(row_id, str):
+            rows[row_id] = row
+    handle_ids: dict[str, set[str]] = {}
+    for member_id in members:
+        row = rows.get(member_id)
+        if row is None:
+            continue
+        config = row.get("config")
+        if not isinstance(config, dict) or config.get("kind") == "group":
+            continue
+        name = config.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        handles = {name.lower(), name.replace(" ", "").lower()}
+        parts = name.split()
+        if parts:
+            handles.add(parts[0].lower())
+        for handle in handles:
+            if handle:
+                handle_ids.setdefault(handle, set()).add(member_id)
+    handle_map = {
+        handle: next(iter(ids))
+        for handle, ids in handle_ids.items()
+        if len(ids) == 1
+    }
+    if not handle_map:
+        return None, {}
+    alternatives = "|".join(
+        re.escape(handle) for handle in sorted(handle_map, key=len, reverse=True)
+    )
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_])@(" + alternatives + r")(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    )
+    return pattern, handle_map
+
+
+def _audit_segment_mentions(
+    segment: str, pattern, handle_map: dict[str, str]
+) -> list[tuple[str, int, int]]:
+    if pattern is None:
+        return []
+    found: list[tuple[str, int, int]] = []
+    for match in pattern.finditer(segment):
+        target = handle_map.get(match.group(1).lower())
+        if target is not None:
+            found.append((target, match.start(), match.end()))
+    return found
+
+
+def _audit_direct_request_to_mention(segment: str, start: int, end: int) -> bool:
+    before = segment[:start]
+    after = segment[end:]
+    courtesy = r"(?!\s*(?:知悉|查收|参考|留意))"
+    if re.search(
+        r"(?:^|[\s:：])(?:请" + courtesy + r"|please\b|pls\b)\s*$",
+        before,
+        re.IGNORECASE,
+    ):
+        return True
+    return bool(
+        re.match(
+            r"\s*(?:请" + courtesy + r"|please\b|pls\b)"
+            r"\s*(?!@)[^\s@，,。！？!?；;]",
+            after,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _audit_text_mentions(
+    text: str,
+    pattern,
+    handle_map: dict[str, str],
+    *,
+    apply_guard: bool,
+) -> list[str]:
+    if not isinstance(text, str) or pattern is None:
+        return []
+    targets: list[str] = []
+    for segment in AUDIT_UNANSWERED_CLAUSE_SPLIT_RE.split(text):
+        if not segment:
+            continue
+        mentions = _audit_segment_mentions(segment, pattern, handle_map)
+        if not mentions:
+            continue
+        guarded = apply_guard and bool(
+            AUDIT_UNANSWERED_THANKS_CC_RE.search(segment)
+        )
+        for target, start, end in mentions:
+            if guarded and not _audit_direct_request_to_mention(
+                segment, start, end
+            ):
+                continue
+            targets.append(target)
+    return targets
+
+
+def _audit_thread_owner_map(bot_rows: list[dict]) -> dict[str, str]:
+    owners: dict[str, str] = {}
+    for row in bot_rows:
+        if row.get("deleted") or row.get("malformed"):
+            continue
+        config = row.get("config")
+        if not isinstance(config, dict):
+            continue
+        owner = config.get("threadOf")
+        row_id = row.get("id")
+        if isinstance(row_id, str) and isinstance(owner, str) and owner:
+            owners[row_id] = owner
+    return owners
+
+
+def _audit_linked_report_seqs(
+    groups: list[dict], entries: list[dict], bot_rows: list[dict]
+) -> set:
+    group_members = {
+        group["id"]: set(group["config"]["members"])
+        for group in groups
+        if not _audit_is_thread_lane_group(group)
+    }
+    if not group_members:
+        return set()
+    ordered = sorted(
+        entries,
+        key=lambda entry: entry.get("seq")
+        if isinstance(entry.get("seq"), int)
+        else 0,
+    )
+    lane_entries: dict[str, list[dict]] = {}
+    for entry in ordered:
+        lane_entries.setdefault(entry.get("bot_id"), []).append(entry)
+    starts: dict[tuple[str, str, str], list[dict]] = {}
+    for group_id, members in group_members.items():
+        for entry in lane_entries.get(group_id, []):
+            if entry.get("kind") != "agent":
+                continue
+            data = entry.get("data")
+            if not isinstance(data, dict):
+                continue
+            author = data.get("author")
+            if not isinstance(author, str) or author not in members:
+                continue
+            group_task = data.get("groupTask")
+            if not isinstance(group_task, dict):
+                continue
+            if group_task.get("status") != "started":
+                continue
+            title = group_task.get("title")
+            if not isinstance(title, str) or not title.strip():
+                continue
+            starts.setdefault((group_id, author, title.strip()), []).append(entry)
+    thread_owner = _audit_thread_owner_map(bot_rows)
+    parsed_threads: list[dict] = []
+    for thread_id, owner in thread_owner.items():
+        lane = lane_entries.get(thread_id, [])
+        if not lane:
+            continue
+        first_user = next(
+            (entry for entry in lane if entry.get("kind") == "user"), None
+        )
+        if first_user is None:
+            continue
+        user_data = first_user.get("data")
+        if not isinstance(user_data, dict):
+            continue
+        user_text = user_data.get("text")
+        if not isinstance(user_text, str):
+            continue
+        title_match = AUDIT_UNANSWERED_TASK_TITLE_RE.search(user_text)
+        if title_match is None:
+            continue
+        title = html.unescape(title_match.group(1)).strip()
+        if not title:
+            continue
+        completions = []
+        for entry in lane:
+            if entry.get("kind") != "agent":
+                continue
+            data = entry.get("data")
+            if not isinstance(data, dict) or data.get("final") is not True:
+                continue
+            text = data.get("text")
+            if (
+                not isinstance(text, str)
+                or not text.strip()
+                or text.strip() == "(pass)"
+            ):
+                continue
+            completions.append(entry)
+        if len(completions) != 1:
+            continue
+        parsed_threads.append(
+            {
+                "id": thread_id,
+                "owner": owner,
+                "title": title,
+                "completion": completions[0],
+            }
+        )
+    title_counts: dict[tuple[str, str], int] = {}
+    for thread in parsed_threads:
+        key = (thread["owner"], thread["title"])
+        title_counts[key] = title_counts.get(key, 0) + 1
+    matched: list = []
+    for thread in parsed_threads:
+        key = (thread["owner"], thread["title"])
+        if title_counts.get(key) != 1:
+            continue
+        owner = thread["owner"]
+        completion = thread["completion"]
+        c_seq = completion.get("seq")
+        c_ms = completion.get("created_at")
+        if not isinstance(c_seq, int) or c_ms is None:
+            continue
+        for group_id, members in group_members.items():
+            if owner not in members:
+                continue
+            start_entries = starts.get((group_id, owner, thread["title"]), [])
+            if len(start_entries) != 1:
+                continue
+            start_seq = start_entries[0].get("seq")
+            if not isinstance(start_seq, int) or start_seq >= c_seq:
+                continue
+            group_user_seqs = [
+                item.get("seq")
+                for item in lane_entries.get(group_id, [])
+                if item.get("kind") == "user"
+                and isinstance(item.get("seq"), int)
+            ]
+            reports = []
+            for entry in lane_entries.get(group_id, []):
+                if entry.get("kind") != "agent":
+                    continue
+                seq = entry.get("seq")
+                if not isinstance(seq, int) or seq <= c_seq:
+                    continue
+                if any(c_seq < user_seq < seq for user_seq in group_user_seqs):
+                    continue
+                data = entry.get("data")
+                if not isinstance(data, dict) or data.get("author") != owner:
+                    continue
+                text = data.get("text")
+                if (
+                    not isinstance(text, str)
+                    or not text.strip()
+                    or text.strip() == "(pass)"
+                ):
+                    continue
+                group_task = data.get("groupTask")
+                if (
+                    isinstance(group_task, dict)
+                    and group_task.get("status") == "started"
+                ):
+                    continue
+                report_ms = entry.get("created_at")
+                if (
+                    report_ms is None
+                    or report_ms < c_ms
+                    or report_ms > c_ms + AUDIT_UNANSWERED_WAVE_WINDOW_MS
+                ):
+                    continue
+                reports.append(entry)
+            if not reports:
+                continue
+            reports.sort(key=lambda item: item.get("seq", 0))
+            matched.append(reports[0].get("seq"))
+    counts: dict = {}
+    for seq in matched:
+        counts[seq] = counts.get(seq, 0) + 1
+    return {seq for seq, count in counts.items() if count == 1}
+
+
+def _audit_target_active(
+    target: str,
+    group_id: str,
+    mention_seq: int,
+    mention_ms: float,
+    end_ms: float,
+    lane_entries: dict[str, list[dict]],
+    thread_ids: tuple[str, ...],
+) -> bool:
+    for entry in lane_entries.get(group_id, []):
+        seq = entry.get("seq")
+        created = entry.get("created_at")
+        if (
+            not isinstance(seq, int)
+            or seq <= mention_seq
+            or created is None
+            or created < mention_ms
+            or created > end_ms
+        ):
+            continue
+        data = entry.get("data")
+        if isinstance(data, dict) and data.get("author") == target:
+            return True
+    for thread_id in thread_ids:
+        for entry in lane_entries.get(thread_id, []):
+            seq = entry.get("seq")
+            created = entry.get("created_at")
+            if (
+                not isinstance(seq, int)
+                or seq <= mention_seq
+                or created is None
+                or created < mention_ms
+                or created > end_ms
+            ):
+                continue
+            return True
+    return False
+
+
+def _audit_metric_unanswered_agent_mentions(
+    groups: list[dict],
+    entries: list[dict],
+    bot_rows: list[dict],
+    since_ms: float,
+    until_ms: float,
+) -> tuple[str, str, bool]:
+    group_members = {
+        group["id"]: set(group["config"]["members"])
+        for group in groups
+        if not _audit_is_thread_lane_group(group)
+    }
+    if not group_members:
+        return "ok", "count=0", False
+    mention_maps = {
+        group_id: _audit_compile_group_mentions(bot_rows, members)
+        for group_id, members in group_members.items()
+    }
+    linked_reports = _audit_linked_report_seqs(groups, entries, bot_rows)
+    thread_owner = _audit_thread_owner_map(bot_rows)
+    threads_by_owner: dict[str, list[str]] = {}
+    for thread_id, owner in thread_owner.items():
+        threads_by_owner.setdefault(owner, []).append(thread_id)
+    lane_entries: dict[str, list[dict]] = {}
+    for entry in entries:
+        lane_entries.setdefault(entry.get("bot_id"), []).append(entry)
+    ordered = sorted(
+        entries,
+        key=lambda entry: entry.get("seq")
+        if isinstance(entry.get("seq"), int)
+        else 0,
+    )
+    active: dict[str, dict] = {}
+    flagged: set = set()
+    for entry in ordered:
+        group_id = entry.get("bot_id")
+        if group_id not in group_members:
+            continue
+        created = entry.get("created_at")
+        if created is None:
+            continue
+        kind = entry.get("kind")
+        if kind == "user":
+            active.pop(group_id, None)
+            continue
+        current = active.get(group_id)
+        if (
+            current is not None
+            and created > current["time"] + AUDIT_UNANSWERED_WAVE_WINDOW_MS
+        ):
+            active.pop(group_id, None)
+            current = None
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        author = data.get("author")
+        text = data.get("text")
+        if (
+            kind == "agent"
+            and isinstance(author, str)
+            and author in group_members[group_id]
+        ):
+            if isinstance(text, str) and text.strip() not in ("", "(pass)"):
+                if entry.get("seq") in linked_reports or text.startswith("Finished:"):
+                    pattern, handle_map = mention_maps[group_id]
+                    report_mentions = set()
+                    if pattern is not None:
+                        report_mentions.update(
+                            _audit_text_mentions(
+                                text, pattern, handle_map, apply_guard=False
+                            )
+                        )
+                    active[group_id] = {
+                        "seq": entry.get("seq"),
+                        "time": created,
+                        "author": author,
+                        "mentions": report_mentions,
+                    }
+                    continue
+        if current is None or kind != "agent":
+            continue
+        if not isinstance(author, str) or author not in group_members[group_id]:
+            continue
+        if not isinstance(text, str) or text.strip() in ("", "(pass)"):
+            continue
+        if author == current["author"] or created < current["time"]:
+            continue
+        if author not in current["mentions"]:
+            continue
+        if created < since_ms or created > until_ms:
+            continue
+        if created + AUDIT_UNANSWERED_TARGET_WINDOW_MS > until_ms:
+            continue
+        pattern, handle_map = mention_maps[group_id]
+        if pattern is None:
+            continue
+        targets = _audit_text_mentions(text, pattern, handle_map, apply_guard=True)
+        end_ms = created + AUDIT_UNANSWERED_TARGET_WINDOW_MS
+        for target in targets:
+            if (
+                target == author
+                or target == current["author"]
+                or target in current["mentions"]
+            ):
+                continue
+            if _audit_target_active(
+                target,
+                group_id,
+                entry.get("seq"),
+                created,
+                end_ms,
+                lane_entries,
+                tuple(threads_by_owner.get(target, ())),
+            ):
+                continue
+            flagged.add(entry.get("seq"))
+            break
+    seqs = sorted(seq for seq in flagged if isinstance(seq, int))
+    if seqs:
+        detail = f"count={len(seqs)} seqs={_audit_seqs(seqs)}"
+        return "WARN", detail, True
+    return "ok", "count=0", False
+
+
 def command_doctor_audit_io(
     args, codync_home: Path, profile_path: Path, manifests_dir: Path
 ) -> int:
@@ -1741,10 +2196,19 @@ def command_doctor_audit_io(
     until_ms = int(time.time() * 1000)
     since_ms = until_ms - hours * 3600 * 1000
     try:
-        entries = _host.load_window_entries(db_path, since_ms, until_ms)
+        link_entries = _host.load_window_entries(
+            db_path,
+            since_ms - AUDIT_UNANSWERED_REPORT_LINK_LOOKBACK_MS,
+            until_ms,
+        )
     except _host.HostError:
         fail(2, "entries", "cannot read window entries")
         return finish()
+    entries = [
+        entry
+        for entry in link_entries
+        if since_ms <= entry["created_at"] <= until_ms
+    ]
     admin_ids = {context["admin_id"], context["admin_target"]}
     aliases = _audit_admin_aliases(context["admin_row"], profile)
     mention_re = _audit_mention_regex(aliases)
@@ -1784,6 +2248,12 @@ def command_doctor_audit_io(
         "group_bot_msg_over_byte_limit",
         _audit_metric_group_bot_bytes(
             groups, entries, context["role_map"]
+        ),
+    )
+    add_metric(
+        "unanswered_agent_mentions",
+        _audit_metric_unanswered_agent_mentions(
+            groups, link_entries, bot_rows, since_ms, until_ms
         ),
     )
     return finish(warnings)

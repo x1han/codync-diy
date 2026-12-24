@@ -184,15 +184,19 @@ def load_window_entries(
 ) -> list[dict]:
     """Load entries within [since_ms, until_ms] read-only.
 
-    ``created_at`` is normally epoch milliseconds; numeric strings/floats are
-    tolerated and the range is enforced in Python.  Malformed JSON ``data``
-    rows are kept with ``data=None`` and ``malformed=True``.
+    ``created_at`` is epoch milliseconds in the host schema (INTEGER); the
+    range is prefilted in SQL and validated again in Python.  Numeric strings
+    and floats are tolerated on read.  Malformed JSON ``data`` rows are kept
+    with ``data=None`` and ``malformed=True``.  This is one table scan, not an
+    indexed lookup unless the host schema adds an index on ``created_at``.
     """
     connection = connect_ro(db_path)
     try:
         rows = connection.execute(
             "select seq, bot_id, kind, turn, created_at, data "
-            "from entries order by seq"
+            "from entries where created_at >= ? and created_at <= ? "
+            "order by seq",
+            (since_ms, until_ms),
         ).fetchall()
     except sqlite3.Error as error:
         raise HostError(
