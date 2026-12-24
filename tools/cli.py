@@ -23,6 +23,7 @@ from core.projection import (  # noqa: E402
     command_gc,
     command_init,
     command_intake_save,
+    command_intake_sync,
     command_rollback,
     command_run,
     command_status,
@@ -220,6 +221,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         help="team_profile.json path (default: $CODYNC_HOME/diy/team_profile.json)",
     )
+    intake_sync = intake_sub.add_parser(
+        "sync",
+        help="incrementally archive long unanswered human batches to read-only "
+        "inbox files and update LATEST.json (read-only SQLite, no host API)",
+    )
+    intake_sync.add_argument(
+        "--bootstrap-last-seq",
+        type=int,
+        help="initialize missing intake state and scan entries after seq N (N >= 0)",
+    )
+    intake_sync.add_argument(
+        "--codync-home",
+        help="Codync home directory (default: CODYNC_HOME or ~/.codync)",
+    )
+    intake_sync.add_argument(
+        "--profile",
+        help="team_profile.json path (default: $CODYNC_HOME/diy/team_profile.json)",
+    )
     return parser
 
 
@@ -245,6 +264,8 @@ def main(argv=None) -> int:
         "intake": command_intake_save,
     }
     try:
+        if args.command == "intake" and getattr(args, "intake_command", None) == "sync":
+            return command_intake_sync(args)
         return handlers[args.command](args)
     except CliError as error:
         codync_home = resolve_codync_home(getattr(args, "codync_home", None))

@@ -385,6 +385,136 @@ MUTANTS = [
         "        if regex.search(line):",
         "        if False:",
     ),
+    (
+        "intake sync archive threshold includes 1600 boundary",
+        "tests",
+        "test_intake_sync_threshold_watermarks_and_merge_followups",
+        "core/projection.py",
+        "def _intake_sync_should_archive(raw_bytes: int) -> bool:\n"
+        "    return raw_bytes > INTAKE_SYNC_ARCHIVE_THRESHOLD",
+        "def _intake_sync_should_archive(raw_bytes: int) -> bool:\n"
+        "    return raw_bytes >= INTAKE_SYNC_ARCHIVE_THRESHOLD",
+    ),
+    (
+        "intake sync trailing short open batch advances watermark",
+        "tests",
+        "test_intake_sync_threshold_watermarks_and_merge_followups",
+        "core/projection.py",
+        "        else:\n"
+        "            skipped += 1\n"
+        "    else:\n"
+        "        watermark = last_scanned_seq",
+        "        else:\n"
+        "            skipped += 1\n"
+        "            watermark = last_scanned_seq\n"
+        "    else:\n"
+        "        watermark = last_scanned_seq",
+    ),
+    (
+        "intake sync completed agent watermark advance disabled",
+        "tests",
+        "test_intake_sync_threshold_watermarks_and_merge_followups",
+        "core/projection.py",
+        "                        watermark = row_seq",
+        "                        watermark = start_seq",
+    ),
+    (
+        "intake sync default host filter disabled",
+        "tests",
+        "test_intake_sync_filters_malformed_host_tools_and_fails_closed",
+        "core/projection.py",
+        '    if data.get("from") == "host":\n        return False',
+        '    if False:\n        return False',
+    ),
+    (
+        "intake sync LATEST unchanged archive list rewrite disabled",
+        "tests",
+        "test_intake_sync_latest_not_rewritten_when_list_unchanged",
+        "core/projection.py",
+        "        if updated_archives != existing_archives:",
+        "        if True:",
+    ),
+    (
+        "intake sync LATEST trim to newest 50 disabled",
+        "tests",
+        "test_intake_sync_latest_trims_to_newest_fifty",
+        "core/projection.py",
+        "    if len(ordered) > INTAKE_SYNC_LATEST_LIMIT:\n"
+        "        ordered = ordered[-INTAKE_SYNC_LATEST_LIMIT:]",
+        "    if False:\n"
+        "        ordered = ordered[-INTAKE_SYNC_LATEST_LIMIT:]",
+    ),
+    (
+        "intake sync LATEST path dedupe disabled",
+        "tests",
+        "test_intake_sync_latest_merge_dedupe_sort_and_preview",
+        "core/projection.py",
+        "    by_path: dict[str, dict] = {}\n"
+        "    for item in list(existing) + list(new_items):\n"
+        '        by_path[item["path"]] = item\n'
+        "    ordered = sorted(\n"
+        "        by_path.values(),\n"
+        '        key=lambda item: (item["last_seq"], item["first_seq"], item["path"]),\n'
+        "    )",
+        "    by_path: dict[str, dict] = {}\n"
+        "    for item in list(existing) + list(new_items):\n"
+        '        by_path[item["path"]] = item\n'
+        "    ordered = sorted(\n"
+        "        list(existing) + list(new_items),\n"
+        '        key=lambda item: (item["last_seq"], item["first_seq"], item["path"]),\n'
+        "    )",
+    ),
+    (
+        "intake sync state rewrite on no-op enabled",
+        "tests",
+        "test_intake_sync_noop_preserves_bytes_and_mtimes",
+        "core/projection.py",
+        "    if previous_last_seq is None or watermark != previous_last_seq:",
+        "    if True:",
+    ),
+    (
+        "intake sync exclusive lock acquisition skipped",
+        "tests",
+        "test_intake_sync_lock_exclusivity_redaction_and_no_host_api",
+        "core/projection.py",
+        "        with file_lock(\n"
+        "            lock_path,\n"
+        "            timeout=INTAKE_SYNC_LOCK_TIMEOUT,\n"
+        '            name="intake sync",\n'
+        "            mode=0o600,\n"
+        "        ):\n"
+        "            return _intake_sync_run_locked(\n"
+        "                codync_home=codync_home,\n"
+        "                home_real=home_real,\n"
+        "                db_path=db_path,\n"
+        "                group=group,\n"
+        "                state_path=state_path,\n"
+        "                latest_path=latest_path,\n"
+        "                bootstrap=bootstrap,\n"
+        "            )",
+        "        if True:\n"
+        "            return _intake_sync_run_locked(\n"
+        "                codync_home=codync_home,\n"
+        "                home_real=home_real,\n"
+        "                db_path=db_path,\n"
+        "                group=group,\n"
+        "                state_path=state_path,\n"
+        "                latest_path=latest_path,\n"
+        "                bootstrap=bootstrap,\n"
+        "            )",
+    ),
+    (
+        "intake sync preview includes later lines",
+        "tests",
+        "test_intake_sync_latest_merge_dedupe_sort_and_preview",
+        "core/projection.py",
+        "def _intake_sync_preview(entry: dict) -> str:\n"
+        '    lines = entry["text"].splitlines()\n'
+        '    first_line = lines[0] if lines else ""\n'
+        "    return first_line.strip()[:INTAKE_SYNC_PREVIEW_MAX_CHARS]",
+        "def _intake_sync_preview(entry: dict) -> str:\n"
+        '    return entry["text"].strip()[:INTAKE_SYNC_PREVIEW_MAX_CHARS]',
+    ),
 ]
 
 

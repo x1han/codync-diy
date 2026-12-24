@@ -181,6 +181,7 @@ def file_lock(
     *,
     timeout: float = 30.0,
     name: str | None = None,
+    mode: int = 0o666,
 ) -> Iterator[None]:
     """Non-blocking flock/msvcrt lock with bounded retry timeout."""
     if fcntl is None and msvcrt is None:  # pragma: no cover
@@ -192,8 +193,13 @@ def file_lock(
     handle: int | None = None
     while True:
         if fcntl is not None:
-            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o666)
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, mode)
             try:
+                if mode != 0o666:
+                    try:
+                        os.chmod(str(path), mode)
+                    except OSError:
+                        pass
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 handle = fd
                 break
@@ -209,8 +215,13 @@ def file_lock(
                 os.close(fd)
                 raise
         else:  # pragma: no cover - Windows best-effort
-            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o666)
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, mode)
             try:
+                if mode != 0o666:
+                    try:
+                        os.chmod(str(path), mode)
+                    except OSError:
+                        pass
                 if os.fstat(fd).st_size == 0:
                     os.write(fd, b"\0")
                 os.lseek(fd, 0, os.SEEK_SET)

@@ -112,7 +112,7 @@ class SchemaTests(unittest.TestCase):
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
         root = data["root"]
-        self.assertEqual(root["version"], "0.6.1")
+        self.assertEqual(root["version"], "0.6.2")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertTrue((ROOT / root["entry"]).is_file())
@@ -166,7 +166,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("rollback", " ".join(bpc_manage["requirements"]))
         self.assertIn("on_demand", " ".join(bpc_manage["requirements"]))
         root = data["root"]
-        self.assertEqual(root["version"], "0.6.1")
+        self.assertEqual(root["version"], "0.6.2")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertIsInstance(root["requirements"], list)
@@ -926,7 +926,7 @@ class RootCliTests(unittest.TestCase):
     def test_cli_help_version_and_usage_exit_code(self):
         version = self.run_cli(["--version"], direct=True)
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.1")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.2")
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
         for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc", "collab", "intake"):
@@ -2039,7 +2039,7 @@ class SharedCoreTests(unittest.TestCase):
 
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["name"], "codync-diy")
-        self.assertEqual(data["project"]["version"], "0.6.1")
+        self.assertEqual(data["project"]["version"], "0.6.2")
         self.assertEqual(data["project"]["requires-python"], ">=3.12")
         self.assertEqual(data["project"]["dependencies"], [])
         self.assertEqual(
@@ -2054,8 +2054,8 @@ class SharedCoreTests(unittest.TestCase):
         from core import projection
         from tools import cli
 
-        self.assertEqual(projection.VERSION, "0.6.1")
-        self.assertEqual(cli.VERSION, "0.6.1")
+        self.assertEqual(projection.VERSION, "0.6.2")
+        self.assertEqual(cli.VERSION, "0.6.2")
 
 
 class GovernanceModeTests(unittest.TestCase):
@@ -4178,3 +4178,1129 @@ class IntakeSaveTests(unittest.TestCase):
         missing_profile = self.run_intake([])
         self.assertEqual(missing_profile.returncode, 2)
         self.assertNotIn("Traceback", missing_profile.stderr)
+
+
+class IntakeSyncTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+
+        self._td = tempfile.TemporaryDirectory(prefix="codync-intake-sync-")
+        self.base = Path(self._td.name)
+        self.addCleanup(self._cleanup)
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.db_path = self.home / "codync.db"
+        self.profile_path = self.home / "diy" / "team_profile.json"
+        self.profile_path.parent.mkdir(parents=True)
+        self.admin_id = "bot-admin-0001"
+        self.lead_id = "bot-lead-0001"
+        self.worker_id = "bot-worker-0001"
+        self.lens_id = "bot-lens-0001"
+        self.group_id = "group-example-0001"
+        self.other_group_id = "group-other-0001"
+        self.created_ms = int(
+            datetime(2026, 1, 2, 0, 30, tzinfo=timezone.utc).timestamp() * 1000
+        )
+        self.write_profile()
+        self.write_db()
+
+    def _cleanup(self):
+        if self.base.exists():
+            for current, dirs, files in os.walk(self.base, topdown=False):
+                for name in files:
+                    try:
+                        os.chmod(Path(current) / name, 0o666)
+                    except OSError:
+                        pass
+                for name in dirs:
+                    try:
+                        os.chmod(Path(current) / name, 0o700)
+                    except OSError:
+                        pass
+        self._td.cleanup()
+
+    def write_profile(self, *, blackboard=True, primary_group=None):
+        data = json.loads(
+            (ROOT / "schemas" / "examples" / "team_profile.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        if blackboard:
+            data["blackboard"]["primary_group"] = (
+                self.group_id if primary_group is None else primary_group
+            )
+        else:
+            data.pop("blackboard", None)
+        self.profile_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    def write_db(self, entries=()):
+        if self.db_path.exists():
+            self.db_path.unlink()
+        connection = sqlite3.connect(str(self.db_path))
+        try:
+            connection.execute(
+                "create table bots (id text primary key, deleted integer default 0, config text)"
+            )
+            connection.execute(
+                "create table entries (seq integer primary key, bot_id text, kind text, "
+                "turn integer, created_at text, data text)"
+            )
+            connection.execute("create table kv (k text primary key, v text)")
+            bots = [
+                (self.admin_id, 0, {"name": "Example Admin", "kind": "agent"}),
+                (self.lead_id, 0, {"name": "Example Lead", "kind": "agent"}),
+                (self.worker_id, 0, {"name": "Example Worker", "kind": "agent"}),
+                (self.lens_id, 0, {"name": "Example Lens", "kind": "agent"}),
+                (
+                    self.group_id,
+                    0,
+                    {
+                        "name": "Example Team",
+                        "kind": "group",
+                        "members": [
+                            self.admin_id,
+                            self.lead_id,
+                            self.worker_id,
+                            self.lens_id,
+                        ],
+                    },
+                ),
+            ]
+            for bot_id, bot_deleted, config in bots:
+                connection.execute(
+                    "insert into bots (id, deleted, config) values (?, ?, ?)",
+                    (bot_id, bot_deleted, json.dumps(config)),
+                )
+            for spec in entries:
+                if len(spec) == 4:
+                    seq, bot_id, kind, data = spec
+                    created_at = self.created_ms
+                else:
+                    seq, bot_id, kind, data, created_at = spec
+                if data is None:
+                    raw_data = None
+                elif isinstance(data, str):
+                    raw_data = data
+                else:
+                    raw_data = json.dumps(data)
+                connection.execute(
+                    "insert into entries (seq, bot_id, kind, turn, created_at, data) "
+                    "values (?, ?, ?, ?, ?, ?)",
+                    (seq, bot_id, kind, seq, created_at, raw_data),
+                )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def reset_sync_state(self):
+        diy = self.home / "diy"
+        for name in ("intake-state.json", "intake-sync.lock"):
+            path = diy / name
+            if path.exists() or path.is_symlink():
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+                path.unlink()
+        shared = self.home / "shared"
+        if shared.exists():
+            for current, dirs, files in os.walk(shared, topdown=False):
+                for name in files:
+                    try:
+                        os.chmod(Path(current) / name, 0o666)
+                    except OSError:
+                        pass
+                for name in dirs:
+                    try:
+                        os.chmod(Path(current) / name, 0o700)
+                    except OSError:
+                        pass
+            shutil.rmtree(shared)
+
+    def home_real(self):
+        return Path(os.path.realpath(str(self.home)))
+
+    def inbox_dir(self):
+        return self.home_real() / "shared" / "inbox"
+
+    def state_path(self):
+        return self.home_real() / "diy" / "intake-state.json"
+
+    def latest_path(self):
+        return self.inbox_dir() / "LATEST.json"
+
+    def lock_path(self):
+        return self.home_real() / "diy" / "intake-sync.lock"
+
+    def read_json(self, path):
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def write_state(
+        self, last_seq, *, group_id=None, updated_at="2026-01-01T00:00:00Z"
+    ):
+        data = {
+            "version": 1,
+            "group_id": self.group_id if group_id is None else group_id,
+            "last_seq": last_seq,
+            "updated_at": updated_at,
+        }
+        self.state_path().parent.mkdir(parents=True, exist_ok=True)
+        self.state_path().write_bytes(
+            (
+                json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+        )
+        if os.name == "posix":
+            os.chmod(self.state_path(), 0o600)
+
+    def write_latest_raw(self, payload):
+        self.inbox_dir().mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(self.inbox_dir(), 0o700)
+        if isinstance(payload, bytes):
+            data = payload
+        else:
+            data = (
+                json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+        self.latest_path().write_bytes(data)
+        if os.name == "posix":
+            os.chmod(self.latest_path(), 0o600)
+
+    def run_sync(self, extra=None, *, home=None):
+        active_home = self.home if home is None else home
+        env = os.environ.copy()
+        env["CODYNC_HOME"] = str(active_home)
+        env["CODYNC_PORT"] = "1"
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            env.pop(key, None)
+        command = [
+            sys.executable,
+            str(ROOT_SCRIPT),
+            "intake",
+            "sync",
+            "--codync-home",
+            str(active_home),
+        ] + list(extra or [])
+        return subprocess.run(
+            command,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
+    def framed_record(self, seq, text):
+        raw = text.encode("utf-8")
+        return (
+            f"<!-- codync-diy intake seq={seq} bytes={len(raw)} -->\n".encode("utf-8")
+            + raw
+            + f"\n<!-- /codync-diy intake seq={seq} -->\n".encode("utf-8")
+        )
+
+    def archive_line(self, status, path, data, seq_text):
+        return (
+            f"codync-diy intake sync: archive status={status} "
+            f"path={json.dumps(str(path), ensure_ascii=False)} "
+            f"sha256={hashlib.sha256(data).hexdigest()} "
+            f"seq={seq_text} bytes={len(data)}"
+        )
+
+    def summary_line(self, scanned, archived, skipped, last_seq):
+        return (
+            f"codync-diy intake sync: status=ok scanned={scanned} "
+            f"archived={archived} skipped={skipped} last_seq={last_seq}"
+        )
+
+    def test_intake_sync_bootstrap_backfill_exact_single_batch_and_modes(self):
+        single_text = "First line\n" + "a" * 1600
+        batch_one = "Batch first\n" + "b" * 800
+        batch_two = "Batch second\n" + "c" * 800
+        second_day_ms = self.created_ms + 24 * 3600 * 1000
+        self.write_db(
+            [
+                (
+                    1000,
+                    self.group_id,
+                    "user",
+                    {"text": "before bootstrap " + "z" * 2000},
+                ),
+                (
+                    1001,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (45397, self.group_id, "user", {"text": single_text}),
+                (
+                    45398,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (45400, self.group_id, "user", {"text": batch_one}),
+                (
+                    45401,
+                    self.group_id,
+                    "user",
+                    {"text": batch_two},
+                    second_day_ms,
+                ),
+                (
+                    45402,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        before_bytes = self.db_path.read_bytes()
+        before_stat = self.db_path.stat()
+        single_data = single_text.encode("utf-8")
+        batch_data = self.framed_record(45400, batch_one) + self.framed_record(
+            45401, batch_two
+        )
+        single_path = self.inbox_dir() / "2026-01-02-45397.md"
+        batch_path = self.inbox_dir() / "2026-01-02-45400-45401.md"
+        proc = self.run_sync(["--bootstrap-last-seq", "45000"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                self.archive_line("saved", single_path, single_data, "45397"),
+                self.archive_line(
+                    "saved", batch_path, batch_data, "45400-45401"
+                ),
+                self.summary_line(5, 2, 0, 45402),
+            ],
+        )
+        self.assertEqual(single_path.read_bytes(), single_data)
+        self.assertEqual(batch_path.read_bytes(), batch_data)
+        state = self.read_json(self.state_path())
+        self.assertEqual(state["version"], 1)
+        self.assertEqual(state["group_id"], self.group_id)
+        self.assertEqual(state["last_seq"], 45402)
+        self.assertTrue(state["updated_at"].endswith("Z"))
+        latest = self.read_json(self.latest_path())
+        self.assertEqual(latest["version"], 1)
+        self.assertTrue(latest["updated_at"].endswith("Z"))
+        archives = latest["archives"]
+        self.assertEqual(len(archives), 2)
+        self.assertEqual(
+            [item["path"] for item in archives], [str(single_path), str(batch_path)]
+        )
+        self.assertEqual(
+            archives[0],
+            {
+                "seq": 45397,
+                "first_seq": 45397,
+                "last_seq": 45397,
+                "created_at": "2026-01-02T00:30:00Z",
+                "bytes": len(single_data),
+                "sha256": hashlib.sha256(single_data).hexdigest(),
+                "path": str(single_path),
+                "preview": "First line",
+            },
+        )
+        self.assertEqual(
+            archives[1],
+            {
+                "seq": 45400,
+                "first_seq": 45400,
+                "last_seq": 45401,
+                "created_at": "2026-01-02T00:30:00Z",
+                "bytes": len(batch_data),
+                "sha256": hashlib.sha256(batch_data).hexdigest(),
+                "path": str(batch_path),
+                "preview": "Batch first",
+            },
+        )
+        self.assertEqual(
+            sorted(path.name for path in self.inbox_dir().iterdir()),
+            ["2026-01-02-45397.md", "2026-01-02-45400-45401.md", "LATEST.json"],
+        )
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(self.state_path().stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(self.latest_path().stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(self.inbox_dir().stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(single_path.stat().st_mode), 0o444)
+            self.assertEqual(stat.S_IMODE(batch_path.stat().st_mode), 0o444)
+            self.assertEqual(stat.S_IMODE(self.lock_path().stat().st_mode), 0o600)
+            self.assertEqual(
+                stat.S_IMODE(self.state_path().parent.stat().st_mode), 0o700
+            )
+        self.assertEqual(self.db_path.read_bytes(), before_bytes)
+        self.assertEqual(self.db_path.stat().st_mtime_ns, before_stat.st_mtime_ns)
+
+    def test_intake_sync_bootstrap_excludes_seed_and_includes_next_seq(self):
+        text = "after seed\n" + "s" * 1600
+        self.write_db(
+            [
+                (45396, self.group_id, "user", {"text": "seed\n" + "x" * 1600}),
+                (45397, self.group_id, "user", {"text": text}),
+                (
+                    45398,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "45396"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        path = self.inbox_dir() / "2026-01-02-45397.md"
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                self.archive_line("saved", path, text.encode("utf-8"), "45397"),
+                self.summary_line(2, 1, 0, 45398),
+            ],
+        )
+        self.assertEqual(path.read_bytes(), text.encode("utf-8"))
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 45398)
+        self.assertEqual(
+            sorted(p.name for p in self.inbox_dir().iterdir()),
+            ["2026-01-02-45397.md", "LATEST.json"],
+        )
+
+    def test_intake_sync_threshold_watermarks_and_merge_followups(self):
+        # 1600 raw bytes is skipped; 1601 raw bytes is archived.
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": "a" * 1600}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [self.summary_line(2, 0, 1, 2)])
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 2)
+        self.assertFalse((self.home / "shared").exists())
+
+        self.reset_sync_state()
+        self.write_db(
+            [
+                (10, self.group_id, "user", {"text": "b" * 1601}),
+                (
+                    11,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        path = self.inbox_dir() / "2026-01-02-10.md"
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                self.archive_line("saved", path, b"b" * 1601, "10"),
+                self.summary_line(2, 1, 0, 11),
+            ],
+        )
+        self.assertEqual(path.read_bytes(), b"b" * 1601)
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 11)
+
+        # Short closed batch skipped, watermark advances to completed agent.
+        self.reset_sync_state()
+        self.write_db(
+            [
+                (20, self.group_id, "user", {"text": "one"}),
+                (21, self.group_id, "user", {"text": "two"}),
+                (
+                    22,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [self.summary_line(3, 0, 1, 22)])
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 22)
+
+        # Trailing long open batch followed by a non-final agent is archived and
+        # advances watermark to max scanned seq.
+        self.reset_sync_state()
+        self.write_db(
+            [
+                (30, self.group_id, "user", {"text": "c" * 1601}),
+                (
+                    31,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": False, "text": "progress"},
+                ),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        path = self.inbox_dir() / "2026-01-02-30.md"
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                self.archive_line("saved", path, b"c" * 1601, "30"),
+                self.summary_line(2, 1, 0, 31),
+            ],
+        )
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 31)
+
+        # Trailing short open batch is not advanced; the next tick merges the
+        # follow-up until the completed agent closes it.
+        self.reset_sync_state()
+        self.write_db(
+            [
+                (40, self.group_id, "user", {"text": "short"}),
+                (
+                    41,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": False, "text": "progress"},
+                ),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [self.summary_line(2, 0, 1, 0)])
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 0)
+        self.assertFalse((self.home / "shared").exists())
+        self.write_db(
+            [
+                (40, self.group_id, "user", {"text": "short"}),
+                (
+                    41,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": False, "text": "progress"},
+                ),
+                (42, self.group_id, "user", {"text": "d" * 1600}),
+                (
+                    43,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        proc = self.run_sync([])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        path = self.inbox_dir() / "2026-01-02-40-42.md"
+        batch_data = self.framed_record(40, "short") + self.framed_record(
+            42, "d" * 1600
+        )
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                self.archive_line("saved", path, batch_data, "40-42"),
+                self.summary_line(4, 1, 0, 43),
+            ],
+        )
+        self.assertEqual(path.read_bytes(), batch_data)
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 43)
+
+        # Closed short batch followed by trailing short open keeps the closed
+        # agent boundary as watermark.
+        self.reset_sync_state()
+        self.write_db(
+            [
+                (50, self.group_id, "user", {"text": "e" * 100}),
+                (
+                    51,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (52, self.group_id, "user", {"text": "trailing short"}),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [self.summary_line(3, 0, 2, 51)])
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 51)
+
+        # Only non-completed agent rows advance to max scanned seq.
+        self.reset_sync_state()
+        self.write_db(
+            [
+                (
+                    60,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": False, "text": "progress"},
+                ),
+                (61, self.group_id, "agent", {"author": self.worker_id, "text": "x"}),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [self.summary_line(2, 0, 0, 61)])
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 61)
+
+    def test_intake_sync_filters_malformed_host_tools_and_fails_closed(self):
+        self.write_db(
+            [
+                (70, self.group_id, "user", {"from": "host", "text": "h" * 1601}),
+                (
+                    71,
+                    self.group_id,
+                    "user",
+                    {"clientNonce": "outreach-brief-1", "text": "t" * 1601},
+                ),
+                (72, self.group_id, "user", "{bad json"),
+                (73, self.group_id, "user", "[]"),
+                (74, self.group_id, "user", {"text": "human short"}),
+                (75, self.group_id, "agent", "{bad json"),
+                (76, self.group_id, "agent", "[]"),
+                (
+                    77,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [self.summary_line(8, 0, 1, 77)])
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 77)
+        self.assertFalse((self.home / "shared").exists())
+
+        self.reset_sync_state()
+        self.write_db(
+            [
+                (80, self.group_id, "user", {"text": "f" * 1601}),
+                (81, self.group_id, "user", {"text": 7}),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertFalse(self.state_path().exists())
+        self.assertFalse((self.home / "shared").exists())
+
+        self.reset_sync_state()
+        self.write_db([])
+        seeded = self.run_sync(["--bootstrap-last-seq", "5"])
+        self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
+        before_state = self.state_path().read_bytes()
+        before_stat = self.state_path().stat()
+        self.write_db(
+            [
+                (6, self.group_id, "user", {"text": "g" * 1601}),
+                (7, self.group_id, "user", {"text": "bad\ud800"}),
+            ]
+        )
+        proc = self.run_sync([])
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(self.state_path().read_bytes(), before_state)
+        self.assertEqual(self.state_path().stat().st_mtime_ns, before_stat.st_mtime_ns)
+        self.assertFalse((self.home / "shared").exists())
+
+    def test_intake_sync_latest_merge_dedupe_sort_and_preview(self):
+        preview_line = "  Preview line " + "p" * 100
+        text_a = preview_line + "\nsecond line" + "q" * 1500
+        batch_first = "  Batch raw line  \n" + "r" * 700
+        batch_second = "s" * 900
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": text_a}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (3, self.group_id, "user", {"text": batch_first}),
+                (4, self.group_id, "user", {"text": batch_second}),
+                (
+                    5,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(
+            proc.stdout.splitlines()[-1], self.summary_line(5, 2, 0, 5)
+        )
+        latest = self.read_json(self.latest_path())
+        archives = latest["archives"]
+        self.assertEqual(len(archives), 2)
+        self.assertEqual(archives[0]["preview"], preview_line.strip()[:80])
+        self.assertEqual(len(archives[0]["preview"]), 80)
+        self.assertEqual(archives[1]["preview"], "Batch raw line")
+        self.assertNotIn("<!--", archives[1]["preview"])
+        path_a = archives[0]["path"]
+        path_b = archives[1]["path"]
+
+        fake_old = {
+            "seq": 0,
+            "first_seq": 0,
+            "last_seq": 0,
+            "created_at": "2025-12-31T00:00:00Z",
+            "bytes": 10,
+            "sha256": "0" * 64,
+            "path": str(self.base / "old-archive.md"),
+            "preview": "old",
+        }
+        self.write_latest_raw(
+            {
+                "version": 1,
+                "updated_at": "2026-01-02T00:00:00Z",
+                "archives": [
+                    archives[1],
+                    archives[0],
+                    dict(archives[0]),
+                    fake_old,
+                ],
+            }
+        )
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": text_a}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (3, self.group_id, "user", {"text": batch_first}),
+                (4, self.group_id, "user", {"text": batch_second}),
+                (
+                    5,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (6, self.group_id, "user", {"text": "n" * 1601}),
+                (
+                    7,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        proc = self.run_sync([])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        new_path = self.inbox_dir() / "2026-01-02-6.md"
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                self.archive_line("saved", new_path, b"n" * 1601, "6"),
+                self.summary_line(2, 1, 0, 7),
+            ],
+        )
+        merged = self.read_json(self.latest_path())["archives"]
+        self.assertEqual(
+            [item["path"] for item in merged],
+            [fake_old["path"], path_a, path_b, str(new_path)],
+        )
+        self.assertEqual(len({item["path"] for item in merged}), len(merged))
+        self.assertEqual([item["last_seq"] for item in merged], [0, 1, 4, 6])
+
+    def test_intake_sync_latest_trims_to_newest_fifty(self):
+        self.write_state(0)
+        fake_items = []
+        for index in range(1, 51):
+            last_seq = index * 10
+            fake_items.append(
+                {
+                    "seq": last_seq,
+                    "first_seq": last_seq,
+                    "last_seq": last_seq,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "bytes": 10,
+                    "sha256": "0" * 64,
+                    "path": str(self.base / f"old-{index}.md"),
+                    "preview": f"old {index}",
+                }
+            )
+        self.write_latest_raw(
+            {
+                "version": 1,
+                "updated_at": "2026-01-01T00:00:00Z",
+                "archives": fake_items,
+            }
+        )
+        self.write_db(
+            [
+                (600, self.group_id, "user", {"text": "z" * 1601}),
+                (
+                    601,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        proc = self.run_sync([])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        new_path = self.inbox_dir() / "2026-01-02-600.md"
+        self.assertEqual(
+            proc.stdout.splitlines()[-1], self.summary_line(2, 1, 0, 601)
+        )
+        merged = self.read_json(self.latest_path())["archives"]
+        self.assertEqual(len(merged), 50)
+        self.assertEqual(merged[0]["last_seq"], 20)
+        self.assertEqual(merged[-1]["path"], str(new_path))
+        self.assertEqual(merged[-1]["last_seq"], 600)
+        self.assertNotIn(
+            str(self.base / "old-1.md"), [item["path"] for item in merged]
+        )
+        self.assertEqual(
+            [item["last_seq"] for item in merged],
+            [index * 10 for index in range(2, 51)] + [600],
+        )
+
+    def test_intake_sync_noop_preserves_bytes_and_mtimes(self):
+        import time
+
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": "a" * 1601}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        archive_path = self.inbox_dir() / "2026-01-02-1.md"
+        state = self.read_json(self.state_path())
+        state["updated_at"] = "2000-01-01T00:00:00Z"
+        self.state_path().write_bytes(
+            (
+                json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+        )
+        if os.name == "posix":
+            os.chmod(self.state_path(), 0o600)
+        latest = self.read_json(self.latest_path())
+        latest["updated_at"] = "2000-01-01T00:00:00Z"
+        self.latest_path().write_bytes(
+            (
+                json.dumps(latest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+        )
+        if os.name == "posix":
+            os.chmod(self.latest_path(), 0o600)
+        state_before = self.state_path().read_bytes()
+        latest_before = self.latest_path().read_bytes()
+        archive_before = archive_path.read_bytes()
+        state_mtime = self.state_path().stat().st_mtime_ns
+        latest_mtime = self.latest_path().stat().st_mtime_ns
+        archive_mtime = archive_path.stat().st_mtime_ns
+        time.sleep(0.02)
+        again = self.run_sync([])
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(again.stdout.splitlines(), [self.summary_line(0, 0, 0, 2)])
+        self.assertEqual(self.state_path().read_bytes(), state_before)
+        self.assertEqual(self.latest_path().read_bytes(), latest_before)
+        self.assertEqual(archive_path.read_bytes(), archive_before)
+        self.assertEqual(self.state_path().stat().st_mtime_ns, state_mtime)
+        self.assertEqual(self.latest_path().stat().st_mtime_ns, latest_mtime)
+        self.assertEqual(archive_path.stat().st_mtime_ns, archive_mtime)
+
+    def test_intake_sync_latest_not_rewritten_when_list_unchanged(self):
+        self.reset_sync_state()
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": "a" * 1601}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        self.write_state(0)
+        raw = b"a" * 1601
+        archive_path = self.inbox_dir() / "2026-01-02-1.md"
+        item = {
+            "seq": 1,
+            "first_seq": 1,
+            "last_seq": 1,
+            "created_at": "2026-01-02T00:30:00Z",
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "path": str(archive_path),
+            "preview": "a" * 80,
+        }
+        self.write_latest_raw(
+            {
+                "version": 1,
+                "updated_at": "2000-01-01T00:00:00Z",
+                "archives": [item],
+            }
+        )
+        latest_before = self.latest_path().read_bytes()
+        latest_mtime = self.latest_path().stat().st_mtime_ns
+        proc = self.run_sync([])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                self.archive_line("saved", archive_path, raw, "1"),
+                self.summary_line(2, 1, 0, 2),
+            ],
+        )
+        self.assertEqual(archive_path.read_bytes(), raw)
+        self.assertEqual(self.read_json(self.state_path())["last_seq"], 2)
+        self.assertEqual(self.latest_path().read_bytes(), latest_before)
+        self.assertEqual(self.latest_path().stat().st_mtime_ns, latest_mtime)
+
+    def test_intake_sync_preflight_errors_and_refusals(self):
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": "a" * 1601}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        # Missing state without bootstrap fails closed with no writes.
+        proc = self.run_sync([])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertFalse(self.state_path().exists())
+        self.assertFalse(self.lock_path().exists())
+        self.assertFalse((self.home / "shared").exists())
+
+        # Negative bootstrap value is exit 2 with no writes.
+        proc = self.run_sync(["--bootstrap-last-seq", "-1"])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertFalse(self.state_path().exists())
+        self.assertFalse(self.lock_path().exists())
+        self.assertFalse((self.home / "shared").exists())
+
+        # Bootstrap with existing state fails closed exit 2.
+        self.reset_sync_state()
+        self.write_db([])
+        seeded = self.run_sync(["--bootstrap-last-seq", "3"])
+        self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
+        state_before = self.state_path().read_bytes()
+        state_mtime = self.state_path().stat().st_mtime_ns
+        proc = self.run_sync(["--bootstrap-last-seq", "4"])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(self.state_path().read_bytes(), state_before)
+        self.assertEqual(self.state_path().stat().st_mtime_ns, state_mtime)
+        self.assertFalse((self.home / "shared").exists())
+
+        # Group mismatch fails closed exit 2 without touching state.
+        self.reset_sync_state()
+        self.write_state(0, group_id=self.other_group_id)
+        state_before = self.state_path().read_bytes()
+        proc = self.run_sync([])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("group_id", proc.stderr)
+        self.assertEqual(self.state_path().read_bytes(), state_before)
+        self.assertFalse(self.lock_path().exists())
+        self.assertFalse((self.home / "shared").exists())
+
+        # Corrupt / unsupported state schema exits 1 with no writes.
+        for raw_state in (
+            b"{not json",
+            b'{"version":2,"group_id":"'
+            + self.group_id.encode()
+            + b'","last_seq":0,"updated_at":"x"}',
+            b'{"version":1,"group_id":"'
+            + self.group_id.encode()
+            + b'","last_seq":-1,"updated_at":"x"}',
+        ):
+            with self.subTest(state=raw_state[:30]):
+                self.reset_sync_state()
+                self.state_path().write_bytes(raw_state)
+                if os.name == "posix":
+                    os.chmod(self.state_path(), 0o600)
+                proc = self.run_sync([])
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertEqual(self.state_path().read_bytes(), raw_state)
+                self.assertFalse(self.lock_path().exists())
+                self.assertFalse((self.home / "shared").exists())
+
+        # Corrupt / unsupported LATEST.json exits 1 before archive writes.
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": "a" * 1601}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        for latest_payload in (
+            b"{not json",
+            b'{"version":2,"updated_at":"x","archives":[]}',
+            b'{"version":1,"updated_at":"x","archives":[{"seq":1}]}',
+        ):
+            with self.subTest(latest=latest_payload[:30]):
+                self.reset_sync_state()
+                self.write_latest_raw(latest_payload)
+                proc = self.run_sync(["--bootstrap-last-seq", "0"])
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertFalse(self.state_path().exists())
+                self.assertEqual(self.latest_path().read_bytes(), latest_payload)
+                self.assertEqual(
+                    [path.name for path in self.inbox_dir().iterdir()],
+                    ["LATEST.json"],
+                )
+                self.assertFalse(self.lock_path().exists())
+
+        # Conflicting existing target exits 2 with no state/LATEST advance.
+        self.reset_sync_state()
+        inbox = self.inbox_dir()
+        inbox.mkdir(parents=True)
+        if os.name == "posix":
+            os.chmod(inbox, 0o700)
+        target = inbox / "2026-01-02-1.md"
+        target.write_bytes(b"different bytes")
+        if os.name == "posix":
+            os.chmod(target, 0o444)
+        proc = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("different content", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(target.read_bytes(), b"different bytes")
+        self.assertFalse(self.state_path().exists())
+        self.assertFalse(self.latest_path().exists())
+
+    def test_intake_sync_lock_exclusivity_redaction_and_no_host_api(self):
+        import contextlib
+        import inspect
+        import io
+        import urllib.request
+        from unittest import mock
+
+        from core import projection, storage
+        from tools import cli
+
+        self.reset_sync_state()
+        self.write_db([])
+        seeded = self.run_sync(["--bootstrap-last-seq", "0"])
+        self.assertEqual(seeded.returncode, 0, seeded.stdout + seeded.stderr)
+        self.assertTrue(self.lock_path().is_file())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(self.lock_path().stat().st_mode), 0o600)
+        state_before = self.state_path().read_bytes()
+        with storage.file_lock(self.lock_path(), timeout=1, mode=0o600):
+            with mock.patch.object(projection, "INTAKE_SYNC_LOCK_TIMEOUT", 0.05):
+                out = io.StringIO()
+                err = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cli.main(
+                        [
+                            "intake",
+                            "sync",
+                            "--codync-home",
+                            str(self.home),
+                            "--profile",
+                            str(self.profile_path),
+                        ]
+                    )
+            self.assertEqual(code, 2, out.getvalue() + err.getvalue())
+            self.assertIn("lock", err.getvalue().lower())
+            self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
+            self.assertNotIn(str(self.home), out.getvalue() + err.getvalue())
+        self.assertEqual(self.state_path().read_bytes(), state_before)
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(
+            projection._host, "host_api", side_effect=AssertionError("host API called")
+        ), mock.patch.object(
+            urllib.request, "urlopen", side_effect=AssertionError("HTTP called")
+        ):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(
+                    [
+                        "intake",
+                        "sync",
+                        "--codync-home",
+                        str(self.home),
+                        "--profile",
+                        str(self.profile_path),
+                    ]
+                )
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(
+            out.getvalue().splitlines(), [self.summary_line(0, 0, 0, 0)]
+        )
+        for fn in (
+            projection.command_intake_sync,
+            projection._intake_sync_run_locked,
+            projection._intake_sync_publish_batch,
+        ):
+            source = inspect.getsource(fn)
+            self.assertNotIn("host_api", source)
+            self.assertNotIn("urllib", source)
+
+    def test_intake_sync_cli_help_and_systemd_templates(self):
+        help_proc = self.run_sync(["--help"])
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertIn("--bootstrap-last-seq", help_proc.stdout)
+        self.assertIn("--codync-home", help_proc.stdout)
+        self.assertIn("--profile", help_proc.stdout)
+        version = subprocess.run(
+            [str(ROOT_CLI), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(version.returncode, 0)
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.2")
+
+        service = ROOT / "ops" / "systemd" / "codync-diy-intake.service"
+        timer = ROOT / "ops" / "systemd" / "codync-diy-intake.timer"
+        self.assertTrue(service.is_file())
+        self.assertTrue(timer.is_file())
+        service_text = service.read_bytes()
+        timer_text = timer.read_bytes()
+        for data in (service_text, timer_text):
+            self.assertFalse(data.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r", data)
+        service_str = service_text.decode("utf-8")
+        timer_str = timer_text.decode("utf-8")
+        self.assertIn("Type=oneshot", service_str)
+        self.assertIn("WorkingDirectory=%h/codync-diy", service_str)
+        self.assertIn(
+            "ExecStart=%h/codync-diy/codync-diy intake sync "
+            "--codync-home %h/.codync --profile %h/.codync/diy/team_profile.json",
+            service_str,
+        )
+        for forbidden in ("http://", "https://", "19222", "curl", "host_api"):
+            self.assertNotIn(forbidden, service_str)
+        for line in (
+            "OnBootSec=30s",
+            "OnUnitActiveSec=20s",
+            "AccuracySec=5s",
+            "WantedBy=timers.target",
+        ):
+            self.assertIn(line, timer_str)

@@ -57,15 +57,15 @@
     }
   },
   "root": {
-    "version": "0.6.1",
+    "version": "0.6.2",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "requirements": [
       "Python 3.12 (stdlib only; no third-party runtime dependencies)",
       "Run from the repository checkout (./codync-diy), symlink the root executable to PATH, or pip install . for the self-contained wheel (packages extensions/ and schemas/ assets); wrapper forwards to ops/codync-diy.py and tools/cli.py; pyproject.toml registers codync-diy = tools.cli:main",
       "Shares repository-root core/ (profile validator, storage/path safety, host read-only access, protocol helpers, projection) with blackboard and bpc.manage",
-      "Consumes the shared team_profile.json and invokes outreach/bpc.manage as subprocesses for extension commands; sync/check/doctor/init/status/run/rollback/gc are exposed by the unified CLI",
-      "sync writes projections under $CODYNC_HOME (outreach/group_policy.json, blackboard/team_bindings.json, diy/projections.json) and read-only on_demand documents; check chains outreach --preflight, bpc.manage check-live, and hash consistency checks; doctor reports unsynced manifests as untracked rather than drift; read-only doctor --audit-io [--hours N] opens SQLite with mode=ro and reports governance/chat audit metrics with exit 0 warnings, 1 fail, 2 undecidable",
+      "Consumes the shared team_profile.json and invokes outreach/bpc.manage as subprocesses for extension commands; sync/check/doctor/init/status/run/rollback/gc/intake are exposed by the unified CLI",
+      "sync writes projections under $CODYNC_HOME (outreach/group_policy.json, blackboard/team_bindings.json, diy/projections.json) and read-only on_demand documents; check chains outreach --preflight, bpc.manage check-live, and hash consistency checks; doctor reports unsynced manifests as untracked rather than drift; read-only doctor --audit-io [--hours N] opens SQLite with mode=ro and reports governance/chat audit metrics with exit 0 warnings, 1 fail, 2 undecidable; read-only intake sync [--bootstrap-last-seq N] streams entries after the persisted watermark, archives unanswered human batches over 1600 raw UTF-8 bytes to 0444 inbox files, maintains 0600 diy/intake-state.json and shared/inbox/LATEST.json (max 50), holds a 0600 single-writer lock, makes no DB/API/network calls, and ships generic ops/systemd/codync-diy-intake.{service,timer} templates (20s timer)",
       "All sync/check/doctor/rollback tests run offline with a temp CODYNC_HOME, temp SQLite, and mock local HTTP host; no real Bot config, group_policy, or credentials are required"
     ]
   }

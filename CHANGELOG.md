@@ -5,6 +5,64 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.6.2 — 2026-12-24
+
+- Deterministic read-only `codync-diy intake sync [--codync-home DIR]
+  [--profile FILE] [--bootstrap-last-seq N]`:
+  - Resolves the default profile `blackboard.primary_group` to a unique active
+    group (>=3 non-empty string members); opens `$CODYNC_HOME/codync.db`
+    strictly with `mode=ro`; makes no DB writes, host API/HTTP, or chat calls;
+    streams a single ordered query (`SELECT seq, kind, created_at, data FROM
+    entries WHERE bot_id=? AND seq>? AND kind IN ('user','agent') ORDER BY
+    seq`, no `fetchall()`).
+  - Persists `$CODYNC_HOME/diy/intake-state.json` (`{"version":1,
+    "group_id":"...","last_seq":N,"updated_at":"...Z"}`, atomic 0600, `diy`
+    0700) only when `last_seq` changes. Missing state fails closed exit 2 with
+    no writes unless `--bootstrap-last-seq N` (N >= 0) initializes the scan
+    start at `N+1` and persists after the scan even with zero rows;
+    `--bootstrap-last-seq` with existing state exits 2; state/group mismatch
+    exits 2; corrupt/unsupported state or LATEST.json schema exits 1 before any
+    archive publication.
+  - Holds an exclusive single-writer lock around state read, scan, archive
+    publish, LATEST update, and state update at
+    `$CODYNC_HOME/diy/intake-sync.lock` (0600; POSIX `fcntl.flock`, Windows
+    `msvcrt.locking` fallback/loop; busy exits 2 cleanly; released on every
+    path).
+  - Tracks human batches since the last completed agent (`final is True` and
+    text not `(pass)`). Skips malformed/non-dict rows, non-default humans,
+    `from=host`, and machine tool nonce prefixes; invalid default-human
+    text/UTF-8 fails closed exit 1 without state advance. Non-final agents do
+    not close/reset an open batch. Only batches with raw sum
+    `len(encoded)` > 1600 UTF-8 bytes are archived (<= 1600 skipped, including
+    the 1600 boundary). Single archives keep exact raw text bytes at
+    `<UTC-date>-<seq>.md`; multi-entry batches keep framed records at
+    `<UTC-date>-<first>-<last>.md`; files are read-only 0444 under a 0700
+    inbox. Closed short batches advance the watermark to the completed agent;
+    a long trailing open batch archives immediately and advances to max scanned
+    seq; a short trailing open batch leaves the watermark at the last closed
+    boundary so the next tick merges follow-ups; no open batch advances to max
+    scanned seq.
+  - Maintains `$CODYNC_HOME/shared/inbox/LATEST.json` (0600) with
+    `{"version":1,"updated_at":"...Z","archives":[...]}` items carrying `seq`,
+    `first_seq`, `last_seq`, `created_at` (first human UTC ISO), `bytes`,
+    `sha256`, absolute `path`, and `preview` (first line of the first raw human
+    text stripped, max 80 chars, never a framing comment). Dedupes by path,
+    sorts by `(last_seq, first_seq, path)`, keeps the newest 50, and avoids
+    rewriting `updated_at`/bytes on unchanged archive lists. Deterministic
+    stdout reports per-archive `status=saved|unchanged` lines and a final
+    `status=ok scanned=<n> archived=<n> skipped=<n> last_seq=<n>` summary; no
+    previews/body text are printed. A later failure never advances state;
+    reruns re-publish unchanged archives and merge the index.
+  - Adds generic systemd templates `ops/systemd/codync-diy-intake.service`
+    (oneshot, `%h/codync-diy`, no network/API) and
+    `ops/systemd/codync-diy-intake.timer` (`OnBootSec=30s`,
+    `OnUnitActiveSec=20s`, `AccuracySec=5s`, `WantedBy=timers.target`).
+  - Version metadata bumped to 0.6.2 (root only; bpc.manage component stays
+    0.6.1); tests, mutation seeds, README, and this changelog cover sync
+    batching/watermark rules, LATEST merge/dedupe/sort/trim/no-op, modes,
+    refusals, lock exclusivity, DB/mtime immutability, zero host API use, and
+    CLI/systemd template smoke checks.
+
 ## 0.6.1 — 2026-12-23
 
 - Read-only `codync-diy intake save [--group ID|NAME] [--seq N] [--out PATH]

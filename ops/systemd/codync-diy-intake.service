@@ -1,0 +1,7 @@
+[Unit]
+Description=Codync DIY intake sync (read-only SQLite, no network or host API)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/codync-diy
+ExecStart=%h/codync-diy/codync-diy intake sync --codync-home %h/.codync --profile %h/.codync/diy/team_profile.json

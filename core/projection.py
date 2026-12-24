@@ -47,7 +47,7 @@ from .storage import (
     resolve_path_checked,
 )
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 SYNC_LOCK_TIMEOUT = 30.0
 AUDIT_HOURS_MIN = 1
 AUDIT_HOURS_MAX = 720
@@ -56,6 +56,12 @@ AUDIT_MAIN_CHAT_EXEC_WARN_THRESHOLD = 5
 AUDIT_TRUNCATED_SUMMARY_CHARS = 201
 AUDIT_GROUP_BOT_MSG_BYTES_THRESHOLD = 1800
 AUDIT_SEQ_DISPLAY_LIMIT = 20
+INTAKE_SYNC_STATE_VERSION = 1
+INTAKE_SYNC_LATEST_VERSION = 1
+INTAKE_SYNC_ARCHIVE_THRESHOLD = 1600
+INTAKE_SYNC_LATEST_LIMIT = 50
+INTAKE_SYNC_PREVIEW_MAX_CHARS = 80
+INTAKE_SYNC_LOCK_TIMEOUT = 1.0
 INTAKE_TOOL_NONCE_PREFIXES = (
     "outreach-brief-",
     "outreach-deliver-",
@@ -2172,6 +2178,69 @@ def _intake_is_default_human(data: dict) -> bool:
     return True
 
 
+def _intake_entry_datetime(entry: dict) -> datetime:
+    created_ms = _intake_parse_created_ms(entry["created_at"])
+    if created_ms is None:
+        raise CliError(1, "intake: message created_at is invalid")
+    try:
+        return datetime.fromtimestamp(created_ms / 1000.0, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError) as error:
+        raise CliError(1, "intake: message created_at is out of range") from error
+
+
+def _intake_default_filename(entries: list[dict]) -> str:
+    first = entries[0]
+    utc_date = _intake_entry_datetime(first).strftime("%Y-%m-%d")
+    if len(entries) == 1:
+        return f"{utc_date}-{first['seq']}.md"
+    return f"{utc_date}-{first['seq']}-{entries[-1]['seq']}.md"
+
+
+def _intake_payload(entries: list[dict]) -> tuple[bytes, int]:
+    if len(entries) == 1:
+        return entries[0]["encoded"], len(entries[0]["text"])
+    parts: list[bytes] = []
+    for entry in entries:
+        seq = entry["seq"]
+        raw = entry["encoded"]
+        parts.append(
+            f"<!-- codync-diy intake seq={seq} bytes={len(raw)} -->\n".encode(
+                "utf-8"
+            )
+        )
+        parts.append(raw)
+        parts.append(
+            f"\n<!-- /codync-diy intake seq={seq} -->\n".encode("utf-8")
+        )
+    return b"".join(parts), sum(len(entry["text"]) for entry in entries)
+
+
+def _intake_resolve_primary_group(
+    codync_home: Path, profile_path: Path, bot_rows: list[dict], prefix: str = "intake"
+) -> dict:
+    try:
+        profile, _profile_sha = load_profile(profile_path)
+    except CliError as error:
+        if (
+            error.code == 1
+            and "team_profile.blackboard" in error.message
+            and "primary_group" in error.message
+        ):
+            raise CliError(2, f"{prefix}: {error.message}") from error
+        raise
+    blackboard = profile.get("blackboard")
+    if not isinstance(blackboard, dict):
+        raise CliError(2, f"{prefix}: team profile has no blackboard block")
+    primary = blackboard.get("primary_group")
+    if not isinstance(primary, str) or not primary.strip():
+        raise CliError(2, f"{prefix}: team profile has no blackboard.primary_group")
+    active_groups = _audit_active_groups(bot_rows)
+    group, group_error = _resolve_active_group_ref(active_groups, primary)
+    if group_error is not None:
+        raise CliError(2, f"{prefix}: primary {group_error}")
+    return group
+
+
 def _intake_select_batch(connection, group_id: str) -> list[dict]:
     try:
         cursor = connection.execute(
@@ -2425,26 +2494,9 @@ def command_intake_save(args) -> int:
             if getattr(args, "profile", None)
             else codync_home / "diy" / "team_profile.json"
         )
-        try:
-            profile, _profile_sha = load_profile(profile_path)
-        except CliError as error:
-            if (
-                error.code == 1
-                and "team_profile.blackboard" in error.message
-                and "primary_group" in error.message
-            ):
-                raise CliError(2, f"intake: {error.message}") from error
-            raise
-        blackboard = profile.get("blackboard")
-        if not isinstance(blackboard, dict):
-            raise CliError(2, "intake: team profile has no blackboard block")
-        primary = blackboard.get("primary_group")
-        if not isinstance(primary, str) or not primary.strip():
-            raise CliError(2, "intake: team profile has no blackboard.primary_group")
-        active_groups = _audit_active_groups(bot_rows)
-        group, group_error = _resolve_active_group_ref(active_groups, primary)
-        if group_error is not None:
-            raise CliError(2, f"intake: primary {group_error}")
+        group = _intake_resolve_primary_group(
+            codync_home, profile_path, bot_rows
+        )
     try:
         connection = _host.connect_ro(db_path)
     except _host.HostError as error:
@@ -2471,20 +2523,7 @@ def command_intake_save(args) -> int:
             raise CliError(2, f"intake: {error}") from error
         target = parent / candidate.name
     else:
-        first = entries[0]
-        created_ms = _intake_parse_created_ms(first["created_at"])
-        if created_ms is None:
-            raise CliError(1, "intake: message created_at is invalid")
-        try:
-            utc_date = datetime.fromtimestamp(
-                created_ms / 1000.0, tz=timezone.utc
-            ).strftime("%Y-%m-%d")
-        except (OverflowError, OSError, ValueError) as error:
-            raise CliError(1, "intake: message created_at is out of range") from error
-        if len(entries) == 1:
-            filename = f"{utc_date}-{first['seq']}.md"
-        else:
-            filename = f"{utc_date}-{first['seq']}-{entries[-1]['seq']}.md"
+        filename = _intake_default_filename(entries)
         home_real = Path(os.path.realpath(str(codync_home)))
         inbox = _intake_prepare_default_inbox(home_real)
         target = inbox / filename
@@ -2492,25 +2531,7 @@ def command_intake_save(args) -> int:
         target = Path.cwd() / target
     if PACKAGE_ROOT is not None and path_is_within(target, PACKAGE_ROOT):
         raise CliError(2, "intake: refusing to write inside the public repository")
-    if len(entries) == 1:
-        data = entries[0]["encoded"]
-        chars = len(entries[0]["text"])
-    else:
-        parts: list[bytes] = []
-        for entry in entries:
-            seq = entry["seq"]
-            raw = entry["encoded"]
-            parts.append(
-                f"<!-- codync-diy intake seq={seq} bytes={len(raw)} -->\n".encode(
-                    "utf-8"
-                )
-            )
-            parts.append(raw)
-            parts.append(
-                f"\n<!-- /codync-diy intake seq={seq} -->\n".encode("utf-8")
-            )
-        data = b"".join(parts)
-        chars = sum(len(entry["text"]) for entry in entries)
+    data, chars = _intake_payload(entries)
     _intake_check_target(target)
     status = _intake_publish(target, data)
     seq_values = [entry["seq"] for entry in entries]
@@ -2531,6 +2552,391 @@ def command_intake_save(args) -> int:
             f"entries={len(entries)} chars={chars} bytes={len(data)}"
         )
     print(line)
+    return 0
+
+
+# --- incremental read-only group intake sync --------------------------------
+
+
+def _intake_sync_should_archive(raw_bytes: int) -> bool:
+    return raw_bytes > INTAKE_SYNC_ARCHIVE_THRESHOLD
+
+
+def _intake_sync_preview(entry: dict) -> str:
+    lines = entry["text"].splitlines()
+    first_line = lines[0] if lines else ""
+    return first_line.strip()[:INTAKE_SYNC_PREVIEW_MAX_CHARS]
+
+
+def _intake_sync_utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _intake_sync_lstat(path: Path, label: str):
+    try:
+        info = os.lstat(str(path))
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise CliError(2, f"intake sync: cannot inspect {label}: {error}") from error
+    if stat.S_ISLNK(info.st_mode):
+        raise CliError(2, f"intake sync: {label} is a symlink (refused)")
+    if not stat.S_ISREG(info.st_mode):
+        raise CliError(2, f"intake sync: {label} is not a regular file (refused)")
+    return info
+
+
+def _intake_sync_check_directory(path: Path, label: str) -> None:
+    try:
+        info = os.lstat(str(path))
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise CliError(2, f"intake sync: cannot inspect {label}: {error}") from error
+    if stat.S_ISLNK(info.st_mode):
+        raise CliError(2, f"intake sync: {label} is a symlink (refused)")
+    if not stat.S_ISDIR(info.st_mode):
+        raise CliError(2, f"intake sync: {label} is not a directory (refused)")
+
+
+def _intake_prepare_diy_dir(home_real: Path) -> Path:
+    diy = home_real / "diy"
+    _intake_sync_check_directory(diy, "diy directory")
+    try:
+        diy.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as error:
+        raise CliError(
+            2, f"intake sync: cannot create diy directory: {error}"
+        ) from error
+    _intake_sync_check_directory(diy, "diy directory")
+    if os.name == "posix":
+        try:
+            os.chmod(str(diy), 0o700)
+        except OSError as error:
+            raise CliError(
+                2, f"intake sync: cannot secure diy directory: {error}"
+            ) from error
+    return diy
+
+
+def _intake_sync_load_json(path: Path, label: str) -> dict | None:
+    info = _intake_sync_lstat(path, label)
+    if info is None:
+        return None
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise CliError(2, f"intake sync: cannot read {label}: {error}") from error
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise CliError(1, f"intake sync: {label} is not valid JSON: {error}") from error
+    if not isinstance(data, dict):
+        raise CliError(1, f"intake sync: {label} must be a JSON object")
+    return data
+
+
+def _intake_sync_validate_state(data: dict, group_id: str) -> dict:
+    version = data.get("version")
+    if isinstance(version, bool) or version != INTAKE_SYNC_STATE_VERSION:
+        raise CliError(1, "intake sync: unsupported intake state version")
+    state_group = data.get("group_id")
+    if not isinstance(state_group, str) or not state_group:
+        raise CliError(1, "intake sync: intake state group_id is invalid")
+    last_seq = data.get("last_seq")
+    if isinstance(last_seq, bool) or not isinstance(last_seq, int) or last_seq < 0:
+        raise CliError(1, "intake sync: intake state last_seq is invalid")
+    updated_at = data.get("updated_at")
+    if not isinstance(updated_at, str) or not updated_at:
+        raise CliError(1, "intake sync: intake state updated_at is invalid")
+    if state_group != group_id:
+        raise CliError(
+            2, "intake sync: intake state group_id does not match resolved group"
+        )
+    return data
+
+
+def _intake_sync_load_state(path: Path, group_id: str) -> dict | None:
+    data = _intake_sync_load_json(path, "intake state")
+    if data is None:
+        return None
+    return _intake_sync_validate_state(data, group_id)
+
+
+def _intake_sync_validate_latest(data: dict) -> dict:
+    version = data.get("version")
+    if isinstance(version, bool) or version != INTAKE_SYNC_LATEST_VERSION:
+        raise CliError(1, "intake sync: unsupported LATEST.json version")
+    updated_at = data.get("updated_at")
+    if not isinstance(updated_at, str):
+        raise CliError(1, "intake sync: LATEST.json updated_at is invalid")
+    archives = data.get("archives")
+    if not isinstance(archives, list):
+        raise CliError(1, "intake sync: LATEST.json archives is invalid")
+    for index, item in enumerate(archives):
+        if not isinstance(item, dict):
+            raise CliError(1, f"intake sync: LATEST.json archives[{index}] is invalid")
+        for key in ("seq", "first_seq", "last_seq", "bytes"):
+            value = item.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise CliError(
+                    1, f"intake sync: LATEST.json archives[{index}].{key} is invalid"
+                )
+        for key in ("created_at", "sha256", "path", "preview"):
+            if not isinstance(item.get(key), str):
+                raise CliError(
+                    1, f"intake sync: LATEST.json archives[{index}].{key} is invalid"
+                )
+    return data
+
+
+def _intake_sync_load_latest(path: Path) -> dict | None:
+    data = _intake_sync_load_json(path, "LATEST.json")
+    if data is None:
+        return None
+    return _intake_sync_validate_latest(data)
+
+
+def _intake_sync_merge_archives(
+    existing: list[dict], new_items: list[dict]
+) -> list[dict]:
+    by_path: dict[str, dict] = {}
+    for item in list(existing) + list(new_items):
+        by_path[item["path"]] = item
+    ordered = sorted(
+        by_path.values(),
+        key=lambda item: (item["last_seq"], item["first_seq"], item["path"]),
+    )
+    if len(ordered) > INTAKE_SYNC_LATEST_LIMIT:
+        ordered = ordered[-INTAKE_SYNC_LATEST_LIMIT:]
+    return ordered
+
+
+def _intake_sync_publish_batch(
+    entries: list[dict], home_real: Path
+) -> tuple[dict, str]:
+    data, _chars = _intake_payload(entries)
+    filename = _intake_default_filename(entries)
+    inbox = _intake_prepare_default_inbox(home_real)
+    target = inbox / filename
+    if PACKAGE_ROOT is not None and path_is_within(target, PACKAGE_ROOT):
+        raise CliError(2, "intake sync: refusing to write inside the public repository")
+    _intake_check_target(target)
+    status = _intake_publish(target, data)
+    first = entries[0]
+    created_at = _intake_entry_datetime(first).strftime("%Y-%m-%dT%H:%M:%SZ")
+    digest = sha256_bytes(data)
+    item = {
+        "seq": first["seq"],
+        "first_seq": first["seq"],
+        "last_seq": entries[-1]["seq"],
+        "created_at": created_at,
+        "bytes": len(data),
+        "sha256": digest,
+        "path": str(target),
+        "preview": _intake_sync_preview(first),
+    }
+    seq_text = (
+        str(first["seq"])
+        if len(entries) == 1
+        else f"{first['seq']}-{entries[-1]['seq']}"
+    )
+    line = (
+        f"codync-diy intake sync: archive status={status} "
+        f"path={json.dumps(str(target), ensure_ascii=False)} "
+        f"sha256={digest} seq={seq_text} bytes={len(data)}"
+    )
+    return item, line
+
+
+def command_intake_sync(args) -> int:
+    codync_home = resolve_codync_home(getattr(args, "codync_home", None))
+    ensure_home_outside_repo(codync_home)
+    bootstrap = getattr(args, "bootstrap_last_seq", None)
+    if bootstrap is not None and (
+        isinstance(bootstrap, bool)
+        or not isinstance(bootstrap, int)
+        or bootstrap < 0
+    ):
+        raise CliError(
+            2, "intake sync: --bootstrap-last-seq must be a non-negative integer"
+        )
+    home_real = Path(os.path.realpath(str(codync_home)))
+    db_path = codync_home / "codync.db"
+    try:
+        bot_rows = _host.load_all_bot_rows(db_path)
+    except _host.HostError as error:
+        raise CliError(2, f"intake sync: {error}") from error
+    profile_path = (
+        Path(args.profile)
+        if getattr(args, "profile", None)
+        else codync_home / "diy" / "team_profile.json"
+    )
+    group = _intake_resolve_primary_group(
+        codync_home, profile_path, bot_rows, prefix="intake sync"
+    )
+    _intake_sync_check_directory(home_real / "diy", "diy directory")
+    _intake_sync_check_directory(home_real / "shared", "shared directory")
+    _intake_sync_check_directory(
+        home_real / "shared" / "inbox", "inbox directory"
+    )
+    state_path = home_real / "diy" / "intake-state.json"
+    latest_path = home_real / "shared" / "inbox" / "LATEST.json"
+    state_info = _intake_sync_lstat(state_path, "intake state")
+    if bootstrap is not None and state_info is not None:
+        raise CliError(
+            2, "intake sync: --bootstrap-last-seq requires a missing state file"
+        )
+    if state_info is None and bootstrap is None:
+        raise CliError(
+            2,
+            "intake sync: intake state not found; initialize with --bootstrap-last-seq N",
+        )
+    if state_info is not None:
+        _intake_sync_load_state(state_path, group["id"])
+    _intake_sync_load_latest(latest_path)
+    _intake_prepare_diy_dir(home_real)
+    lock_path = home_real / "diy" / "intake-sync.lock"
+    try:
+        with file_lock(
+            lock_path,
+            timeout=INTAKE_SYNC_LOCK_TIMEOUT,
+            name="intake sync",
+            mode=0o600,
+        ):
+            return _intake_sync_run_locked(
+                codync_home=codync_home,
+                home_real=home_real,
+                db_path=db_path,
+                group=group,
+                state_path=state_path,
+                latest_path=latest_path,
+                bootstrap=bootstrap,
+            )
+    except StorageLockTimeout as error:
+        raise CliError(
+            2, redact(f"intake sync: cannot acquire lock: {error}", codync_home)
+        ) from error
+
+
+def _intake_sync_run_locked(
+    *,
+    codync_home: Path,
+    home_real: Path,
+    db_path: Path,
+    group: dict,
+    state_path: Path,
+    latest_path: Path,
+    bootstrap: int | None,
+) -> int:
+    state = _intake_sync_load_state(state_path, group["id"])
+    if bootstrap is not None and state is not None:
+        raise CliError(
+            2, "intake sync: --bootstrap-last-seq requires a missing state file"
+        )
+    if state is None and bootstrap is None:
+        raise CliError(
+            2,
+            "intake sync: intake state not found; initialize with --bootstrap-last-seq N",
+        )
+    latest = _intake_sync_load_latest(latest_path)
+    previous_last_seq = state["last_seq"] if state is not None else None
+    start_seq = previous_last_seq if previous_last_seq is not None else bootstrap
+    scanned = 0
+    archived = 0
+    skipped = 0
+    watermark = start_seq
+    last_scanned_seq = start_seq
+    batch: list[dict] = []
+    batch_bytes = 0
+    new_items: list[dict] = []
+    try:
+        connection = _host.connect_ro(db_path)
+    except _host.HostError as error:
+        raise CliError(2, f"intake sync: {error}") from error
+    try:
+        try:
+            cursor = connection.execute(
+                "SELECT seq, kind, created_at, data FROM entries "
+                "WHERE bot_id=? AND seq>? AND kind IN ('user','agent') "
+                "ORDER BY seq",
+                (group["id"], start_seq),
+            )
+            for row_seq, kind, created_at, raw_data in cursor:
+                scanned += 1
+                last_scanned_seq = row_seq
+                if kind == "agent":
+                    data, malformed = _intake_decode_data(raw_data)
+                    if malformed or data is None:
+                        continue
+                    if _intake_is_completed_agent(data):
+                        if batch:
+                            if _intake_sync_should_archive(batch_bytes):
+                                item, line = _intake_sync_publish_batch(
+                                    batch, home_real
+                                )
+                                print(line)
+                                new_items.append(item)
+                                archived += 1
+                            else:
+                                skipped += 1
+                            batch = []
+                            batch_bytes = 0
+                        watermark = row_seq
+                    continue
+                if kind != "user":
+                    continue
+                data, malformed = _intake_decode_data(raw_data)
+                if malformed or data is None:
+                    continue
+                if not _intake_is_default_human(data):
+                    continue
+                entry = _intake_entry_from_data(row_seq, created_at, data)
+                batch.append(entry)
+                batch_bytes += len(entry["encoded"])
+        except sqlite3.Error as error:
+            raise CliError(
+                2, f"intake sync: cannot read entries from host database: {error}"
+            ) from error
+    finally:
+        connection.close()
+    if batch:
+        if _intake_sync_should_archive(batch_bytes):
+            item, line = _intake_sync_publish_batch(batch, home_real)
+            print(line)
+            new_items.append(item)
+            archived += 1
+            watermark = last_scanned_seq
+        else:
+            skipped += 1
+    else:
+        watermark = last_scanned_seq
+    if new_items:
+        existing_archives = latest["archives"] if latest is not None else []
+        updated_archives = _intake_sync_merge_archives(
+            existing_archives, new_items
+        )
+        if updated_archives != existing_archives:
+            latest_doc = {
+                "version": INTAKE_SYNC_LATEST_VERSION,
+                "updated_at": _intake_sync_utc_now(),
+                "archives": updated_archives,
+            }
+            atomic_write_bytes(latest_path, pretty_json_bytes(latest_doc), 0o600)
+    if previous_last_seq is None or watermark != previous_last_seq:
+        state_doc = {
+            "version": INTAKE_SYNC_STATE_VERSION,
+            "group_id": group["id"],
+            "last_seq": watermark,
+            "updated_at": _intake_sync_utc_now(),
+        }
+        atomic_write_bytes(state_path, pretty_json_bytes(state_doc), 0o600)
+    print(
+        f"codync-diy intake sync: status=ok scanned={scanned} "
+        f"archived={archived} skipped={skipped} last_seq={watermark}"
+    )
     return 0
 
 
