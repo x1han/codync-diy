@@ -695,6 +695,220 @@ def _am_probe_help(am_bin: str, args: list[str], label: str) -> tuple[bool, str]
     )
 
 
+def _am_validated_exit_code(value, label: str) -> int:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or value not in (0, 1, 2)
+    ):
+        raise WtError(2, f"{label} returned invalid exit_code: {value!r}")
+    return value
+
+
+def _am_attach_check_json(proc) -> list[str]:
+    if proc.returncode == 2:
+        raise WtError(2, f"am attach failed (exit 2): {_detail(proc)}")
+    if proc.returncode not in (0, 1):
+        raise WtError(
+            2,
+            f"am attach failed unexpectedly (exit {proc.returncode}): "
+            f"{_detail(proc)}",
+        )
+    try:
+        parsed = json.loads(proc.stdout)
+    except (TypeError, ValueError) as error:
+        raise WtError(2, f"am attach returned malformed JSON: {error}") from error
+    if not isinstance(parsed, dict):
+        raise WtError(2, "am attach JSON output must be an object")
+    json_exit = proc.returncode
+    if "exit_code" in parsed:
+        exit_code = _am_validated_exit_code(parsed["exit_code"], "am attach")
+        if exit_code == 2:
+            raise WtError(2, "am attach reported failure (exit_code=2)")
+        json_exit = exit_code
+    reported_exit = max(proc.returncode, json_exit)
+
+    git_hook = parsed.get("git_hook")
+    if git_hook is not None:
+        if not isinstance(git_hook, dict):
+            raise WtError(2, "am attach git_hook must be an object")
+        hook_status = None
+        if "status" in git_hook:
+            hook_status = git_hook["status"]
+            if not isinstance(hook_status, str):
+                raise WtError(2, "am attach git_hook status must be a string")
+        hook_exit = 0
+        if "exit_code" in git_hook:
+            hook_exit = _am_validated_exit_code(
+                git_hook["exit_code"], "am attach git_hook"
+            )
+        if hook_status == "error" or hook_exit != 0:
+            if hook_exit == 1 and hook_status != "error":
+                raise WtError(
+                    1,
+                    "am attach git_hook failed "
+                    f"(status={hook_status!r} exit_code={hook_exit!r})",
+                )
+            raise WtError(
+                2,
+                "am attach git_hook failed "
+                f"(status={hook_status!r} exit_code={hook_exit!r})",
+            )
+
+    hosts = parsed.get("hosts")
+    if hosts is not None:
+        if not isinstance(hosts, dict):
+            raise WtError(2, "am attach hosts must be an object")
+        for host_name, host in hosts.items():
+            if not isinstance(host, dict):
+                raise WtError(
+                    2, f"am attach host {host_name!r} must be an object"
+                )
+            host_status = None
+            if "status" in host:
+                host_status = host["status"]
+                if not isinstance(host_status, str):
+                    raise WtError(
+                        2,
+                        f"am attach host {host_name!r} status must be a string",
+                    )
+            host_exit = 0
+            if "exit_code" in host:
+                host_exit = _am_validated_exit_code(
+                    host["exit_code"], f"am attach host {host_name!r}"
+                )
+            if host_status == "error" or host_exit != 0:
+                if host_exit == 1 and host_status != "error":
+                    raise WtError(
+                        1,
+                        f"am attach host {host_name!r} failed "
+                        f"(status={host_status!r} exit_code={host_exit!r})",
+                    )
+                raise WtError(
+                    2,
+                    f"am attach host {host_name!r} failed "
+                    f"(status={host_status!r} exit_code={host_exit!r})",
+                )
+
+    warnings: list[str] = []
+    if "warnings" in parsed:
+        raw_warnings = parsed["warnings"]
+        if not isinstance(raw_warnings, list) or not all(
+            isinstance(item, str) for item in raw_warnings
+        ):
+            raise WtError(2, "am attach warnings must be a list of strings")
+        warnings.extend(raw_warnings)
+
+    doctor = parsed.get("doctor")
+    if doctor is not None:
+        if not isinstance(doctor, dict):
+            raise WtError(2, "am attach doctor must be an object")
+        if "exit_code" in doctor:
+            doctor_exit = _am_validated_exit_code(
+                doctor["exit_code"], "am attach doctor"
+            )
+            if doctor_exit == 2:
+                raise WtError(2, "am attach doctor reported failure (exit_code=2)")
+        if "notes" in doctor:
+            notes = doctor["notes"]
+            if not isinstance(notes, list) or not all(
+                isinstance(item, str) for item in notes
+            ):
+                raise WtError(
+                    2, "am attach doctor notes must be a list of strings"
+                )
+            warnings.extend(notes)
+
+    combined = list(dict.fromkeys(warnings))
+    if reported_exit == 1:
+        recognizable = any(
+            key in parsed for key in ("hosts", "git_hook", "doctor", "warnings")
+        )
+        if not recognizable:
+            raise WtError(1, f"am attach failed (exit 1): {_detail(proc)}")
+        if not combined:
+            combined.append("am attach reported non-mount warnings (exit 1)")
+    return combined
+
+
+def _am_status_check(proc, path: Path) -> dict:
+    if proc.returncode == 2:
+        raise WtError(2, f"am status failed (exit 2): {_detail(proc)}")
+    if proc.returncode not in (0, 1):
+        raise WtError(
+            2,
+            f"am status failed unexpectedly (exit {proc.returncode}): "
+            f"{_detail(proc)}",
+        )
+    try:
+        parsed = json.loads(proc.stdout)
+    except (TypeError, ValueError) as error:
+        raise WtError(2, f"am status returned malformed JSON: {error}") from error
+    if not isinstance(parsed, dict):
+        raise WtError(2, "am status JSON output must be an object")
+    json_exit = proc.returncode
+    if "exit_code" in parsed:
+        exit_code = _am_validated_exit_code(parsed["exit_code"], "am status")
+        if exit_code == 2:
+            raise WtError(2, "am status reported failure (exit_code=2)")
+        json_exit = exit_code
+    reported_exit = max(proc.returncode, json_exit)
+
+    topology = parsed.get("topology")
+    if not isinstance(topology, dict):
+        raise WtError(2, "am status payload is missing a topology object")
+    worktrees = topology.get("worktrees")
+    if not isinstance(worktrees, list):
+        raise WtError(2, "am status topology.worktrees must be a list")
+    matches = []
+    for index, entry in enumerate(worktrees):
+        if not isinstance(entry, dict):
+            raise WtError(
+                2, f"am status topology worktree entry {index} must be an object"
+            )
+        entry_path = entry.get("path")
+        if not isinstance(entry_path, str) or not entry_path:
+            raise WtError(
+                2,
+                f"am status topology worktree entry {index} path must be a "
+                "non-empty string",
+            )
+        if _same_path(entry_path, path):
+            matches.append(entry)
+    if len(matches) != 1:
+        if not matches:
+            raise WtError(
+                2, f"am status topology has no entry for worktree: {path}"
+            )
+        raise WtError(
+            2, f"am status topology has duplicate entries for worktree: {path}"
+        )
+    entry = matches[0]
+    flags = {}
+    for field in ("bare", "prunable", "clean", "unlanded"):
+        value = entry.get(field)
+        if not isinstance(value, bool):
+            raise WtError(
+                2,
+                f"am status topology entry field {field!r} must be a JSON boolean",
+            )
+        flags[field] = value
+    if (
+        flags["bare"] is True
+        or flags["prunable"] is True
+        or flags["clean"] is False
+        or flags["unlanded"] is True
+    ):
+        raise WtError(
+            1,
+            "am status reports worktree is not closeable "
+            f"(exit={reported_exit}): bare={flags['bare']} "
+            f"prunable={flags['prunable']} clean={flags['clean']} "
+            f"unlanded={flags['unlanded']}",
+        )
+    return parsed
+
+
 def _run_am_doctor(am_bin: str, dest: Path) -> None:
     proc = _am_exec(
         am_bin, ["doctor", "--repo", str(dest), "--json"], label="doctor"
@@ -702,7 +916,9 @@ def _run_am_doctor(am_bin: str, dest: Path) -> None:
     _am_check_json(proc, "doctor")
 
 
-def _am_bootstrap(am_bin: str, dest: Path, mode: str, bot: str, task: str) -> None:
+def _am_bootstrap(
+    am_bin: str, dest: Path, mode: str, bot: str, task: str
+) -> list[str]:
     supported, help_output = _am_probe_help(am_bin, ["attach"], "attach")
     if supported:
         if AM_MODE_OPTION_RE.search(help_output):
@@ -724,17 +940,15 @@ def _am_bootstrap(am_bin: str, dest: Path, mode: str, bot: str, task: str) -> No
                 ],
                 label="attach",
             )
-            _am_check_json(proc, "attach")
-            return
+            return _am_attach_check_json(proc)
         proc = _am_exec(
             am_bin,
             ["attach", "--repo", str(dest), "--local", "--json"],
             label="attach",
         )
-        _am_check_json(proc, "attach")
-        _run_am_doctor(am_bin, dest)
-        return
+        return _am_attach_check_json(proc)
     _run_am_doctor(am_bin, dest)
+    return []
 
 
 # --- bootstrap links ---------------------------------------------------------
@@ -946,6 +1160,7 @@ def _open_json(
     am_status: str,
     fetch_status: str,
     links: list[dict],
+    warnings: list[str],
 ) -> str:
     payload = {
         "pathA": str(dest),
@@ -960,6 +1175,7 @@ def _open_json(
         "am_status": am_status,
         "fetch": fetch_status,
         "links": links,
+        "warnings": warnings,
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
@@ -1025,12 +1241,13 @@ def command_open(args) -> int:
             dest.parent.mkdir(parents=True, exist_ok=True)
             created = False
             branch_created = False
+            warnings: list[str] = []
             try:
                 _create_worktree(repo, dest, base_sha, branch)
                 created = True
                 branch_created = branch is not None
                 if am_needed:
-                    _am_bootstrap(am_bin, dest, mode, bot, task)
+                    warnings = _am_bootstrap(am_bin, dest, mode, bot, task)
                     am_status = "ok"
                 links = _apply_bootstrap_links(
                     repo, dest, cfg.get("bootstrap_links", [])
@@ -1078,6 +1295,7 @@ def command_open(args) -> int:
             am_status=am_status,
             fetch_status=fetch_status,
             links=links,
+            warnings=warnings,
         )
     )
     return 0
@@ -1284,7 +1502,7 @@ def _verify_close_eligibility(
     status = _am_exec(
         am_bin, ["status", "--repo", str(path), "--json"], label="status"
     )
-    _am_check_json(status, "status")
+    _am_status_check(status, path)
     if lease["mode"] == "dev":
         default_branch = cfg.get("default_branch", DEFAULT_BRANCH)
         default_sha = _rev_parse(repo, f"refs/heads/{default_branch}")
@@ -1337,6 +1555,14 @@ def _validate_close_guards(
         if entry["branch"] is not None or not entry["detached"]:
             raise WtError(1, "verify worktree is not detached")
         if not abort:
+            head = _rev_parse(path, "HEAD")
+            if head is None or head != lease["base_sha"]:
+                raise WtError(
+                    1,
+                    "verify worktree HEAD differs from lease base_sha; "
+                    "detached commits would be lost; pass --abort to "
+                    "explicitly discard them",
+                )
             _verify_close_eligibility(lease, repo, cfg, path, entry)
 
 

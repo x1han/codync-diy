@@ -61,19 +61,19 @@
       "requirements": [
         "Python 3.12 (stdlib only; no third-party runtime dependencies)",
         "Git CLI with linked worktree support (GIT_OPTIONAL_LOCKS=0, GIT_TERMINAL_PROMPT=0, LC_ALL=C for subprocess calls)",
-        "Optional AM executable (configured per project via am_bin, default am) when the selected base contains .am/project.json; adaptive bootstrap probes am attach --help with unknown-command classification and three-value exit/JSON exit_code propagation (v0.7.0+ attach --mode readonly|dev --actor --task-id --local --json; v0.6.2 attach --local --json then doctor --json; no-attach doctor fallback); am=required with missing .am/project.json fails closed exit 2",
+        "Optional AM executable (configured per project via am_bin, default am) when the selected base contains .am/project.json; adaptive bootstrap probes am attach --help with unknown-command classification: v0.7.0+ calls attach --mode readonly|dev --actor --task-id --local --json, v0.6.2 calls attach --local --json only, and no-attach falls back to doctor --json with strict _am_check_json; structured attach rc0/1 non-mount warnings (unsupported_local/skipped hosts, git_hook skipped/ok, embedded doctor exit_code 1 notes) are returned in open JSON warnings, while rc2/malformed JSON/invalid exit_code/host or git_hook mount failures/embedded doctor exit_code 2 roll back and clean; am=required with missing .am/project.json fails closed exit 2",
         "Optional shared team_profile.json fields worktree_root and projects registry (repo, default_branch, remote, am, am_bin, fetch, retention_hours, zombie_hours, bootstrap_links); profiles without these fields remain valid",
         "Lease ledger at $CODYNC_HOME/diy/worktrees.json (schema codync-diy/worktree-leases/v1, mode 0600) with adjacent 0600 worktrees.lock; malformed ledgers fail closed without overwrite",
         "wt open, wt close, and wt gc --apply acquire the 0600 lease lock; wt list, wt doctor, and dry-run wt gc perform no writes, locks, fetch, prune, checkout, merge, or repair",
         "wt open --mode verify supports --ref <sha-or-ref> (mutually exclusive with --base, rejected for dev): skips fetch with fetch=skipped_ref, resolves the ref to a commit before creating anything, and creates a detached worktree at that exact SHA",
-        "wt close cleans and matches branches as before, adapts AM close eligibility by probing am worktree check-close --json and falling back for AM v0.6.2 to clean check + am status --json + local default-branch ahead/ancestry check (verify skips ancestry); close --abort on a dirty worktree requires explicit --force and --force without --abort is rejected",
+        "wt close cleans and matches branches as before, adapts AM close eligibility by probing am worktree check-close --json with strict _am_check_json and falling back for AM v0.6.2 to clean check + dedicated am status --json topology parser (rc0/1 accepted without weakening; every worktree entry needs non-empty string path, exactly one realpath match, and boolean bare/prunable/clean/unlanded; bare/prunable true or clean false or unlanded true blocks exit 1, malformed/missing topology/entry/field exit 2) + local default-branch ahead/ancestry check for dev; verify close requires detached HEAD equal to lease base_sha (exit 1 with --abort guidance), remains detached-only under AM v0.6.2 without enforced readonly (enforced readonly requires AM v0.7.0+); close --abort on a dirty worktree requires explicit --force and --force without --abort is rejected",
         "wt close refreshes main only after successful close and never merges feature branches: a clean default-branch checkout fast-forwards strictly to refs/remotes/<remote>/<default_branch> when HEAD is its ancestor; local main ahead returns skipped_local_ahead with a warning (exit 0, main unchanged); aborted, diverged, dirty, and no-remote states skip refresh",
         "Uses repository-root core/profile.py and core/storage.py; core doctor integrates read-only worktree diagnostics via doctor_for_profile when profile projects are configured"
       ]
     }
   },
   "root": {
-    "version": "0.6.5",
+    "version": "0.6.6",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "requirements": [

@@ -49,7 +49,7 @@ from .storage import (
     resolve_path_checked,
 )
 
-VERSION = "0.6.5"
+VERSION = "0.6.6"
 SYNC_LOCK_TIMEOUT = 30.0
 AUDIT_HOURS_MIN = 1
 AUDIT_HOURS_MAX = 720

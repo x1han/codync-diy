@@ -57,7 +57,7 @@ MUTANTS = [
     ),
     (
         "AM doctor non-zero exit accepted",
-        "test_am_hook_ok_missing_nonzero_malformed",
+        "test_am_no_attach_fallback_calls_doctor",
         '''    if proc.returncode != 0:
         code = 1 if proc.returncode == 1 else 2
         raise WtError(
@@ -139,17 +139,83 @@ MUTANTS = [
     ),
     (
         "AM 0.6.2 attach --local call skipped",
-        "test_am_062_open_attach_then_doctor_and_rollback_on_failure",
+        "test_am_062_open_attach_only_and_rollback_on_failure",
         '''        proc = _am_exec(
             am_bin,
             ["attach", "--repo", str(dest), "--local", "--json"],
             label="attach",
         )
-        _am_check_json(proc, "attach")
-        _run_am_doctor(am_bin, dest)
-        return''',
-        '''        _run_am_doctor(am_bin, dest)
-        return''',
+        return _am_attach_check_json(proc)''',
+        '''        return []''',
+    ),
+    (
+        "AM attach mount failure predicate disabled",
+        "test_am_attach_process_json_mismatch_and_mount_failures",
+        '''            if host_status == "error" or host_exit != 0:''',
+        '''            if False:''',
+    ),
+    (
+        "AM attach exit code non-weakening disabled",
+        "test_am_attach_process_json_mismatch_and_mount_failures",
+        '''        json_exit = exit_code
+    reported_exit = max(proc.returncode, json_exit)
+
+    git_hook = parsed.get("git_hook")''',
+        '''        json_exit = exit_code
+    reported_exit = json_exit
+
+    git_hook = parsed.get("git_hook")''',
+    ),
+    (
+        "AM status topology blocking flags disabled",
+        "test_am_062_close_status_fallback",
+        '''    if (
+        flags["bare"] is True
+        or flags["prunable"] is True
+        or flags["clean"] is False
+        or flags["unlanded"] is True
+    ):''',
+        '''    if False:''',
+    ),
+    (
+        "AM status malformed topology fail-closed disabled",
+        "test_am_062_close_status_fallback",
+        '''    topology = parsed.get("topology")
+    if not isinstance(topology, dict):
+        raise WtError(2, "am status payload is missing a topology object")''',
+        '''    topology = parsed.get("topology")
+    if not isinstance(topology, dict):
+        topology = {
+            "worktrees": [
+                {
+                    "path": str(path),
+                    "bare": False,
+                    "prunable": False,
+                    "clean": True,
+                    "unlanded": False,
+                }
+            ]
+        }''',
+    ),
+    (
+        "verify close base_sha guard disabled",
+        "test_close_verify_head_guard_requires_abort",
+        '''            head = _rev_parse(path, "HEAD")
+            if head is None or head != lease["base_sha"]:
+                raise WtError(
+                    1,
+                    "verify worktree HEAD differs from lease base_sha; "
+                    "detached commits would be lost; pass --abort to "
+                    "explicitly discard them",
+                )''',
+        '''            head = _rev_parse(path, "HEAD")
+            if False:
+                raise WtError(
+                    1,
+                    "verify worktree HEAD differs from lease base_sha; "
+                    "detached commits would be lost; pass --abort to "
+                    "explicitly discard them",
+                )''',
     ),
     (
         "verify mode mapped to dev instead of readonly",

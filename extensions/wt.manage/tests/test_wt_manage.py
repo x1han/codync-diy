@@ -42,9 +42,13 @@ if log_path:
 
 argv = sys.argv[1:]
 
-if os.environ.get("FAKE_AM_HELP_FAIL") and "--help" in argv:
-    print("help probe exploded", file=sys.stderr)
-    sys.exit(2)
+
+def repo_arg():
+    if "--repo" in argv:
+        index = argv.index("--repo")
+        if index + 1 < len(argv):
+            return argv[index + 1]
+    return ""
 
 
 def unknown(choice, choices):
@@ -66,6 +70,74 @@ def fail_if_requested(command):
         emit({"status": "failed"})
         sys.exit(int(os.environ.get("FAKE_AM_FAIL_RC", "1")))
 
+
+def default_attach_payload():
+    payload = {
+        "command": "attach",
+        "repo": repo_arg(),
+        "local": True,
+        "exit_code": 0,
+        "git_hook": {"status": "skipped", "exit_code": 0},
+        "hosts": {"claude": {"status": "ok", "exit_code": 0}},
+        "reminder_sync": {"status": "ok"},
+        "probes": [],
+        "warnings": [],
+        "doctor": {"exit_code": 0, "notes": []},
+    }
+    if variant == "070" and "--mode" in argv:
+        index = argv.index("--mode")
+        if index + 1 < len(argv):
+            payload["mode"] = argv[index + 1]
+    return payload
+
+
+def default_status_payload():
+    repo = repo_arg()
+    return {
+        "command": "status",
+        "repo": repo,
+        "project_root": repo,
+        "exit_code": 0,
+        "git_state": {"branch": None, "detached": False},
+        "config": {"status": "ok"},
+        "agents_md": {"status": "ok"},
+        "reminder": {"status": "ok", "notes": []},
+        "hooks": {"status": "ok"},
+        "ci": {"status": "ok"},
+        "topology": {
+            "worktrees": [
+                {
+                    "path": repo,
+                    "head": "",
+                    "branch": None,
+                    "detached": False,
+                    "bare": False,
+                    "prunable": False,
+                    "is_default_branch": False,
+                    "clean": True,
+                    "ahead": 0,
+                    "behind": 0,
+                    "ignored": False,
+                    "unlanded": False,
+                }
+            ]
+        },
+        "unlanded": [],
+        "excludes": [],
+    }
+
+
+def default_payload():
+    if command == "attach":
+        return default_attach_payload()
+    if command == "status":
+        return default_status_payload()
+    return {"status": "ok", "exit_code": 0}
+
+
+if os.environ.get("FAKE_AM_HELP_FAIL") and "--help" in argv:
+    print("help probe exploded", file=sys.stderr)
+    sys.exit(2)
 
 if argv[:1] == ["attach"] and "--help" in argv[1:]:
     if variant == "070":
@@ -107,6 +179,29 @@ if not argv:
 
 command = argv[0]
 mode = os.environ.get("FAKE_AM_MODE", "ok")
+
+if variant == "noattach":
+    if command == "attach":
+        sys.exit(unknown(command, ["doctor", "status", "log", "local"]))
+    if command not in ("doctor", "status", "log", "local"):
+        sys.exit(unknown(command, ["doctor", "status", "log", "local"]))
+
+if variant != "noattach" and command == "attach":
+    fail_if_requested("attach")
+    if variant == "062" and ("--mode" in argv or "--actor" in argv):
+        print("am: error: unrecognized arguments", file=sys.stderr)
+        sys.exit(2)
+elif variant == "070" and command == "worktree":
+    if argv[1:2] == ["check-close"]:
+        fail_if_requested("check-close")
+        emit({"status": "ok"})
+        sys.exit(0)
+    sys.exit(unknown(argv[1] if len(argv) > 1 else "", ["check-close"]))
+elif command not in ("doctor", "status", "log", "local"):
+    sys.exit(unknown(command, ["attach", "doctor", "status", "log", "local"]))
+elif command in ("doctor", "status", "log", "local"):
+    fail_if_requested(command)
+
 if mode == "nonzero":
     emit({"status": "failed"})
     sys.exit(1)
@@ -116,43 +211,40 @@ if mode == "rc2":
 if mode == "malformed":
     print("this is not json")
     sys.exit(0)
+
+prefix = {"attach": "ATTACH", "status": "STATUS"}.get(command)
+if prefix and mode == "ok":
+    raw_stdout = os.environ.get(f"FAKE_AM_{prefix}_STDOUT")
+    if raw_stdout is not None:
+        sys.stdout.write(raw_stdout.replace("{repo}", repo_arg()))
+        sys.exit(int(os.environ.get(f"FAKE_AM_{prefix}_RC", "0")))
+    raw_payload = os.environ.get(f"FAKE_AM_{prefix}_PAYLOAD")
+    if raw_payload is not None:
+        sys.stdout.write(raw_payload.replace("{repo}", repo_arg()))
+        sys.exit(int(os.environ.get(f"FAKE_AM_{prefix}_RC", "0")))
+    payload = default_payload()
+    exit_env = os.environ.get(f"FAKE_AM_{prefix}_EXIT_CODE")
+    if exit_env is not None:
+        payload["exit_code"] = int(exit_env)
+    if command == "status" and os.environ.get("FAKE_AM_STATUS_REMINDER_DRIFT"):
+        payload["reminder"] = {
+            "status": "REMINDER_DRIFT",
+            "notes": ["reminder drift detected"],
+        }
+    rc_env = os.environ.get(f"FAKE_AM_{prefix}_RC")
+    rc = int(rc_env) if rc_env is not None else 0
+    emit(payload)
+    sys.exit(rc)
+
+payload = default_payload()
 if mode == "exit-code":
-    emit({"exit_code": 2})
-    sys.exit(0)
-if mode == "exit-code-1":
-    emit({"exit_code": 1})
-    sys.exit(0)
-if mode == "exit-code-bool":
-    emit({"exit_code": False})
-    sys.exit(0)
-
-if variant == "noattach":
-    if command == "attach":
-        sys.exit(unknown(command, ["doctor", "status", "log", "local"]))
-    if command in ("doctor", "status", "log", "local"):
-        fail_if_requested(command)
-        emit({"status": "ok"})
-        sys.exit(0)
-    sys.exit(unknown(command, ["doctor", "status", "log", "local"]))
-
-if command == "attach":
-    fail_if_requested("attach")
-    if variant == "062" and ("--mode" in argv or "--actor" in argv):
-        print("am: error: unrecognized arguments", file=sys.stderr)
-        sys.exit(2)
-    emit({"status": "attached"})
-    sys.exit(0)
-if variant == "070" and command == "worktree":
-    if argv[1:2] == ["check-close"]:
-        fail_if_requested("check-close")
-        emit({"status": "ok"})
-        sys.exit(0)
-    sys.exit(unknown(argv[1] if len(argv) > 1 else "", ["check-close"]))
-if command in ("doctor", "status", "log", "local"):
-    fail_if_requested(command)
-    emit({"status": "ok"})
-    sys.exit(0)
-sys.exit(unknown(command, ["attach", "doctor", "status", "log", "local"]))
+    payload["exit_code"] = 2
+elif mode == "exit-code-1":
+    payload["exit_code"] = 1
+elif mode == "exit-code-bool":
+    payload["exit_code"] = False
+emit(payload)
+sys.exit(0)
 """
 
 
@@ -168,6 +260,66 @@ def am_commands(log_path: Path, *, include_help: bool = False) -> list[dict]:
             continue
         calls.append(entry)
     return calls
+
+
+def am_attach_payload(**overrides) -> dict:
+    payload = {
+        "command": "attach",
+        "repo": "{repo}",
+        "local": True,
+        "exit_code": 0,
+        "git_hook": {"status": "skipped", "exit_code": 0},
+        "hosts": {"claude": {"status": "ok", "exit_code": 0}},
+        "reminder_sync": {"status": "ok"},
+        "probes": [],
+        "warnings": [],
+        "doctor": {"exit_code": 0, "notes": []},
+    }
+    payload.update(overrides)
+    return payload
+
+
+def am_worktree_row(path: str = "{repo}", **overrides) -> dict:
+    row = {
+        "path": path,
+        "head": "",
+        "branch": None,
+        "detached": False,
+        "bare": False,
+        "prunable": False,
+        "is_default_branch": False,
+        "clean": True,
+        "ahead": 0,
+        "behind": 0,
+        "ignored": False,
+        "unlanded": False,
+    }
+    row.update(overrides)
+    return row
+
+
+def am_status_payload(**overrides) -> dict:
+    payload = {
+        "command": "status",
+        "repo": "{repo}",
+        "project_root": "{repo}",
+        "exit_code": 0,
+        "git_state": {"branch": None, "detached": False},
+        "config": {"status": "ok"},
+        "agents_md": {"status": "ok"},
+        "reminder": {"status": "ok", "notes": []},
+        "hooks": {"status": "ok"},
+        "ci": {"status": "ok"},
+        "topology": {"worktrees": [am_worktree_row()]},
+        "unlanded": [],
+        "excludes": [],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def json_env(payload: dict) -> str:
+    return json.dumps(payload)
 
 
 def run_git(cwd, *args, check=True):
@@ -370,8 +522,10 @@ class WorktreeOpenTests(unittest.TestCase):
             "am_status",
             "fetch",
             "links",
+            "warnings",
         }
         self.assertEqual(set(payload), required)
+        self.assertEqual(payload["warnings"], [])
         self.assertEqual(payload["pathA"], payload["path"])
         expected_path = fx.worktrees / "demo" / "worker-one" / "task-1"
         self.assertEqual(payload["path"], str(expected_path))
@@ -613,15 +767,12 @@ class WorktreeOpenTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         self.assertEqual(payload["am_status"], "ok")
+        self.assertEqual(payload["warnings"], [])
         calls = am_commands(log_path)
-        self.assertEqual([c["argv"][0] for c in calls], ["attach", "doctor"])
+        self.assertEqual([c["argv"][0] for c in calls], ["attach"])
         self.assertEqual(
             calls[0]["argv"],
             ["attach", "--repo", payload["path"], "--local", "--json"],
-        )
-        self.assertEqual(
-            calls[1]["argv"],
-            ["doctor", "--repo", payload["path"], "--json"],
         )
         self.assertTrue(calls[0]["path"].startswith(str(fx.bin_dir)))
 
@@ -671,10 +822,10 @@ class WorktreeOpenTests(unittest.TestCase):
             "am-malformed", [l["task"] for l in fx.read_ledger()["leases"]]
         )
 
-        # Process rc=0 JSON exit_code mapping: 2 -> 2, 1 -> 1, bool -> 2.
+        # Process rc=0 JSON exit_code mapping: 2 -> 2, bool -> 2;
+        # structured exit_code 1 is accepted as a non-mount warning.
         for task, mode_name, expected in (
             ("am-exit-code", "exit-code", 2),
-            ("am-exit-code-1", "exit-code-1", 1),
             ("am-exit-code-bool", "exit-code-bool", 2),
         ):
             dest_exit_code = fx.worktrees / "demo" / "worker-one" / task
@@ -687,6 +838,16 @@ class WorktreeOpenTests(unittest.TestCase):
             self.assertNotIn(
                 task, [l["task"] for l in fx.read_ledger()["leases"]]
             )
+        code, out, err = run_wt(
+            fx.open_args(task="am-exit-code-1"),
+            extra_env={"FAKE_AM_MODE": "exit-code-1"},
+        )
+        self.assertEqual(code, 0, err)
+        flagged = json.loads(out)
+        self.assertIn(
+            "am attach reported non-mount warnings (exit 1)",
+            flagged["warnings"],
+        )
 
         # Unexpected help probe failure: exit 2, no silent downgrade, cleanup.
         dest_help_fail = fx.worktrees / "demo" / "worker-one" / "am-help-fail"
@@ -739,7 +900,7 @@ class WorktreeOpenTests(unittest.TestCase):
         self.assertEqual(payload["am_status"], "disabled")
         self.assertEqual(payload["base_ref"], "refs/remotes/origin/main")
 
-    def test_am_062_open_attach_then_doctor_and_rollback_on_failure(self):
+    def test_am_062_open_attach_only_and_rollback_on_failure(self):
         fx = Fixture(self, with_am=True, project_overrides={"am": "auto"})
         log_path = fx.base / "am-062.log"
         code, out, err = run_wt(
@@ -749,31 +910,23 @@ class WorktreeOpenTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         self.assertEqual(payload["am_status"], "ok")
+        self.assertEqual(payload["warnings"], [])
         calls = am_commands(log_path)
-        self.assertEqual([c["argv"][0] for c in calls], ["attach", "doctor"])
+        self.assertEqual([c["argv"][0] for c in calls], ["attach"])
         self.assertEqual(
             calls[0]["argv"],
             ["attach", "--repo", payload["path"], "--local", "--json"],
         )
-        self.assertEqual(
-            calls[1]["argv"],
-            ["doctor", "--repo", payload["path"], "--json"],
-        )
 
-        for command, fail_rc in (
-            ("attach", "1"),
-            ("attach", "2"),
-            ("doctor", "1"),
-            ("doctor", "2"),
-        ):
-            task = f"am-fail-{command}-{fail_rc}"
+        for fail_rc in ("1", "2"):
+            task = f"am-fail-attach-{fail_rc}"
             fail_log = fx.base / f"{task}.log"
             code, out, err = run_wt(
                 fx.open_args(task=task),
                 extra_env={
                     "FAKE_AM_VARIANT": "062",
                     "FAKE_AM_LOG": str(fail_log),
-                    "FAKE_AM_FAIL_CMD": command,
+                    "FAKE_AM_FAIL_CMD": "attach",
                     "FAKE_AM_FAIL_RC": fail_rc,
                 },
             )
@@ -792,14 +945,299 @@ class WorktreeOpenTests(unittest.TestCase):
             self.assertNotIn(
                 task, [lease["task"] for lease in fx.read_ledger()["leases"]]
             )
-            expected_calls = (
-                ["attach"]
-                if command == "attach"
-                else ["attach", "doctor"]
-            )
             self.assertEqual(
-                [c["argv"][0] for c in am_commands(fail_log)], expected_calls
+                [c["argv"][0] for c in am_commands(fail_log)], ["attach"]
             )
+
+    def test_am_062_attach_warnings_dedup_and_unsupported_local(self):
+        fx = Fixture(self, with_am=True, project_overrides={"am": "auto"})
+        log_path = fx.base / "am-warn.log"
+        payload = am_attach_payload(
+            warnings=["non-mount warning", "shared"],
+            doctor={
+                "exit_code": 1,
+                "notes": ["REMINDER_DRIFT: reminder drift detected", "shared"],
+            },
+        )
+        code, out, err = run_wt(
+            fx.open_args(task="am-warn"),
+            extra_env={
+                "FAKE_AM_VARIANT": "062",
+                "FAKE_AM_LOG": str(log_path),
+                "FAKE_AM_ATTACH_RC": "1",
+                "FAKE_AM_ATTACH_PAYLOAD": json_env(payload),
+            },
+        )
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(
+            result["warnings"],
+            [
+                "non-mount warning",
+                "shared",
+                "REMINDER_DRIFT: reminder drift detected",
+            ],
+        )
+        self.assertEqual(
+            [c["argv"][0] for c in am_commands(log_path)], ["attach"]
+        )
+
+        payload2 = am_attach_payload(
+            hosts={
+                "claude": {"status": "unsupported_local", "exit_code": 0},
+                "codex": {"status": "ok", "exit_code": 0},
+            },
+            git_hook={"status": "skipped", "exit_code": 0},
+            warnings=["claude unsupported_local; skipped"],
+        )
+        code, out, err = run_wt(
+            fx.open_args(task="am-unsupported"),
+            extra_env={
+                "FAKE_AM_VARIANT": "062",
+                "FAKE_AM_ATTACH_PAYLOAD": json_env(payload2),
+            },
+        )
+        self.assertEqual(code, 0, err)
+        result2 = json.loads(out)
+        self.assertEqual(result2["warnings"], ["claude unsupported_local; skipped"])
+
+    def test_am_attach_doctor_warning_and_failures(self):
+        fx = Fixture(self, with_am=True, project_overrides={"am": "auto"})
+        payload = am_attach_payload(
+            doctor={"exit_code": 1, "notes": ["doctor warning note"]}
+        )
+        code, out, err = run_wt(
+            fx.open_args(task="am-doctor-warn"),
+            extra_env={
+                "FAKE_AM_VARIANT": "062",
+                "FAKE_AM_ATTACH_PAYLOAD": json_env(payload),
+            },
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["warnings"], ["doctor warning note"])
+
+        bad_payloads = (
+            ("am-doctor-exit2", am_attach_payload(doctor={"exit_code": 2, "notes": []})),
+            ("am-doctor-bool", am_attach_payload(doctor={"exit_code": True, "notes": []})),
+            ("am-doctor-str", am_attach_payload(doctor={"exit_code": "1", "notes": []})),
+            ("am-doctor-null", am_attach_payload(doctor={"exit_code": None, "notes": []})),
+            ("am-doctor-notes", am_attach_payload(doctor={"exit_code": 0, "notes": "bad"})),
+        )
+        for task, bad in bad_payloads:
+            code, out, err = run_wt(
+                fx.open_args(task=task),
+                extra_env={
+                    "FAKE_AM_VARIANT": "062",
+                    "FAKE_AM_ATTACH_PAYLOAD": json_env(bad),
+                },
+            )
+            self.assertEqual(code, 2, err)
+            dest = fx.worktrees / "demo" / "worker-one" / task
+            self.assertFalse(dest.exists())
+            branch = run_git(
+                fx.repo,
+                "show-ref",
+                "--verify",
+                "--quiet",
+                f"refs/heads/wt/worker-one/{task}",
+                check=False,
+            )
+            self.assertNotEqual(branch.returncode, 0)
+            self.assertNotIn(
+                task, [lease["task"] for lease in fx.read_ledger()["leases"]]
+            )
+
+    def test_am_attach_process_json_mismatch_and_mount_failures(self):
+        fx = Fixture(self, with_am=True, project_overrides={"am": "auto"})
+
+        def launch(task, env):
+            base_env = {"FAKE_AM_VARIANT": "062"}
+            base_env.update(env)
+            return run_wt(fx.open_args(task=task), extra_env=base_env)
+
+        def assert_cleanup(task):
+            dest = fx.worktrees / "demo" / "worker-one" / task
+            self.assertFalse(dest.exists())
+            branch = run_git(
+                fx.repo,
+                "show-ref",
+                "--verify",
+                "--quiet",
+                f"refs/heads/wt/worker-one/{task}",
+                check=False,
+            )
+            self.assertNotEqual(branch.returncode, 0)
+            if fx.ledger_path.exists():
+                self.assertNotIn(
+                    task,
+                    [lease["task"] for lease in fx.read_ledger()["leases"]],
+                )
+
+        # Process/JSON mismatches: non-weakening warning acceptance.
+        code, out, err = launch(
+            "am-rc1-json0",
+            {"FAKE_AM_ATTACH_RC": "1", "FAKE_AM_ATTACH_EXIT_CODE": "0"},
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(
+            "am attach reported non-mount warnings (exit 1)",
+            json.loads(out)["warnings"],
+        )
+        code, out, err = launch(
+            "am-rc0-json1", {"FAKE_AM_ATTACH_EXIT_CODE": "1"}
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(
+            "am attach reported non-mount warnings (exit 1)",
+            json.loads(out)["warnings"],
+        )
+        code, out, err = launch(
+            "am-rc2-json0",
+            {"FAKE_AM_ATTACH_RC": "2", "FAKE_AM_ATTACH_EXIT_CODE": "0"},
+        )
+        self.assertEqual(code, 2, err)
+        assert_cleanup("am-rc2-json0")
+        code, out, err = launch(
+            "am-rc1-bare",
+            {
+                "FAKE_AM_ATTACH_RC": "1",
+                "FAKE_AM_ATTACH_PAYLOAD": json.dumps({"status": "failed"}),
+            },
+        )
+        self.assertEqual(code, 1, err)
+        assert_cleanup("am-rc1-bare")
+
+        # Mount failures and malformed top-level reports roll back.
+        failure_cases = (
+            (
+                "am-host-error-2",
+                {
+                    "FAKE_AM_ATTACH_PAYLOAD": json_env(
+                        am_attach_payload(
+                            hosts={"claude": {"status": "error", "exit_code": 2}}
+                        )
+                    )
+                },
+                2,
+            ),
+            (
+                "am-host-error-1",
+                {
+                    "FAKE_AM_ATTACH_PAYLOAD": json_env(
+                        am_attach_payload(
+                            hosts={"claude": {"status": "error", "exit_code": 1}}
+                        )
+                    )
+                },
+                2,
+            ),
+            (
+                "am-host-ok-1",
+                {
+                    "FAKE_AM_ATTACH_PAYLOAD": json_env(
+                        am_attach_payload(
+                            hosts={"claude": {"status": "ok", "exit_code": 1}}
+                        )
+                    )
+                },
+                1,
+            ),
+            (
+                "am-host-nondict",
+                {
+                    "FAKE_AM_ATTACH_PAYLOAD": json_env(
+                        am_attach_payload(hosts={"claude": "bad"})
+                    )
+                },
+                2,
+            ),
+            (
+                "am-hook-error-2",
+                {
+                    "FAKE_AM_ATTACH_PAYLOAD": json_env(
+                        am_attach_payload(
+                            git_hook={"status": "error", "exit_code": 2}
+                        )
+                    )
+                },
+                2,
+            ),
+            (
+                "am-hook-error-1",
+                {
+                    "FAKE_AM_ATTACH_PAYLOAD": json_env(
+                        am_attach_payload(
+                            git_hook={"status": "error", "exit_code": 1}
+                        )
+                    )
+                },
+                2,
+            ),
+            (
+                "am-hook-error-missing",
+                {
+                    "FAKE_AM_ATTACH_PAYLOAD": json_env(
+                        am_attach_payload(git_hook={"status": "error"})
+                    )
+                },
+                2,
+            ),
+            (
+                "am-hook-error-zero",
+                {
+                    "FAKE_AM_ATTACH_PAYLOAD": json_env(
+                        am_attach_payload(
+                            git_hook={"status": "error", "exit_code": 0}
+                        )
+                    )
+                },
+                2,
+            ),
+            (
+                "am-malformed",
+                {"FAKE_AM_MODE": "malformed"},
+                2,
+            ),
+            (
+                "am-non-object",
+                {"FAKE_AM_ATTACH_STDOUT": "[1, 2]"},
+                2,
+            ),
+            (
+                "am-exit-bool",
+                {"FAKE_AM_MODE": "exit-code-bool"},
+                2,
+            ),
+            (
+                "am-exit-two",
+                {"FAKE_AM_ATTACH_PAYLOAD": json_env(am_attach_payload(exit_code=2))},
+                2,
+            ),
+            (
+                "am-warnings-bad",
+                {"FAKE_AM_ATTACH_PAYLOAD": json_env(am_attach_payload(warnings="bad"))},
+                2,
+            ),
+        )
+        for task, env, expected in failure_cases:
+            code, out, err = launch(task, env)
+            self.assertEqual(code, expected, f"{task}: {err}")
+            assert_cleanup(task)
+
+        for task, hook in (
+            ("am-hook-skipped", {"status": "skipped", "exit_code": 0}),
+            ("am-hook-ok", {"status": "ok", "exit_code": 0}),
+        ):
+            code, out, err = launch(
+                task,
+                {
+                    "FAKE_AM_ATTACH_PAYLOAD": json_env(
+                        am_attach_payload(git_hook=hook)
+                    )
+                },
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["warnings"], [])
 
     def test_am_no_attach_fallback_calls_doctor(self):
         fx = Fixture(self, with_am=True, project_overrides={"am": "auto"})
@@ -814,10 +1252,47 @@ class WorktreeOpenTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         self.assertEqual(payload["am_status"], "ok")
+        self.assertEqual(payload["warnings"], [])
         calls = am_commands(log_path)
         self.assertEqual([c["argv"][0] for c in calls], ["doctor"])
         self.assertEqual(
             calls[0]["argv"], ["doctor", "--repo", payload["path"], "--json"]
+        )
+        for fail_rc in ("1", "2"):
+            task = f"am-noattach-fail-{fail_rc}"
+            code, out, err = run_wt(
+                fx.open_args(task=task),
+                extra_env={
+                    "FAKE_AM_VARIANT": "noattach",
+                    "FAKE_AM_FAIL_CMD": "doctor",
+                    "FAKE_AM_FAIL_RC": fail_rc,
+                },
+            )
+            self.assertEqual(code, int(fail_rc), err)
+            dest = fx.worktrees / "demo" / "worker-one" / task
+            self.assertFalse(dest.exists())
+            branch = run_git(
+                fx.repo,
+                "show-ref",
+                "--verify",
+                "--quiet",
+                f"refs/heads/wt/worker-one/{task}",
+                check=False,
+            )
+            self.assertNotEqual(branch.returncode, 0)
+            self.assertNotIn(
+                task, [lease["task"] for lease in fx.read_ledger()["leases"]]
+            )
+        code, out, err = run_wt(
+            fx.open_args(task="am-noattach-malformed"),
+            extra_env={
+                "FAKE_AM_VARIANT": "noattach",
+                "FAKE_AM_MODE": "malformed",
+            },
+        )
+        self.assertEqual(code, 2, err)
+        self.assertFalse(
+            (fx.worktrees / "demo" / "worker-one" / "am-noattach-malformed").exists()
         )
 
     def test_no_am_auto_full_lifecycle_and_required_fail_closed(self):
@@ -1440,34 +1915,32 @@ class WorktreeCloseTests(unittest.TestCase):
         run_git(path, "add", "feature.txt")
         run_git(path, "commit", "-m", "unmerged feature")
 
-        for fail_rc, expected_code in (("1", 1), ("2", 2)):
-            fail_log = fx.base / f"am-062-status-{fail_rc}.log"
-            code, out, err = run_wt(
-                fx.base_args("close") + ["--task", "am-062-dev"],
-                extra_env={
-                    "FAKE_AM_VARIANT": "062",
-                    "FAKE_AM_LOG": str(fail_log),
-                    "FAKE_AM_FAIL_CMD": "status",
-                    "FAKE_AM_FAIL_RC": fail_rc,
-                },
-            )
-            self.assertEqual(code, expected_code, err)
-            self.assertTrue(path.is_dir())
-            self.assertEqual(
-                fx.read_ledger()["leases"][-1]["status"], "open"
-            )
-            self.assertEqual(
-                [c["argv"][0] for c in am_commands(fail_log)], ["status"]
+        def close_with(env, task="am-062-dev"):
+            base_env = {"FAKE_AM_VARIANT": "062"}
+            base_env.update(env)
+            return run_wt(
+                fx.base_args("close") + ["--task", task], extra_env=base_env
             )
 
+        def assert_still_open():
+            self.assertTrue(path.is_dir())
+            leases = fx.read_ledger()["leases"]
+            lease = next(l for l in leases if l["task"] == "am-062-dev")
+            self.assertEqual(lease["status"], "open")
+            self.assertIsNone(lease["closing_at"])
+
+        # Healthy topology but unmerged dev branch: local ancestry still blocks.
         ahead_log = fx.base / "am-062-ahead.log"
-        code, out, err = run_wt(
-            fx.base_args("close") + ["--task", "am-062-dev"],
-            extra_env={"FAKE_AM_VARIANT": "062", "FAKE_AM_LOG": str(ahead_log)},
+        code, out, err = close_with(
+            {
+                "FAKE_AM_LOG": str(ahead_log),
+                "FAKE_AM_STATUS_RC": "1",
+                "FAKE_AM_STATUS_REMINDER_DRIFT": "1",
+            }
         )
         self.assertEqual(code, 1)
         self.assertIn("not merged", err)
-        self.assertTrue(path.is_dir())
+        assert_still_open()
         self.assertEqual(
             [c["argv"][0] for c in am_commands(ahead_log)], ["status"]
         )
@@ -1476,14 +1949,255 @@ class WorktreeCloseTests(unittest.TestCase):
             ["status", "--repo", payload["path"], "--json"],
         )
 
+        # status process rc 2 and invalid JSON exit_code fail closed.
+        for env in (
+            {"FAKE_AM_STATUS_RC": "2"},
+            {"FAKE_AM_STATUS_EXIT_CODE": "2"},
+            {
+                "FAKE_AM_STATUS_PAYLOAD": json_env(
+                    am_status_payload(exit_code=False)
+                )
+            },
+            {
+                "FAKE_AM_STATUS_PAYLOAD": json_env(
+                    am_status_payload(exit_code="1")
+                )
+            },
+            {"FAKE_AM_STATUS_STDOUT": "not json"},
+            {"FAKE_AM_STATUS_STDOUT": "[1, 2]"},
+        ):
+            code, out, err = close_with(env)
+            self.assertEqual(code, 2, err)
+            assert_still_open()
+
+        # Malformed topology and worktree entries fail closed exit 2.
+        bad_row = am_worktree_row()
+        bad_row.pop("path")
+        no_path_related = am_worktree_row(path=str(fx.base / "other-worktree"))
+        no_path_related.pop("path")
+        missing_topology = am_status_payload()
+        missing_topology.pop("topology")
+        malformed_topology_cases = (
+            missing_topology,
+            am_status_payload(topology=None),
+            am_status_payload(topology=[]),
+            am_status_payload(topology={"worktrees": {}}),
+            am_status_payload(topology={"worktrees": ["bad"]}),
+            am_status_payload(topology={"worktrees": [bad_row]}),
+            am_status_payload(topology={"worktrees": [am_worktree_row(path=123)]}),
+            am_status_payload(
+                topology={"worktrees": [no_path_related, am_worktree_row()]}
+            ),
+            am_status_payload(
+                topology={
+                    "worktrees": [
+                        am_worktree_row(path=None),
+                        am_worktree_row(),
+                    ]
+                }
+            ),
+            am_status_payload(
+                topology={
+                    "worktrees": [
+                        am_worktree_row(path=str(fx.base / "other-worktree"))
+                    ]
+                }
+            ),
+            am_status_payload(
+                topology={"worktrees": [am_worktree_row(), am_worktree_row()]}
+            ),
+        )
+        for bad in malformed_topology_cases:
+            code, out, err = close_with(
+                {"FAKE_AM_STATUS_PAYLOAD": json_env(bad)}
+            )
+            self.assertEqual(code, 2, err)
+            assert_still_open()
+
+        # Missing/null/non-bool required topology flags fail closed exit 2.
+        for field in ("bare", "prunable", "clean", "unlanded"):
+            for value in ("__missing__", None, "false", 1):
+                row = am_worktree_row()
+                if value == "__missing__":
+                    row.pop(field)
+                else:
+                    row[field] = value
+                bad = am_status_payload(
+                    topology={"worktrees": [row]}
+                )
+                code, out, err = close_with(
+                    {"FAKE_AM_STATUS_PAYLOAD": json_env(bad)}
+                )
+                self.assertEqual(code, 2, err)
+                assert_still_open()
+
+        # rc1 status with blocking topology flags exits 1.
+        for field, value in (
+            ("bare", True),
+            ("prunable", True),
+            ("clean", False),
+            ("unlanded", True),
+        ):
+            row = am_worktree_row(**{field: value})
+            blocking = am_status_payload(
+                exit_code=1, topology={"worktrees": [row]}
+            )
+            code, out, err = close_with(
+                {
+                    "FAKE_AM_STATUS_RC": "1",
+                    "FAKE_AM_STATUS_PAYLOAD": json_env(blocking),
+                }
+            )
+            self.assertEqual(code, 1, err)
+            self.assertIn("not closeable", err)
+            assert_still_open()
+
+        # rc1 + JSON exit_code 0 is not downgraded: blocking topology still fails.
+        row = am_worktree_row(unlanded=True)
+        code, out, err = close_with(
+            {
+                "FAKE_AM_STATUS_RC": "1",
+                "FAKE_AM_STATUS_PAYLOAD": json_env(
+                    am_status_payload(
+                        exit_code=0, topology={"worktrees": [row]}
+                    )
+                ),
+            }
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("not closeable", err)
+        assert_still_open()
+
+        # Merged dev branch + rc1 status + REMINDER_DRIFT note closes.
         run_git(fx.repo, "merge", "--ff-only", "wt/worker-one/am-062-dev")
-        code, out, err = run_wt(
-            fx.base_args("close") + ["--task", "am-062-dev", "--json"],
-            extra_env={"FAKE_AM_VARIANT": "062"},
+        code, out, err = close_with(
+            {
+                "FAKE_AM_STATUS_RC": "1",
+                "FAKE_AM_STATUS_EXIT_CODE": "0",
+                "FAKE_AM_STATUS_REMINDER_DRIFT": "1",
+            }
         )
         self.assertEqual(code, 0, err)
         self.assertFalse(path.exists())
         self.assertEqual(fx.read_ledger()["leases"][-1]["status"], "closed")
+
+        # rc0 status + JSON exit_code 1 with healthy topology succeeds.
+        code, out, err = run_wt(
+            fx.open_args(task="am-062-json1"),
+            extra_env={"FAKE_AM_VARIANT": "062"},
+        )
+        self.assertEqual(code, 0, err)
+        payload2 = json.loads(out)
+        path2 = Path(payload2["path"])
+        run_git(fx.repo, "merge", "--ff-only", "wt/worker-one/am-062-json1")
+        code, out, err = run_wt(
+            fx.base_args("close") + ["--task", "am-062-json1", "--json"],
+            extra_env={
+                "FAKE_AM_VARIANT": "062",
+                "FAKE_AM_STATUS_EXIT_CODE": "1",
+            },
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["close_reason"], "closed")
+        self.assertFalse(path2.exists())
+
+    def test_close_verify_head_guard_requires_abort(self):
+        configurations = (
+            ("no-am", None, None, None),
+            ("am-062", "062", "status", ["status"]),
+            ("am-070", "070", "check-close", ["worktree", "check-close"]),
+        )
+        for label, variant, _, expected_close_prefix in configurations:
+            with self.subTest(label=label):
+                if variant is None:
+                    fx = Fixture(self)
+                    open_env = {}
+                    close_env = {}
+                else:
+                    fx = Fixture(
+                        self, with_am=True, project_overrides={"am": "auto"}
+                    )
+                    open_env = {
+                        "FAKE_AM_VARIANT": variant,
+                        "FAKE_AM_LOG": str(fx.base / f"{label}-open.log"),
+                    }
+                    close_env = {"FAKE_AM_VARIANT": variant}
+
+                task = f"{label}-guard"
+                code, out, err = run_wt(
+                    fx.open_args(task=task, mode="verify"),
+                    extra_env=open_env,
+                )
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                path = Path(payload["path"])
+                run_git(path, "config", "user.email", "test@example.invalid")
+                run_git(path, "config", "user.name", "Test User")
+                (path / "detached.txt").write_text(
+                    "detached\n", encoding="utf-8"
+                )
+                run_git(path, "add", "detached.txt")
+                run_git(path, "commit", "-m", "detached commit")
+
+                reject_log = fx.base / f"{label}-reject.log"
+                env = dict(close_env)
+                env["FAKE_AM_LOG"] = str(reject_log)
+                code, out, err = run_wt(
+                    fx.base_args("close") + ["--task", task],
+                    extra_env=env,
+                )
+                self.assertEqual(code, 1, err)
+                self.assertIn("--abort", err)
+                self.assertIn("base_sha", err)
+                self.assertTrue(path.is_dir())
+                lease = next(
+                    l for l in fx.read_ledger()["leases"] if l["task"] == task
+                )
+                self.assertEqual(lease["status"], "open")
+                self.assertIsNone(lease["closing_at"])
+                self.assertEqual(am_commands(reject_log), [])
+
+                code, out, err = run_wt(
+                    fx.base_args("close")
+                    + ["--task", task, "--abort", "--json"],
+                    extra_env=close_env,
+                )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["close_reason"], "aborted")
+                self.assertFalse(path.exists())
+                lease = next(
+                    l for l in fx.read_ledger()["leases"] if l["task"] == task
+                )
+                self.assertEqual(lease["status"], "closed")
+                self.assertEqual(lease["close_reason"], "aborted")
+
+                clean_task = f"{label}-clean"
+                code, out, err = run_wt(
+                    fx.open_args(task=clean_task, mode="verify"),
+                    extra_env=open_env,
+                )
+                self.assertEqual(code, 0, err)
+                clean_payload = json.loads(out)
+                clean_path = Path(clean_payload["path"])
+                close_log = fx.base / f"{label}-clean-close.log"
+                env = dict(close_env)
+                env["FAKE_AM_LOG"] = str(close_log)
+                code, out, err = run_wt(
+                    fx.base_args("close")
+                    + ["--task", clean_task, "--json"],
+                    extra_env=env,
+                )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["close_reason"], "closed")
+                self.assertFalse(clean_path.exists())
+                calls = am_commands(close_log)
+                if expected_close_prefix is None:
+                    self.assertEqual(calls, [])
+                else:
+                    prefixes = [
+                        c["argv"][: len(expected_close_prefix)] for c in calls
+                    ]
+                    self.assertIn(expected_close_prefix, prefixes)
 
     def test_abort_dirty_requires_force_and_force_without_abort_rejected(self):
         fx = Fixture(self)

@@ -5,6 +5,38 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.6.6 — 2026-12-27
+
+- Align `wt.manage` AM warning/status handling with real AM 0.6.2/v0.7
+  payloads and harden verify close safety:
+  - `wt open` parse attach results with a dedicated `_am_attach_check_json`
+    parser: structured rc0/1 non-mount warnings (`unsupported_local`/`skipped`
+    hosts and `git_hook`, top-level `warnings`, embedded doctor `exit_code=1`
+    notes) are deduplicated into open JSON `warnings`; rc2, malformed/non-object
+    JSON, invalid/boolean `exit_code`, host or `git_hook` mount failures, and
+    embedded doctor `exit_code=2` roll back and clean created
+    worktree/branch/lease. AM v0.6.2 open no longer calls an extra `doctor`;
+    no-attach doctor fallback and `worktree check-close` keep strict
+    `_am_check_json`.
+  - `wt close` AM v0.6.2 `status` fallback uses a dedicated `_am_status_check`
+    topology parser: rc0/1 accepted without downgrading process rc (rc1 + JSON
+    `exit_code=0` still enforced), every worktree entry must be an object with
+    non-empty string `path`, exactly one realpath match for the current
+    worktree, and boolean `bare`/`prunable`/`clean`/`unlanded`; blocking flags
+    exit 1 and malformed/missing topology/entries/fields exit 2.
+  - Verify close now always enforces detached HEAD equal to lease `base_sha`
+    before AM/no-AM eligibility checks; mismatches exit 1 with `--abort`
+    guidance and `--abort` explicitly discards detached commits. AM v0.6.2
+    verify remains detached-only and cannot enforce readonly; enforced readonly
+    requires AM v0.7.0+.
+  - Docs synced (`extensions/wt.manage/README.md`, root `README.md`,
+    `compatibility.json`) for attach warnings, status topology validation,
+    verify base_sha guard, and version 0.6.6.
+- Tests cover structured attach warnings/rollbacks, process/JSON exit-code
+  mismatches, mount failures and cleanup, status rc0/1 topology validation
+  failures/blocks, and verify close guards across no-AM/AM 0.6.2/AM 0.7;
+  mutation harness expanded to 18 mutants (18/18 caught).
+
 ## 0.6.5 — 2026-12-27
 
 - Align `wt.manage` with real `AM v0.6.2` and the accepted AM v0.7.0
