@@ -53,6 +53,15 @@ DEFAULT_AM_BIN = "am"
 DEFAULT_RETENTION_HOURS = 24
 DEFAULT_ZOMBIE_HOURS = 24
 AM_DOCTOR_TIMEOUT = 60
+AM_UNKNOWN_COMMAND_RE = re.compile(
+    r"invalid choice|unknown (?:command|subcommand)|no such (?:command|subcommand)|"
+    r"invalid subcommand|unrecognized (?:command|subcommand)",
+    re.IGNORECASE,
+)
+AM_MODE_OPTION_RE = re.compile(
+    r"^[ \t]*(?:usage:.*?)?(?:-[A-Za-z],\s*)?(?:\[)?--mode(?:\s|=|,|\])",
+    re.MULTILINE,
+)
 GIT_TIMEOUT = 60
 GIT_FETCH_TIMEOUT = 120
 LOCK_TIMEOUT = 30.0
@@ -210,17 +219,21 @@ def _validate_task_arg(value: str | None) -> str:
     return value
 
 
-def _validate_base_arg(value: str | None) -> None:
+def _validate_ref_arg(value: str | None, label: str) -> None:
     if value is None:
         return
     if not isinstance(value, str) or value == "" or value.strip() == "":
-        raise WtError(1, "--base must be a non-empty ref")
+        raise WtError(1, f"{label} must be a non-empty ref")
     if len(value) > 250:
-        raise WtError(1, "--base is too long")
+        raise WtError(1, f"{label} is too long")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
-        raise WtError(1, "--base must not contain control characters")
+        raise WtError(1, f"{label} must not contain control characters")
     if value.startswith("-") or ".." in value or " " in value:
-        raise WtError(1, "--base must be a valid ref")
+        raise WtError(1, f"{label} must be a valid ref")
+
+
+def _validate_base_arg(value: str | None) -> None:
+    _validate_ref_arg(value, "--base")
 
 
 def _resolve_root(validated: dict) -> Path:
@@ -594,7 +607,12 @@ def _preflight_am(repo: Path, cfg: dict, base_sha: str) -> tuple[bool, str | Non
     base_proc = _git(["cat-file", "-e", f"{base_sha}:.am/project.json"], cwd=repo)
     base_has_am = base_proc.returncode == 0
     main_has_am = (repo / ".am" / "project.json").is_file()
-    if (am_mode == "required" or (am_mode == "auto" and main_has_am)) and not base_has_am:
+    if am_mode == "required" and not base_has_am:
+        raise WtError(
+            2,
+            "am=required but the selected base ref does not contain .am/project.json",
+        )
+    if am_mode == "auto" and main_has_am and not base_has_am:
         raise WtError(
             1,
             "project expects .am/project.json but the selected base ref does not contain it",
@@ -605,40 +623,118 @@ def _preflight_am(repo: Path, cfg: dict, base_sha: str) -> tuple[bool, str | Non
     return False, None, "not_configured"
 
 
-def _run_am_doctor(am_bin: str, dest: Path) -> None:
+def _am_exec(
+    am_bin: str,
+    args: list[str],
+    *,
+    label: str,
+    timeout: int = AM_DOCTOR_TIMEOUT,
+):
     env = os.environ.copy()
     parent = str(Path(am_bin).parent)
     env["PATH"] = parent + os.pathsep + env.get("PATH", "")
     try:
-        proc = subprocess.run(
-            [am_bin, "doctor", "--repo", str(dest), "--json"],
+        return subprocess.run(
+            [am_bin, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             env=env,
-            timeout=AM_DOCTOR_TIMEOUT,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
-        raise WtError(2, "am doctor timed out") from error
+        raise WtError(2, f"am {label} timed out") from error
     except OSError as error:
-        raise WtError(2, f"cannot run am doctor: {error}") from error
+        raise WtError(2, f"cannot run am {label}: {error}") from error
+
+
+def _am_check_json(proc, label: str) -> dict:
     if proc.returncode != 0:
+        code = 1 if proc.returncode == 1 else 2
         raise WtError(
-            1,
-            f"am doctor failed (exit {proc.returncode}): {_detail(proc.stderr or proc.stdout)}",
+            code,
+            f"am {label} failed (exit {proc.returncode}): {_detail(proc)}",
         )
     try:
         parsed = json.loads(proc.stdout)
     except (TypeError, ValueError) as error:
-        raise WtError(2, f"am doctor returned malformed JSON: {error}") from error
+        raise WtError(2, f"am {label} returned malformed JSON: {error}") from error
     if not isinstance(parsed, dict):
-        raise WtError(2, "am doctor JSON output must be an object")
+        raise WtError(2, f"am {label} JSON output must be an object")
     reported_exit = parsed.get("exit_code")
-    if reported_exit is not None and reported_exit != 0:
-        raise WtError(
-            1, f"am doctor reported failure (exit_code={reported_exit!r})"
+    if reported_exit is not None:
+        if (
+            not isinstance(reported_exit, int)
+            or isinstance(reported_exit, bool)
+            or reported_exit not in (0, 1, 2)
+        ):
+            raise WtError(
+                2,
+                f"am {label} returned invalid JSON exit_code: {reported_exit!r}",
+            )
+        if reported_exit != 0:
+            raise WtError(
+                reported_exit,
+                f"am {label} reported failure (exit_code={reported_exit!r})",
+            )
+    return parsed
+
+
+def _am_probe_help(am_bin: str, args: list[str], label: str) -> tuple[bool, str]:
+    proc = _am_exec(am_bin, [*args, "--help"], label=f"{label} --help")
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if proc.returncode == 0:
+        return True, output
+    if AM_UNKNOWN_COMMAND_RE.search(output):
+        return False, output
+    raise WtError(
+        2,
+        f"am {label} --help failed unexpectedly "
+        f"(exit {proc.returncode}): {_detail(output)}",
+    )
+
+
+def _run_am_doctor(am_bin: str, dest: Path) -> None:
+    proc = _am_exec(
+        am_bin, ["doctor", "--repo", str(dest), "--json"], label="doctor"
+    )
+    _am_check_json(proc, "doctor")
+
+
+def _am_bootstrap(am_bin: str, dest: Path, mode: str, bot: str, task: str) -> None:
+    supported, help_output = _am_probe_help(am_bin, ["attach"], "attach")
+    if supported:
+        if AM_MODE_OPTION_RE.search(help_output):
+            am_mode = "readonly" if mode == "verify" else "dev"
+            proc = _am_exec(
+                am_bin,
+                [
+                    "attach",
+                    "--repo",
+                    str(dest),
+                    "--mode",
+                    am_mode,
+                    "--actor",
+                    bot,
+                    "--task-id",
+                    task,
+                    "--local",
+                    "--json",
+                ],
+                label="attach",
+            )
+            _am_check_json(proc, "attach")
+            return
+        proc = _am_exec(
+            am_bin,
+            ["attach", "--repo", str(dest), "--local", "--json"],
+            label="attach",
         )
+        _am_check_json(proc, "attach")
+        _run_am_doctor(am_bin, dest)
+        return
+    _run_am_doctor(am_bin, dest)
 
 
 # --- bootstrap links ---------------------------------------------------------
@@ -880,7 +976,14 @@ def command_open(args) -> int:
     if mode not in ("dev", "verify"):
         raise WtError(1, "mode must be dev or verify")
     base_arg = getattr(args, "base", None)
+    ref_arg = getattr(args, "ref", None)
     _validate_base_arg(base_arg)
+    _validate_ref_arg(ref_arg, "--ref")
+    if ref_arg is not None:
+        if mode != "verify":
+            raise WtError(1, "--ref is only allowed with --mode verify")
+        if base_arg is not None:
+            raise WtError(1, "--ref and --base are mutually exclusive")
     default_branch = cfg.get("default_branch", DEFAULT_BRANCH)
     base = base_arg if base_arg is not None else default_branch
     root = _resolve_root(validated)
@@ -900,12 +1003,22 @@ def command_open(args) -> int:
             _check_duplicate_lease(ledger, project, bot, task, dest)
             _main_guard(repo, default_branch)
             _dest_safety(root, repo, dest)
-            fetch_status, base_ref, base_sha = _fetch_and_resolve_base(
-                repo,
-                cfg,
-                base,
-                no_fetch=bool(getattr(args, "no_fetch", False)),
-            )
+            if ref_arg is not None:
+                resolved_sha = _rev_parse(repo, ref_arg)
+                if resolved_sha is None:
+                    raise WtError(
+                        1, f"cannot resolve --ref {ref_arg!r} in {repo}"
+                    )
+                fetch_status = "skipped_ref"
+                base_ref = ref_arg
+                base_sha = resolved_sha
+            else:
+                fetch_status, base_ref, base_sha = _fetch_and_resolve_base(
+                    repo,
+                    cfg,
+                    base,
+                    no_fetch=bool(getattr(args, "no_fetch", False)),
+                )
             if branch is not None and _ref_exists(repo, f"refs/heads/{branch}"):
                 raise WtError(1, f"branch already exists: {branch}")
             am_needed, am_bin, am_status = _preflight_am(repo, cfg, base_sha)
@@ -917,7 +1030,7 @@ def command_open(args) -> int:
                 created = True
                 branch_created = branch is not None
                 if am_needed:
-                    _run_am_doctor(am_bin, dest)
+                    _am_bootstrap(am_bin, dest, mode, bot, task)
                     am_status = "ok"
                 links = _apply_bootstrap_links(
                     repo, dest, cfg.get("bootstrap_links", [])
@@ -1078,22 +1191,121 @@ def command_list(args) -> int:
 # --- close -------------------------------------------------------------------
 
 
+def _check_worktree_clean(path: Path, *, abort: bool, force: bool) -> None:
+    proc = _git(["status", "--porcelain", "--untracked-files=normal"], cwd=path)
+    if proc.returncode != 0:
+        raise WtError(1, f"cannot inspect worktree status: {_detail(proc)}")
+    if not proc.stdout.strip():
+        return
+    if abort and force:
+        return
+    if abort:
+        raise WtError(
+            1, "worktree is not clean; use --abort --force to discard changes"
+        )
+    raise WtError(
+        1,
+        "worktree is not clean; merge or discard changes before close, "
+        "or use --abort",
+    )
+
+
+def _am_close_active(path: Path, repo: Path, cfg: dict) -> bool:
+    am_mode = cfg.get("am", "auto")
+    if am_mode == "off":
+        return False
+    worktree_has_am = (path / ".am" / "project.json").is_file()
+    main_has_am = (repo / ".am" / "project.json").is_file()
+    if am_mode == "required":
+        if not worktree_has_am and not main_has_am:
+            raise WtError(
+                2,
+                "am=required but neither the worktree nor the main checkout "
+                "contains .am/project.json",
+            )
+        return True
+    return worktree_has_am or main_has_am
+
+
+def _entry_head(repo: Path, path: Path, entry: dict | None) -> str:
+    head = entry.get("head") if isinstance(entry, dict) else None
+    if head:
+        return head
+    head_proc = _git(["rev-parse", "HEAD"], cwd=path)
+    if head_proc.returncode != 0:
+        raise WtError(1, f"cannot resolve worktree HEAD: {_detail(head_proc)}")
+    return head_proc.stdout.strip()
+
+
+def _require_dev_merged(
+    repo: Path,
+    path: Path,
+    head: str,
+    default_branch: str,
+    default_sha: str,
+    *,
+    count_first: bool = False,
+) -> None:
+    merged = False
+    if count_first:
+        count_proc = _git(
+            ["rev-list", "--count", f"refs/heads/{default_branch}..HEAD"], cwd=path
+        )
+        if count_proc.returncode == 0 and count_proc.stdout.strip() == "0":
+            merged = True
+    if not merged:
+        merged = _is_ancestor(repo, head, default_sha)
+    if not merged:
+        raise WtError(
+            1,
+            f"worktree HEAD is not merged into {default_branch}; "
+            "merge first or use --abort",
+        )
+
+
+def _verify_close_eligibility(
+    lease: dict, repo: Path, cfg: dict, path: Path, entry: dict | None = None
+) -> bool:
+    if not _am_close_active(path, repo, cfg):
+        return False
+    am_bin = _resolve_am_bin(cfg.get("am_bin", DEFAULT_AM_BIN))
+    supported, _help_output = _am_probe_help(
+        am_bin, ["worktree", "check-close"], "worktree check-close"
+    )
+    if supported:
+        proc = _am_exec(
+            am_bin,
+            ["worktree", "check-close", "--repo", str(path), "--json"],
+            label="worktree check-close",
+        )
+        _am_check_json(proc, "worktree check-close")
+        return True
+    _check_worktree_clean(path, abort=False, force=False)
+    status = _am_exec(
+        am_bin, ["status", "--repo", str(path), "--json"], label="status"
+    )
+    _am_check_json(status, "status")
+    if lease["mode"] == "dev":
+        default_branch = cfg.get("default_branch", DEFAULT_BRANCH)
+        default_sha = _rev_parse(repo, f"refs/heads/{default_branch}")
+        if default_sha is None:
+            raise WtError(1, f"default branch does not exist: {default_branch}")
+        _require_dev_merged(
+            repo,
+            path,
+            _entry_head(repo, path, entry),
+            default_branch,
+            default_sha,
+            count_first=True,
+        )
+    return True
+
+
 def _validate_close_guards(
-    lease: dict, repo: Path, cfg: dict, abort: bool
+    lease: dict, repo: Path, cfg: dict, abort: bool, force: bool = False
 ) -> None:
     path = Path(lease["path"])
-    if not abort:
-        proc = _git(
-            ["status", "--porcelain", "--untracked-files=normal"], cwd=path
-        )
-        if proc.returncode != 0:
-            raise WtError(1, f"cannot inspect worktree status: {_detail(proc)}")
-        if proc.stdout.strip():
-            raise WtError(
-                1,
-                "worktree is not clean; merge or discard changes before close, "
-                "or use --abort",
-            )
+    _check_worktree_clean(path, abort=abort, force=force)
     entries = _worktree_entries(repo)
     entry = _match_entry(entries, path)
     if entry is None:
@@ -1108,29 +1320,27 @@ def _validate_close_guards(
                 f"worktree branch mismatch: expected {lease['branch']!r}, "
                 f"found {entry['branch'] or 'detached'}",
             )
-        default_branch = cfg.get("default_branch", DEFAULT_BRANCH)
-        default_sha = _rev_parse(repo, f"refs/heads/{default_branch}")
-        if default_sha is None:
-            raise WtError(1, f"default branch does not exist: {default_branch}")
         if not abort:
-            head = entry["head"]
-            if not head:
-                head_proc = _git(["rev-parse", "HEAD"], cwd=path)
-                if head_proc.returncode != 0:
-                    raise WtError(1, f"cannot resolve worktree HEAD: {_detail(head_proc)}")
-                head = head_proc.stdout.strip()
-            if not _is_ancestor(repo, head, default_sha):
-                raise WtError(
-                    1,
-                    f"worktree HEAD is not merged into {default_branch}; "
-                    "merge first or use --abort",
+            default_branch = cfg.get("default_branch", DEFAULT_BRANCH)
+            default_sha = _rev_parse(repo, f"refs/heads/{default_branch}")
+            if default_sha is None:
+                raise WtError(1, f"default branch does not exist: {default_branch}")
+            if not _verify_close_eligibility(lease, repo, cfg, path, entry):
+                _require_dev_merged(
+                    repo,
+                    path,
+                    _entry_head(repo, path, entry),
+                    default_branch,
+                    default_sha,
                 )
     else:
         if entry["branch"] is not None or not entry["detached"]:
             raise WtError(1, "verify worktree is not detached")
+        if not abort:
+            _verify_close_eligibility(lease, repo, cfg, path, entry)
 
 
-def _refresh_main(repo: Path, cfg: dict) -> tuple[str, list[str]]:
+def _refresh_main_safe(repo: Path, cfg: dict) -> tuple[str, list[str]]:
     warnings: list[str] = []
     default_branch = cfg.get("default_branch", DEFAULT_BRANCH)
     branch_proc = _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo)
@@ -1171,13 +1381,16 @@ def _refresh_main(repo: Path, cfg: dict) -> tuple[str, list[str]]:
         )
         return "merge_failed", warnings
     if target_is_ancestor:
-        return "up_to_date", warnings
+        warnings.append(
+            f"main checkout is ahead of {remote_ref}; skipped refresh"
+        )
+        return "skipped_local_ahead", warnings
     if not head_is_ancestor:
         warnings.append(
             f"main checkout has diverged from {remote_ref}; skipped refresh"
         )
         return "skipped", warnings
-    merge = _git(["merge", "--ff-only", target_sha], cwd=repo)
+    merge = _git(["merge", "--ff-only", remote_ref], cwd=repo)
     if merge.returncode != 0:
         warnings.append(f"main refresh merge failed: {_detail(merge)}")
         return "merge_failed", warnings
@@ -1188,6 +1401,9 @@ def _refresh_main(repo: Path, cfg: dict) -> tuple[str, list[str]]:
         )
         return "merge_failed", warnings
     return "fast_forwarded", warnings
+
+
+_refresh_main = _refresh_main_safe
 
 
 def _close_payload(
@@ -1225,6 +1441,9 @@ def command_close(args) -> int:
     if bot_arg is not None:
         bot_arg = _validate_bot_arg(bot_arg, profile)
     abort = bool(getattr(args, "abort", False))
+    force = bool(getattr(args, "force", False))
+    if force and not abort:
+        raise WtError(1, "--force is only valid with --abort")
     delete_branch = bool(getattr(args, "delete_branch", False))
     ledger_path = _ledger_path(home)
     lock_path = _lock_path(home)
@@ -1296,7 +1515,7 @@ def command_close(args) -> int:
                     )
                 if not Path(lease["path"]).is_dir():
                     raise WtError(1, f"lease worktree path is missing: {lease['path']}")
-                _validate_close_guards(lease, repo, cfg, abort)
+                _validate_close_guards(lease, repo, cfg, abort, force)
             if lease["status"] != "closing":
                 lease["status"] = "closing"
                 lease["closing_at"] = _now_utc()
@@ -1363,7 +1582,7 @@ def command_close(args) -> int:
                 refresh_warnings = ["aborted worktree; skipped main refresh"]
             else:
                 try:
-                    main_refresh, refresh_warnings = _refresh_main(repo, cfg)
+                    main_refresh, refresh_warnings = _refresh_main_safe(repo, cfg)
                 except WtError as error:
                     main_refresh = "failed"
                     refresh_warnings = [f"main refresh failed: {error.message}"]
@@ -1926,6 +2145,10 @@ def _add_commands(sub) -> None:
         "--base", help="base ref (default: project default_branch)"
     )
     open_parser.add_argument(
+        "--ref",
+        help="verify mode only: exact commit SHA or ref to detach at (skips fetch)",
+    )
+    open_parser.add_argument(
         "--no-fetch", action="store_true", help="skip git fetch before resolving base"
     )
     _add_common(open_parser)
@@ -1947,7 +2170,12 @@ def _add_commands(sub) -> None:
     close_parser.add_argument(
         "--abort",
         action="store_true",
-        help="force-remove even when dirty or unmerged",
+        help="abort the lease even when unmerged; dirty worktrees require --force",
+    )
+    close_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="with --abort, force-remove a dirty worktree",
     )
     close_parser.add_argument(
         "--delete-branch",

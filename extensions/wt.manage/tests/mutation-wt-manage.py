@@ -26,34 +26,26 @@ MUTANTS = [
     (
         "close clean check disabled",
         "test_close_rejects_dirty_and_unmerged",
-        '''        if proc.stdout.strip():
-            raise WtError(
-                1,
-                "worktree is not clean; merge or discard changes before close, "
-                "or use --abort",
-            )''',
-        '''        if False:
-            raise WtError(
-                1,
-                "worktree is not clean; merge or discard changes before close, "
-                "or use --abort",
-            )''',
+        '''    if not proc.stdout.strip():
+        return''',
+        '''    if True:
+        return''',
     ),
     (
         "close ancestry check disabled",
         "test_close_rejects_dirty_and_unmerged",
-        """            if not _is_ancestor(repo, head, default_sha):
-                raise WtError(
-                    1,
-                    f"worktree HEAD is not merged into {default_branch}; "
-                    "merge first or use --abort",
-                )""",
-        """            if False:
-                raise WtError(
-                    1,
-                    f"worktree HEAD is not merged into {default_branch}; "
-                    "merge first or use --abort",
-                )""",
+        '''    if not merged:
+        raise WtError(
+            1,
+            f"worktree HEAD is not merged into {default_branch}; "
+            "merge first or use --abort",
+        )''',
+        '''    if False:
+        raise WtError(
+            1,
+            f"worktree HEAD is not merged into {default_branch}; "
+            "merge first or use --abort",
+        )''',
     ),
     (
         "main checkout dirty guard disabled",
@@ -67,14 +59,16 @@ MUTANTS = [
         "AM doctor non-zero exit accepted",
         "test_am_hook_ok_missing_nonzero_malformed",
         '''    if proc.returncode != 0:
+        code = 1 if proc.returncode == 1 else 2
         raise WtError(
-            1,
-            f"am doctor failed (exit {proc.returncode}): {_detail(proc.stderr or proc.stdout)}",
+            code,
+            f"am {label} failed (exit {proc.returncode}): {_detail(proc)}",
         )''',
         '''    if False:
+        code = 1 if proc.returncode == 1 else 2
         raise WtError(
-            1,
-            f"am doctor failed (exit {proc.returncode}): {_detail(proc.stderr or proc.stdout)}",
+            code,
+            f"am {label} failed (exit {proc.returncode}): {_detail(proc)}",
         )''',
     ),
     (
@@ -142,6 +136,46 @@ MUTANTS = [
             f"main checkout has diverged from {remote_ref}; skipped refresh"
         )
         return "skipped", warnings''',
+    ),
+    (
+        "AM 0.6.2 attach --local call skipped",
+        "test_am_062_open_attach_then_doctor_and_rollback_on_failure",
+        '''        proc = _am_exec(
+            am_bin,
+            ["attach", "--repo", str(dest), "--local", "--json"],
+            label="attach",
+        )
+        _am_check_json(proc, "attach")
+        _run_am_doctor(am_bin, dest)
+        return''',
+        '''        _run_am_doctor(am_bin, dest)
+        return''',
+    ),
+    (
+        "verify mode mapped to dev instead of readonly",
+        "test_am_070_attach_flags_and_close_check_close",
+        '''            am_mode = "readonly" if mode == "verify" else "dev"''',
+        '''            am_mode = "dev"''',
+    ),
+    (
+        "AM worktree check-close nonzero exit ignored",
+        "test_am_070_attach_flags_and_close_check_close",
+        '''        _am_check_json(proc, "worktree check-close")''',
+        '''        pass''',
+    ),
+    (
+        "refresh local ahead misreported as merge failure",
+        "test_refresh_main_safe_remote_ff_local_ahead_and_diverged",
+        '''    if target_is_ancestor:
+        warnings.append(
+            f"main checkout is ahead of {remote_ref}; skipped refresh"
+        )
+        return "skipped_local_ahead", warnings''',
+        '''    if target_is_ancestor:
+        warnings.append(
+            f"main checkout is ahead of {remote_ref}; skipped refresh"
+        )
+        return "merge_failed", warnings''',
     ),
 ]
 

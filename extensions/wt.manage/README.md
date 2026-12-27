@@ -42,45 +42,60 @@
 
 ```bash
 codync-diy wt open --project demo --bot worker-one --task task-1 \
-  [--mode dev|verify] [--base main] [--no-fetch] [--profile FILE] [--codync-home DIR] [--json]
+  [--mode dev|verify] [--base main] [--ref <sha-or-ref>] [--no-fetch] \
+  [--profile FILE] [--codync-home DIR] [--json]
 codync-diy wt list [--all] [--profile FILE] [--codync-home DIR] [--json]
-codync-diy wt close --task task-1 [--project P] [--bot B] [--abort] [--delete-branch] \
+codync-diy wt close --task task-1 [--project P] [--bot B] [--abort] [--force] [--delete-branch] \
   [--profile FILE] [--codync-home DIR] [--json]
 codync-diy wt doctor [--profile FILE] [--codync-home DIR] [--json]
 codync-diy wt gc [--dry-run | --apply] [--profile FILE] [--codync-home DIR] [--json]
 ```
 
-- `wt open`：确定路径 `<worktree_root>/<project>/<bot>/<task>/`。持有账本锁，先做主线守卫（repo 存在且是 git worktree、top-level 等于 repo realpath、当前分支等于 `default_branch`、`git status --porcelain --untracked-files=normal` 为空），再按配置 fetch、解析 base（优先 `refs/remotes/<remote>/<base>`，其次 `refs/heads/<base>`，最后 `<base>`，必须解析为 commit）、检查 dev 分支 `wt/<bot>/<task>` 不存在、创建唯一 worktree（dev 带 `-b`，verify 用 `--detach`）。`open` **总是输出单行 JSON**，键为 `pathA`、`path`（同值）、`project`、`bot`、`task`、`mode`、`branch`、`base_ref`、`base_sha`、`am_status`、`fetch`、`links`；`fetch` 取值 `fetched` / `skipped_no_remote` / `skipped_disabled`，`am_status` 取值 `ok` / `not_configured` / `disabled`。
+- `wt open`：确定路径 `<worktree_root>/<project>/<bot>/<task>/`。持有账本锁，先做主线守卫（repo 存在且是 git worktree、top-level 等于 repo realpath、当前分支等于 `default_branch`、`git status --porcelain --untracked-files=normal` 为空），再按配置 fetch、解析 base（优先 `refs/remotes/<remote>/<base>`，其次 `refs/heads/<base>`，最后 `<base>`，必须解析为 commit）、检查 dev 分支 `wt/<bot>/<task>` 不存在、创建唯一 worktree（dev 带 `-b`，verify 用 `--detach`）。`--ref <sha-or-ref>` 仅允许 `--mode verify` 且与 `--base` 互斥，语法校验与 `--base` 相同（非空、<=250 字符、无控制字符、不以 `-` 开头、不含 `..` 与空格）；它跳过 fetch（不做网络访问），通过 `git rev-parse --verify --quiet <ref>^{commit}` 解析为 commit，在精确 SHA 处创建 detached worktree，并把 `base_ref` 设为用户传入的 ref 字符串、`base_sha` 设为解析出的 SHA；无法解析时在创建任何内容前 exit 1。`open` **总是输出单行 JSON**，键为 `pathA`、`path`（同值）、`project`、`bot`、`task`、`mode`、`branch`、`base_ref`、`base_sha`、`am_status`、`fetch`、`links`；`fetch` 取值 `fetched` / `skipped_no_remote` / `skipped_disabled` / `skipped_ref`，`am_status` 取值 `ok` / `not_configured` / `disabled`。
 - `wt list`：只读展示活跃租约（`--all` 包含已关闭），字段 `project`、`bot`、`task`、`mode`、`path`、`branch`、`status`、`created_at`、`age_hours`、`exists`、`dirty`、`merged`（worktree HEAD 是否为默认分支祖先）；不获取锁、不写文件、不 fetch/prune。
-- `wt close`：持锁并重新校验租约归属（项目存在、repo 匹配、路径等于确定性路径、在 root 内、不等于/不落入主线、已注册为 repo 的 linked worktree）。非 `--abort` 时要求 worktree 干净；dev 模式要求实际分支等于租约分支、默认分支存在、HEAD 是默认分支祖先（verify 跳过祖先检查）。守卫通过后原子标记 `closing`、执行 `git worktree remove`（仅 `--abort` 使用 `--force`）与 `git worktree prune`，再原子标记 `closed`（`close_reason=closed|aborted`）。移除失败（含 git 异常/超时）会把租约恢复为 `open` 并返回错误；若上次 `closing` 中断后 worktree 已不存在，重试 `close` 会安全收口租约。默认保留分支；`--delete-branch` 使用 `git branch -d`（`--abort` 时 `-D`）并记录 `branch_deleted`。非 `--abort` 的 close 末尾仅在主线干净且位于默认分支时尝试刷新：需要远端、按配置 fetch 后只解析 `refs/remotes/<remote>/<default_branch>`，仅在当前 HEAD 是该远端引用的祖先时执行 `git merge --ff-only <remote_default_sha>`；本地领先、分叉、无远端、远端引用缺失或主线脏/错分支都跳过并记录 `main_refresh` 与 `warnings`。`wt close` 绝不合并 feature 分支，也绝不 force/checkout；`--abort` 直接跳过 main refresh。
+- `wt close`：持锁并重新校验租约归属（项目存在、repo 匹配、路径等于确定性路径、在 root 内、不等于/不落入主线、已注册为 repo 的 linked worktree）。非 `--abort` 时要求 worktree 干净；dev 模式要求实际分支等于租约分支、默认分支存在、merged 资格满足（AM 活跃时由 AM 判定，否则 HEAD 是本地默认分支祖先；verify 跳过祖先检查）；verify 要求 detached。`--abort` 只跳过合并资格检查，若 worktree 脏/不干净必须显式 `--force`，否则 exit 1 且不修改 worktree/租约；`--force` 不带 `--abort` 直接 exit 1；干净 worktree 的 `--abort` 无需 `--force`。守卫通过后原子标记 `closing`、执行 `git worktree remove`（仅 `--abort` 使用 `--force`）与 `git worktree prune`，再原子标记 `closed`（`close_reason=closed|aborted`）。移除失败（含 git 异常/超时）会把租约恢复为 `open` 并返回错误；若上次 `closing` 中断后 worktree 已不存在，重试 `close` 会安全收口租约（沿用既有收口行为，不再执行 worktree 守卫）。默认保留分支；`--delete-branch` 使用 `git branch -d`（`--abort` 时 `-D`）并记录 `branch_deleted`。非 `--abort` 的 close 末尾仅在主线干净且位于默认分支时尝试刷新：需要远端、按配置 fetch 后只解析 `refs/remotes/<remote>/<default_branch>`，仅在当前 HEAD 是该远端引用的祖先时执行 `git merge --ff-only <refs/remotes/<remote>/<default_branch>>`；本地 main 领先远端（目标 SHA 是 HEAD 祖先）返回 `main_refresh=skipped_local_ahead`、附带 warning、exit 0 且不改 main；分叉、无远端、远端引用缺失或主线脏/错分支都跳过并记录 `main_refresh` 与 `warnings`。`wt close` 绝不合并 feature 分支，也绝不 force/checkout；`--abort` 直接跳过 main refresh。
 - `wt doctor`：严格只读。加载 profile 与账本（缺失账本视为空；损坏账本 exit 2）。逐个注册项目检查主线是否 dirty / 不在默认分支、解析 `git worktree list --porcelain`，报告 `wild_worktree`、`zombie_worktree`（open 租约、干净且已合并且年龄超过 `zombie_hours`）、`lease_missing_worktree`、`lease_path_invalid`（错误）、`lease_closing_incomplete`、`worktree_branch_mismatch`、`prunable_worktree`。不获取锁、不创建任何文件、不 fetch/prune/checkout/merge/repair。核心 `codync-diy doctor` 对配置了非空 `projects` 的 profile 调用只读 helper 并在摘要中输出 `projects=N active_leases=N issues=N errors=N`；未配置项目时输出 `[skipped] wt.manage (no projects configured)`。
 - `wt gc`：默认与 `--dry-run` 严格只读，`--apply` 才修改；`--dry-run` 与 `--apply` 互斥。候选条件：open 租约、已注册 worktree 存在且干净、HEAD 是默认分支祖先、年龄 >= `retention_hours`、dev 分支匹配（verify 需 detached）。`--apply` 持锁并在移除前立即重新校验，原子标记 `closing`、非强制 `git worktree remove` + prune、标记 `closed`（`close_reason=gc`），保留分支；失败恢复为 `open` 并报告；任一失败 exit 1。
 
 ## 退出码
 
-- `0`：成功 / 诊断无问题 / gc 无失败。
-- `1`：输入校验、清理或策略守卫拒绝（主线 dirty 或分支不对、路径已存在或越界、重复活跃租约、AM 预期不满足、未忽略的 bootstrap 目标、未合并或 dirty 的 close、doctor 发现问题、gc 失败）。
-- `2`：运行条件或状态不可判定（profile 缺失、损坏账本且绝不覆盖、缺少 git、git 超时、fetch 失败、AM 可执行文件缺失/超时/输出非 JSON 对象、锁超时、doctor 发现错误级问题、git 不可用）。
+- `0`：成功 / 诊断无问题 / gc 无失败；`wt close` 的 `skipped_local_ahead` 也是成功（exit 0）。
+- `1`：输入校验、清理或策略守卫拒绝（主线 dirty 或分支不对、路径已存在或越界、重复活跃租约、`--ref` 用于 dev 或与 `--base` 混用、`--force` 未配 `--abort`、auto 模式下主线有 `.am/project.json` 但 base 缺失、未忽略的 bootstrap 目标、AM 进程或 JSON 报告 exit 1、未合并或 dirty 的 close、AM close 检查拒绝、doctor 发现问题、gc 失败）。
+- `2`：运行条件或状态不可判定（profile 缺失、损坏账本且绝不覆盖、缺少 git、git 超时、fetch 失败、`am=required` 但 base/worktree/main 缺少 `.am/project.json`、AM 可执行文件缺失/超时/help 探测意外失败/输出非 JSON 对象、锁超时、doctor 发现错误级问题、git 不可用）。
 
 ## 不变量与安全规则
 
-- **主线守卫**：`wt open` 以主线干净且在默认分支为前提，且主 checkout 路径不得与 worktree 路径重叠；`wt close` 不要求主线干净/在默认分支，仅在主线满足该条件且非 `--abort` 时尝试将默认分支 checkout 严格快进到 `refs/remotes/<remote>/<default_branch>`，绝不把 feature 分支合入 main（有 AM 时 feature→main 的合入审批归 AM merge governance）；`wt gc` 只依据租约与 worktree 自身的 clean、merged、retention 条件。
+- **主线守卫**：`wt open` 以主线干净且在默认分支为前提，且主 checkout 路径不得与 worktree 路径重叠；`wt close` 不要求主线干净/在默认分支，仅在主线满足该条件且非 `--abort` 时尝试将默认分支 checkout 严格快进到 `refs/remotes/<remote>/<default_branch>`（本地领先时 `skipped_local_ahead`，不改 main），绝不把 feature 分支合入 main（有 AM 时 feature→main 的合入审批归 AM merge governance）；`wt gc` 只依据租约与 worktree 自身的 clean、merged、retention 条件。
 - **确定性路径**：`<worktree_root>/<project>/<bot>/<task>/` 是唯一合法路径；路径必须真实位于 worktree root 内，所有校验都使用 `resolve_path_checked` / `path_is_within` 防止符号链接逃逸。
-- **失败只清理本次创建物**：创建后任意步骤失败（AM doctor、bootstrap link、账本写入）只移除本次 invocation 创建的 worktree 和新分支，然后执行 `git worktree prune`，不影响其他租约。
+- **失败只清理本次创建物**：创建后任意步骤失败（AM attach/doctor 引导、bootstrap link、账本写入）只移除本次 invocation 创建的 worktree 和新分支，然后执行 `git worktree prune`，不影响其他租约；任何 AM 失败都不会写入租约。
 - **账本单一提交点**：`open` 最后一步才原子写入租约；文件与锁均为 `0600`；损坏账本 fail closed（exit 2）且从不覆盖；账本记录 shape 严格校验（字段、类型、状态枚举、UTC `...Z` 时间戳、链接状态）。
 - **严格只读路径**：`wt list`、`wt doctor`、`wt gc`（默认/dry-run）与核心 `codync-diy doctor` 的 worktree 检查不写文件、不获取账本锁、不 fetch/prune/checkout/merge。
-- **分支保护**：dev 分支 `wt/<bot>/<task>` 创建前必须不存在；close 默认使用非强制 `worktree remove` 与 `git branch -d`；只有显式 `--abort` 才使用强制清理。
+- **分支保护**：dev 分支 `wt/<bot>/<task>` 创建前必须不存在；close 默认使用非强制 `worktree remove` 与 `git branch -d`；只有显式 `--abort --force` 才允许强制清理脏 worktree，且 `--force` 不能单独使用。
 - **一律受控退出**：缺失 git、git/AM 超时、非法 JSON 均映射为受控 exit 2，不输出 traceback。
 
 ## AM 钩子机制
+
+所有 AM 子进程调用共用同一执行 helper：`PATH` 前插 `am_bin` 所在目录、超时 60 秒；进程退出码按三值语义传递（1 → exit 1，2 或 >2 → exit 2），进程退出 0 时 stdout 必须是 JSON 对象，若其 `exit_code` 为 1 或 2 则映射为对应退出码；非 JSON/非对象一律 exit 2。非零进程退出码优先于 JSON 内容。
+
+open 阶段探测规则：调用 `[am_bin, "attach", "--help"]`，rc=0 视为支持该子命令；rc!=0 且输出包含可识别的未知子命令标记（`invalid choice` / `unknown command` / `no such command` / `invalid subcommand` / `unrecognized command`）视为不支持；超时、OSError 或其他意外 help 失败一律 exit 2，绝不静默降级。`--mode` 能力只依据帮助输出中行首为 `--mode` 或 `[--mode` 的选项/用法行（不匹配正文子串）判断。
 
 对每个项目按以下顺序判断 AM 预期：
 
 1. `am="off"`：跳过 AM，`am_status="disabled"`。
 2. 检查 base commit 是否包含 `.am/project.json`（`git cat-file -e <base_sha>:.am/project.json`）以及主线 checkout 是否存在 `.am/project.json`。
-3. 若 `am="required"`，或 `am="auto"` 且主线存在 `.am/project.json`，但 base 不含 `.am/project.json` → 在创建 worktree **之前** exit 1。
-4. 若 base 含 `.am/project.json` 且 `am != off`：创建前解析 `am_bin`（绝对路径/`~/` 需存在且可执行，否则 `shutil.which`），缺失则 exit 2；创建后立即执行 `[am_bin, "doctor", "--repo", <dest>, "--json"]`（`PATH` 前插 am 可执行文件所在目录，超时 60 秒），要求退出码 0 且 stdout 是 JSON 对象；否则清理本次 worktree 与新分支、prune，并以非零退出。成功后 `am_status="ok"`。
+3. `am="required"` 且 base 不含 `.am/project.json` → fail closed，在创建 worktree **之前** exit 2；`am="auto"` 且主线存在 `.am/project.json` 但 base 不含 → 在创建前 exit 1；`am="auto"` 且两边都没有 `.am/project.json` → 完全不调用 AM，按普通生命周期继续，`am_status="not_configured"`。
+4. 若 base 含 `.am/project.json` 且 `am != off`：创建前解析 `am_bin`（绝对路径/`~/` 需存在且可执行，否则 `shutil.which`），缺失则 exit 2。创建后执行自适应引导：
+   - 探测 `attach --help` 支持且帮助声明 `--mode`（AM v0.7.0+）：调用 `[am_bin, "attach", "--repo", <dest>, "--mode", <mode>, "--actor", <bot>, "--task-id", <task>, "--local", "--json"]`，其中 verify→`readonly`、dev→`dev`。
+   - 支持 `attach` 但无 `--mode`（AM v0.6.2）：先调用 `[am_bin, "attach", "--repo", <dest>, "--local", "--json"]`，再调用 `[am_bin, "doctor", "--repo", <dest>, "--json"]`。
+   - 不支持 `attach`：回退调用 `[am_bin, "doctor", "--repo", <dest>, "--json"]`。
+   任意步骤失败都会清理本次创建的 worktree 与新分支并 prune，随后以对应退出码退出；不会写入租约。成功后 `am_status="ok"`。
 5. 否则 `am_status="not_configured"`。
+
+close 阶段资格判定（`_verify_close_eligibility`）：仅当 `am != off` 且 worktree 或主线 checkout 存在 `.am/project.json` 时启用；`am="required"` 但两边都不存在 `.am/project.json` → fail closed exit 2；启用时解析 `am_bin`，不可用则 exit 2。随后探测 `[am_bin, "worktree", "check-close", "--help"]`（同一探测分类）：
+
+- 支持 `check-close`：调用 `[am_bin, "worktree", "check-close", "--repo", <path>, "--json"]`，严格采用其三值退出码/JSON `exit_code`；此时取代本地 dev 祖先合并检查（仍保留 worktree 干净、分支匹配与 verify detached 守卫）。
+- 不支持 `check-close`（AM v0.6.2 回退）：先要求 worktree 干净（复用同一 clean 语义，脏则拒绝），再调用 `[am_bin, "status", "--repo", <path>, "--json"]`，进程 exit 0 且（若存在）JSON `exit_code=0` 视为不阻塞，rc 1 → exit 1、rc 2 → exit 2、JSON 畸形 → exit 2；dev 模式随后要求相对本地默认分支 `git rev-list --count refs/heads/<default>..HEAD` 为 0 或 `git merge-base --is-ancestor HEAD <default_branch>` 成立，否则以 “not merged” exit 1 拒绝；verify 模式跳过 ahead/祖先检查。
+- 非 AM 仓库继续使用既有本地 dev 祖先检查。`resume_closing`（租约已 `closing` 且 worktree 已移除）保持原有收口行为，不执行守卫或 AM 检查。
 
 ## Bootstrap 链接
 
