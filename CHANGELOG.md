@@ -5,6 +5,32 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.6.5 — 2026-12-27
+
+- Align `wt.manage` with real `AM v0.6.2` and the accepted AM v0.7.0
+  contracts:
+  - `wt open` probes `am attach --help`; v0.7+ calls
+    `am attach --repo <dest> --mode <dev|readonly> --actor <bot> --task-id <task> --local --json`
+    (mapping `verify` to `readonly`), AM v0.6.2 calls
+    `am attach --repo <dest> --local --json` then `am doctor --repo <dest> --json`,
+    and older AM falls back to `am doctor --repo <dest> --json`; probe/doctor/attach
+    failures propagate exit 1/2 and clean up created worktree/branch/lease.
+  - `wt close` uses `am worktree check-close` when supported (v0.7+), otherwise
+    falls back to clean-worktree + `am status --repo <dest> --json` (nonblocking
+    process exit 0) + local default-branch ancestry check for dev mode; dirty
+    aborts require `--force`.
+  - `wt open --mode verify --ref <sha|ref>` creates a detached worktree at the
+    exact resolvable commit (`fetch=skipped_ref`) and rejects invalid refs or
+    `--ref` with non-verify/base combinations.
+  - `_refresh_main_safe` never merges feature branches; it only fetches and
+    fast-forwards main to the remote default branch, returns
+    `skipped_local_ahead` with exit 0 when local main is ahead of remote, and
+    warns/skips diverged checkouts.
+- Tests cover adaptive AM 0.6.2/0.7 behavior, v070 check-close exits, ref
+  validation/detached verify, local-ahead/diverged refresh, dirty abort force,
+  strict JSON `exit_code` validation, unexpected help probe failures, and CLI
+  controlled exit 2; mutation harness has 13 mutants (13/13 caught).
+
 ## 0.6.4 — 2026-12-27
 
 - Add the `wt.manage` extension (`codync-diy wt open|list|close|doctor|gc`)

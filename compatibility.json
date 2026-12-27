@@ -73,7 +73,7 @@
     }
   },
   "root": {
-    "version": "0.6.4",
+    "version": "0.6.5",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "requirements": [
