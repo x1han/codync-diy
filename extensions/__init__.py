@@ -1,1 +1,1 @@
-"""Packaged extension assets (outreach, blackboard, bpc.manage)."""
+"""Packaged extension assets (outreach, blackboard, bpc.manage, wt.manage)."""

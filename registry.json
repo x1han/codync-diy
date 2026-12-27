@@ -67,6 +67,21 @@
         "python3 -m unittest discover -s extensions/bpc.manage/tests",
         "python3 extensions/bpc.manage/tests/mutation-bpc-manage.py"
       ]
+    },
+    {
+      "id": "wt.manage",
+      "path": "extensions/wt.manage",
+      "version": "0.1.0",
+      "layer": "L3 workspace lifecycle",
+      "entry": "extensions/wt.manage",
+      "frozen": false,
+      "tested_hosts": [
+        "codync-host 2.64.3"
+      ],
+      "verify": [
+        "python3 -m unittest discover -s extensions/wt.manage/tests -v",
+        "python3 extensions/wt.manage/tests/mutation-wt-manage.py"
+      ]
     }
   ],
   "future_modules": [],

@@ -115,6 +115,20 @@
     "blackboard": {
       "$ref": "#/$defs/blackboard",
       "description": "Optional collaboration runtime configuration consumed by blackboard from the same shared profile."
+    },
+    "worktree_root": {
+      "$ref": "#/$defs/absoluteOrTildePath",
+      "description": "Optional root directory for managed git worktrees. Defaults at runtime to ~/worktrees."
+    },
+    "projects": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/slug"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/worktreeProject"
+      },
+      "description": "Optional registry of local git repositories managed by the worktree lifecycle module, keyed by project slug."
     }
   },
   "$defs": {
@@ -376,6 +390,129 @@
           }
         }
       ]
+    },
+    "absoluteOrTildePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "pattern": "^(?:/|~(?=/|$))(?!.*[\\x00-\\x1f\\x7f])(?!.*(?:^|/)\\.\\.(?:/|$)).*$",
+      "description": "Absolute POSIX path or a path beginning with ~/, without NUL, control characters, or '..' segments."
+    },
+    "gitBranch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 250,
+      "pattern": "^(?![.-])(?!.*\\.\\.)(?!.*@{)(?!.*//)(?!/)(?!@$)(?!.*/$)(?!.*\\.$)(?!.*(?:^|/)\\.)(?!.*\\.lock(?:/|$))(?!.*\\s)[^~^:?*\\[\\\\\\x00-\\x1f\\x7f]+$",
+      "description": "Git branch name validated with the standard branch-name syntax rules."
+    },
+    "worktreeLinkPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "pattern": "^(?!\\.git(?:/|$))(?!.*/\\.git(?:/|$))(?![A-Za-z]:)(?!/)(?!.*\\\\)(?!.*(?:^|/)(?:\\.|\\.\\.)(?:/|$))(?!.*//)(?!.*/$)(?!.*\\x00).+$",
+      "description": "Normalized relative POSIX path inside a repo/worktree; no backslashes, drive prefix, '.'/'..', empty segments, or .git path segments."
+    },
+    "worktreeLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "target"
+      ],
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/worktreeLinkPath",
+          "description": "Relative POSIX path inside the main checkout to link into the worktree; must not target .git."
+        },
+        "target": {
+          "$ref": "#/$defs/worktreeLinkPath",
+          "description": "Relative POSIX target path inside the new worktree; must be ignored by git and must not target .git."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "symlink",
+            "copy"
+          ],
+          "default": "symlink",
+          "description": "How to materialize the bootstrap link (default symlink)."
+        },
+        "optional": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, a missing source is skipped instead of failing open."
+        }
+      }
+    },
+    "worktreeProject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repo"
+      ],
+      "properties": {
+        "repo": {
+          "$ref": "#/$defs/absoluteOrTildePath",
+          "description": "Path to the clean main checkout of the git repository."
+        },
+        "default_branch": {
+          "$ref": "#/$defs/gitBranch",
+          "default": "main",
+          "description": "Default branch of the repository (default main)."
+        },
+        "remote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^(?!-)(?!.*\\.\\.)(?!.*\\s)(?!.*[\\x00-\\x1f\\x7f]).+$",
+          "default": "origin",
+          "description": "Git remote name used for fetch/base resolution (default origin)."
+        },
+        "am": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "required",
+            "off"
+          ],
+          "default": "auto",
+          "description": "AM hook expectation: auto, required, or off (default auto)."
+        },
+        "am_bin": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "default": "am",
+          "description": "AM executable path/name (default am)."
+        },
+        "fetch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether open performs a git fetch from remote (default true)."
+        },
+        "retention_hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8760,
+          "default": 24,
+          "description": "Minimum age in hours before gc may reclaim an eligible worktree."
+        },
+        "zombie_hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8760,
+          "default": 24,
+          "description": "Age threshold in hours for doctor zombie worktree reporting."
+        },
+        "bootstrap_links": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/worktreeLink"
+          },
+          "description": "Optional ignored links/files copied from the main checkout after worktree creation."
+        }
+      }
     },
     "blackboard": {
       "type": "object",

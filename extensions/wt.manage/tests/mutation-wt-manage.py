@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Mutation check: every seeded worktree safety fault must make tests fail.
+
+Each mutation edits a copy of extensions/wt.manage/wt_manage.py in a temporary
+repository copy and runs the focused test pattern that covers the rule.  A
+surviving mutation means a safety rule can be removed without any test
+noticing.
+
+    python3 extensions/wt.manage/tests/mutation-wt-manage.py
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+TARGET_REL = Path("extensions") / "wt.manage" / "wt_manage.py"
+
+MUTANTS = [
+    (
+        "close clean check disabled",
+        "test_close_rejects_dirty_and_unmerged",
+        '''        if proc.stdout.strip():
+            raise WtError(
+                1,
+                "worktree is not clean; merge or discard changes before close, "
+                "or use --abort",
+            )''',
+        '''        if False:
+            raise WtError(
+                1,
+                "worktree is not clean; merge or discard changes before close, "
+                "or use --abort",
+            )''',
+    ),
+    (
+        "close ancestry check disabled",
+        "test_close_rejects_dirty_and_unmerged",
+        """            if not _is_ancestor(repo, head, default_sha):
+                raise WtError(
+                    1,
+                    f"worktree HEAD is not merged into {default_branch}; "
+                    "merge first or use --abort",
+                )""",
+        """            if False:
+                raise WtError(
+                    1,
+                    f"worktree HEAD is not merged into {default_branch}; "
+                    "merge first or use --abort",
+                )""",
+    ),
+    (
+        "main checkout dirty guard disabled",
+        "test_open_rejects_dirty_or_wrong_branch_main",
+        '''    if status.stdout.strip():
+        raise WtError(1, f"main checkout is dirty: {default_branch} working tree must be clean")''',
+        '''    if False:
+        raise WtError(1, f"main checkout is dirty: {default_branch} working tree must be clean")''',
+    ),
+    (
+        "AM doctor non-zero exit accepted",
+        "test_am_hook_ok_missing_nonzero_malformed",
+        '''    if proc.returncode != 0:
+        raise WtError(
+            1,
+            f"am doctor failed (exit {proc.returncode}): {_detail(proc.stderr or proc.stdout)}",
+        )''',
+        '''    if False:
+        raise WtError(
+            1,
+            f"am doctor failed (exit {proc.returncode}): {_detail(proc.stderr or proc.stdout)}",
+        )''',
+    ),
+    (
+        "bootstrap link ignore check disabled",
+        "test_bootstrap_links_reject_unignored_and_cleanup",
+        '''        ignored = _git(["check-ignore", "-q", "--", target], cwd=dest)
+        if ignored.returncode != 0:
+            raise WtError(
+                1, f"bootstrap link target is not ignored by git: {target}"
+            )''',
+        '''        ignored = _git(["check-ignore", "-q", "--", target], cwd=dest)
+        if False:
+            raise WtError(
+                1, f"bootstrap link target is not ignored by git: {target}"
+            )''',
+    ),
+    (
+        "close deterministic lease path validation disabled",
+        "test_close_rejects_tampered_foreign_lease_path",
+        '''            if _norm_path(lease["path"]) != _norm_path(expected_path):
+                raise WtError(
+                    1,
+                    f"lease path does not match deterministic path {expected_path}: "
+                    f"{lease['path']}",
+                )''',
+        '''            if False:
+                raise WtError(
+                    1,
+                    f"lease path does not match deterministic path {expected_path}: "
+                    f"{lease['path']}",
+                )''',
+    ),
+    (
+        "doctor wild worktree detection disabled",
+        "test_doctor_clean_and_wild_detection",
+        '''            if matched is None:
+                issues.append(
+                    f"wild_worktree: project={project} path={entry['path']}"
+                )''',
+        '''            if False:
+                issues.append(
+                    f"wild_worktree: project={project} path={entry['path']}"
+                )''',
+    ),
+    (
+        "main refresh dirty guard disabled",
+        "test_refresh_main_diverged_and_dirty_skips",
+        '''    if status.returncode != 0 or status.stdout.strip():
+        warnings.append("main checkout is dirty; skipped refresh")
+        return "skipped", warnings''',
+        '''    if False:
+        warnings.append("main checkout is dirty; skipped refresh")
+        return "skipped", warnings''',
+    ),
+    (
+        "main refresh strict ancestor guard disabled",
+        "test_refresh_main_diverged_and_dirty_skips",
+        '''    if not head_is_ancestor:
+        warnings.append(
+            f"main checkout has diverged from {remote_ref}; skipped refresh"
+        )
+        return "skipped", warnings''',
+        '''    if False:
+        warnings.append(
+            f"main checkout has diverged from {remote_ref}; skipped refresh"
+        )
+        return "skipped", warnings''',
+    ),
+]
+
+
+def _copy_repo(destination: Path) -> None:
+    shutil.copytree(
+        ROOT,
+        destination,
+        ignore=shutil.ignore_patterns(
+            ".git",
+            "__pycache__",
+            "*.pyc",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".venv",
+        ),
+    )
+
+
+def _run_tests(repo: Path, pattern: str | None) -> subprocess.CompletedProcess:
+    command = [
+        sys.executable,
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "extensions/wt.manage/tests",
+    ]
+    if pattern:
+        command += ["-k", pattern]
+    command += ["-v"]
+    return subprocess.run(
+        command,
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+def main() -> int:
+    if os.name != "posix":
+        print("mutation-wt-manage: skipped on non-POSIX host")
+        return 0
+    with tempfile.TemporaryDirectory(prefix="worktree-control-") as td:
+        control_repo = Path(td) / "repo"
+        _copy_repo(control_repo)
+        control = _run_tests(control_repo, None)
+        if control.returncode != 0:
+            print("[CONTROL-ERROR] unmutated test suite is not green")
+            print((control.stdout + control.stderr)[-3000:])
+            return 1
+        print("== control: unmutated suite is green")
+
+    caught = 0
+    total = len(MUTANTS)
+    for item in MUTANTS:
+        if len(item) == 5:
+            name, pattern, old, new, target_rel = item
+        else:
+            name, pattern, old, new = item
+            target_rel = TARGET_REL
+        with tempfile.TemporaryDirectory(prefix="worktree-mutant-") as td:
+            repo = Path(td) / "repo"
+            _copy_repo(repo)
+            target = repo / target_rel
+            text = target.read_text(encoding="utf-8")
+            if isinstance(old, tuple):
+                pairs = list(zip(old, new))
+            else:
+                pairs = [(old, new)]
+            setup_error = False
+            for old_piece, new_piece in pairs:
+                occurrences = text.count(old_piece)
+                if occurrences != 1:
+                    print(
+                        f"[SETUP-ERROR] {name}: expected 1 occurrence, found {occurrences}"
+                    )
+                    setup_error = True
+                    break
+                text = text.replace(old_piece, new_piece, 1)
+            if setup_error:
+                continue
+            target.write_text(text, encoding="utf-8")
+            try:
+                proc = _run_tests(repo, pattern)
+            except subprocess.TimeoutExpired:
+                print(f"[CAUGHT] {name} (timeout)")
+                caught += 1
+                continue
+            if proc.returncode != 0:
+                print(f"[CAUGHT] {name} (rc={proc.returncode}, pattern={pattern})")
+                caught += 1
+            else:
+                print(f"[SURVIVED] {name} (pattern={pattern})")
+                tail = (proc.stdout + proc.stderr)[-1500:]
+                print(tail)
+    print(f"mutants caught: {caught}/{total}")
+    return 0 if caught == total else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

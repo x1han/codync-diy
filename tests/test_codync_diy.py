@@ -24,6 +24,7 @@ COMPAT = ROOT / "compatibility.json"
 OUTREACH_DIR = ROOT / "extensions" / "outreach"
 BLACKBOARD_DIR = ROOT / "extensions" / "blackboard"
 BPC_MANAGE_DIR = ROOT / "extensions" / "bpc.manage"
+WT_MANAGE_DIR = ROOT / "extensions" / "wt.manage"
 BACKUP_RE = re.compile(r"\.bak\.\d{8}T\d{6}Z$")
 
 
@@ -71,7 +72,7 @@ class SchemaTests(unittest.TestCase):
 
         self.assertEqual(
             [item["id"] for item in data["modules"]],
-            ["outreach", "blackboard", "bpc.manage"],
+            ["outreach", "blackboard", "bpc.manage", "wt.manage"],
         )
         outreach = data["modules"][0]
         self.assertEqual(outreach["path"], "extensions/outreach")
@@ -102,6 +103,16 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(bpc_manage["tested_hosts"], ["codync-host 2.64.3"])
         self.assertIsInstance(bpc_manage["verify"], list)
         self.assertTrue(bpc_manage["verify"])
+
+        wt_manage = data["modules"][3]
+        self.assertEqual(wt_manage["path"], "extensions/wt.manage")
+        self.assertEqual(wt_manage["version"], "0.1.0")
+        self.assertEqual(wt_manage["layer"], "L3 workspace lifecycle")
+        self.assertEqual(wt_manage["entry"], "extensions/wt.manage")
+        self.assertIs(wt_manage["frozen"], False)
+        self.assertEqual(wt_manage["tested_hosts"], ["codync-host 2.64.3"])
+        self.assertIsInstance(wt_manage["verify"], list)
+        self.assertTrue(wt_manage["verify"])
         for module in data["modules"]:
             self.assertNotIn("repo", module)
             self.assertNotIn("submodule", module)
@@ -165,6 +176,15 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(bpc_manage["requirements"])
         self.assertIn("rollback", " ".join(bpc_manage["requirements"]))
         self.assertIn("on_demand", " ".join(bpc_manage["requirements"]))
+        wt_manage = data["modules"]["wt.manage"]
+        self.assertEqual(wt_manage["version"], "0.1.0")
+        self.assertEqual(wt_manage["path"], "extensions/wt.manage")
+        self.assertNotIn("pinned_tag", wt_manage)
+        self.assertNotIn("pinned_commit", wt_manage)
+        self.assertIsInstance(wt_manage["requirements"], list)
+        self.assertTrue(wt_manage["requirements"])
+        self.assertIn("worktrees.json", " ".join(wt_manage["requirements"]))
+        self.assertIn(".am/project.json", " ".join(wt_manage["requirements"]))
         root = data["root"]
         self.assertEqual(root["version"], "0.6.3")
         self.assertEqual(root["entry"], "codync-diy")
@@ -195,6 +215,11 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(OUTREACH_DIR.is_dir())
         self.assertTrue(BLACKBOARD_DIR.is_dir())
         self.assertTrue(BPC_MANAGE_DIR.is_dir())
+        self.assertTrue(WT_MANAGE_DIR.is_dir())
+        self.assertTrue((WT_MANAGE_DIR / "wt_manage.py").is_file())
+        self.assertTrue((WT_MANAGE_DIR / "README.md").is_file())
+        self.assertTrue((WT_MANAGE_DIR / "tests" / "test_wt_manage.py").is_file())
+        self.assertTrue((WT_MANAGE_DIR / "tests" / "mutation-wt-manage.py").is_file())
         self.assertTrue(
             (OUTREACH_DIR / "ops" / "install-codync-outreach-mcp.sh").is_file()
         )
@@ -209,7 +234,7 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(ROOT_CLI.is_file())
         self.assertTrue(os.access(ROOT_CLI, os.X_OK))
         self.assertTrue(ROOT_SCRIPT.is_file())
-        for extension in (OUTREACH_DIR, BLACKBOARD_DIR, BPC_MANAGE_DIR):
+        for extension in (OUTREACH_DIR, BLACKBOARD_DIR, BPC_MANAGE_DIR, WT_MANAGE_DIR):
             self.assertEqual(list(extension.rglob(".git")), [])
 
     def test_no_gitmodules_or_gitlinks(self):
@@ -929,7 +954,7 @@ class RootCliTests(unittest.TestCase):
         self.assertEqual(version.stdout.strip(), "codync-diy 0.6.3")
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
-        for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc", "collab", "intake"):
+        for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc", "collab", "intake", "wt"):
             self.assertIn(verb, help_proc.stdout)
         bad = self.run_cli(["unknown-command"])
         self.assertEqual(bad.returncode, 2)
@@ -2138,6 +2163,137 @@ class GovernanceModeTests(unittest.TestCase):
             }
         }
         self.assertEqual(shared.governance_mode(dedupe), "mbe_with_lead")
+
+
+class WorktreeProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.example = json.loads(
+            (ROOT / "schemas" / "examples" / "team_profile.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.schema = json.loads(
+            (ROOT / "schemas" / "team-profile.schema.json").read_text(encoding="utf-8")
+        )
+
+    def test_schema_declares_optional_worktree_fields(self):
+        props = self.schema["properties"]
+        self.assertIn("worktree_root", props)
+        self.assertIn("projects", props)
+        self.assertNotIn("worktree_root", self.schema["required"])
+        self.assertNotIn("projects", self.schema["required"])
+        project = self.schema["$defs"]["worktreeProject"]
+        self.assertEqual(project["required"], ["repo"])
+        self.assertEqual(project["properties"]["default_branch"]["default"], "main")
+        self.assertEqual(project["properties"]["remote"]["default"], "origin")
+        self.assertEqual(project["properties"]["am"]["enum"], ["auto", "required", "off"])
+        self.assertEqual(project["properties"]["retention_hours"]["minimum"], 1)
+        self.assertEqual(project["properties"]["retention_hours"]["maximum"], 8760)
+        self.assertEqual(project["properties"]["zombie_hours"]["minimum"], 1)
+        self.assertEqual(project["properties"]["bootstrap_links"]["maxItems"], 64)
+        link = self.schema["$defs"]["worktreeLink"]
+        self.assertEqual(sorted(link["required"]), ["source", "target"])
+        self.assertEqual(link["properties"]["mode"]["enum"], ["symlink", "copy"])
+
+    def test_validator_accepts_and_normalizes_worktree_registry(self):
+        from core import profile as shared
+
+        profile = json.loads(json.dumps(self.example))
+        profile["worktree_root"] = "~/worktrees"
+        profile["projects"] = {
+            "demo": {
+                "repo": "~/src/demo",
+                "bootstrap_links": [
+                    {"source": "README.md", "target": "ignored/readme.md"}
+                ],
+            }
+        }
+        runtime = shared.validate_team_profile(
+            profile, allow_runtime=False, require_blackboard=False
+        )
+        self.assertEqual(runtime["worktree_root"], "~/worktrees")
+        project = runtime["projects"]["demo"]
+        self.assertEqual(project["repo"], "~/src/demo")
+        self.assertEqual(project["default_branch"], "main")
+        self.assertEqual(project["remote"], "origin")
+        self.assertEqual(project["am"], "auto")
+        self.assertEqual(project["am_bin"], "am")
+        self.assertIs(project["fetch"], True)
+        self.assertEqual(project["retention_hours"], 24)
+        self.assertEqual(project["zombie_hours"], 24)
+        self.assertEqual(
+            project["bootstrap_links"],
+            [
+                {
+                    "source": "README.md",
+                    "target": "ignored/readme.md",
+                    "mode": "symlink",
+                    "optional": False,
+                }
+            ],
+        )
+        # Backward compatibility: no worktree fields still validates unchanged.
+        legacy = json.loads(json.dumps(self.example))
+        legacy.pop("worktree_root", None)
+        legacy.pop("projects", None)
+        unchanged = shared.validate_team_profile(
+            legacy, allow_runtime=False, require_blackboard=False
+        )
+        self.assertNotIn("projects", unchanged)
+        self.assertNotIn("worktree_root", unchanged)
+
+    def test_validator_rejects_invalid_worktree_fields(self):
+        from core import profile as shared
+
+        bad_roots = ["relative", "~/../x", "/a/\x00b", "/a/\nb", 123]
+        for value in bad_roots:
+            profile = json.loads(json.dumps(self.example))
+            profile["worktree_root"] = value
+            with self.assertRaises(shared.ProfileValidationError, msg=repr(value)):
+                shared.validate_team_profile(
+                    profile, allow_runtime=False, require_blackboard=False
+                )
+        bad_projects = [
+            {"demo": {"repo": "relative/repo"}},
+            {"demo": {"repo": "/srv/repo", "default_branch": "bad..name"}},
+            {"demo": {"repo": "/srv/repo", "am": "maybe"}},
+            {"demo": {"repo": "/srv/repo", "fetch": "yes"}},
+            {"demo": {"repo": "/srv/repo", "retention_hours": 0}},
+            {"demo": {"repo": "/srv/repo", "zombie_hours": 8761}},
+            {"demo": {"repo": "/srv/repo", "unknown": True}},
+            {
+                "demo": {
+                    "repo": "/srv/repo",
+                    "bootstrap_links": [
+                        {"source": "../escape", "target": "ignored/x"}
+                    ],
+                }
+            },
+            {
+                "demo": {
+                    "repo": "/srv/repo",
+                    "bootstrap_links": [
+                        {"source": "README.md", "target": ".git/config"}
+                    ],
+                }
+            },
+            {
+                "demo": {
+                    "repo": "/srv/repo",
+                    "bootstrap_links": [
+                        {"source": "README.md", "target": "ignored/x", "mode": "hardlink"}
+                    ],
+                }
+            },
+            {"Bad Key": {"repo": "/srv/repo"}},
+        ]
+        for value in bad_projects:
+            profile = json.loads(json.dumps(self.example))
+            profile["projects"] = value
+            with self.assertRaises(shared.ProfileValidationError, msg=repr(value)):
+                shared.validate_team_profile(
+                    profile, allow_runtime=False, require_blackboard=False
+                )
 
 
 class SanitizationTests(unittest.TestCase):

@@ -45,6 +45,8 @@ IDENTITY_ANCHOR_FIELDS = (
     "members",
     "outreach",
     "blackboard",
+    "worktree_root",
+    "projects",
 )
 ROLE_ENTRY_FIELDS = (
     "name",
@@ -69,6 +71,25 @@ OUTREACH_FIELDS = (
     "closing_hint_template",
     "closing_nudge_template",
 )
+WORKTREE_ROOT_FIELD = "worktree_root"
+WORKTREE_PROJECTS_FIELD = "projects"
+WORKTREE_AM_MODES = ("auto", "required", "off")
+WORKTREE_LINK_MODES = ("symlink", "copy")
+WORKTREE_PROJECT_FIELDS = (
+    "repo",
+    "default_branch",
+    "remote",
+    "am",
+    "am_bin",
+    "fetch",
+    "retention_hours",
+    "zombie_hours",
+    "bootstrap_links",
+)
+WORKTREE_LINK_FIELDS = ("source", "target", "mode", "optional")
+WORKTREE_HOURS_MIN = 1
+WORKTREE_HOURS_MAX = 8760
+WORKTREE_LINKS_MAX = 64
 
 LEAD_ACTIONS = frozenset(
     {
@@ -235,6 +256,192 @@ def _validate_glob_list(value: Any, field: str, *, allow_empty: bool) -> list[st
             _fail(field, "items must be unique")
         seen.add(pattern)
     return list(value)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _validate_absolute_or_tilde_path(value: Any, field: str, max_len: int = 1000) -> str:
+    if not isinstance(value, str):
+        _fail(field, "must be a string")
+    _check_utf8(value, field)
+    if value == "" or value.strip() == "":
+        _fail(field, "must be a non-empty string")
+    if len(value) > max_len:
+        _fail(field, f"must be at most {max_len} characters")
+    if "\x00" in value or _has_control_chars(value):
+        _fail(field, "must not contain NUL or control characters")
+    if ".." in re.split(r"[/\\]", value):
+        _fail(field, "must not contain '..' path segments")
+    if not (value.startswith("/") or value == "~" or value.startswith("~/")):
+        _fail(field, "must be an absolute path or start with '~/'")
+    return value
+
+
+def _validate_git_branch(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        _fail(field, "must be a string")
+    _check_utf8(value, field)
+    if value == "" or value.strip() == "":
+        _fail(field, "must be a non-empty string")
+    if len(value) > 250:
+        _fail(field, "must be at most 250 characters")
+    if _has_control_chars(value) or any(ch in value for ch in " ~^:?*[\\"):
+        _fail(field, "must be a valid git branch name")
+    if (
+        value.startswith("-")
+        or value.startswith("/")
+        or value.endswith("/")
+        or value.endswith(".")
+        or value == "@"
+        or "//" in value
+        or ".." in value
+        or "@{" in value
+    ):
+        _fail(field, "must be a valid git branch name")
+    for part in value.split("/"):
+        if part == "" or part.startswith(".") or part.endswith(".lock"):
+            _fail(field, "must be a valid git branch name")
+    return value
+
+
+def _validate_remote_name(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        _fail(field, "must be a string")
+    _check_utf8(value, field)
+    if value == "" or value.strip() == "":
+        _fail(field, "must be a non-empty string")
+    if len(value) > 200:
+        _fail(field, "must be at most 200 characters")
+    if _has_control_chars(value) or any(ch.isspace() for ch in value):
+        _fail(field, "must not contain whitespace or control characters")
+    if value.startswith("-") or ".." in value:
+        _fail(field, "must be a valid git remote name")
+    return value
+
+
+def _validate_command_value(value: Any, field: str, max_len: int = 1000) -> str:
+    if not isinstance(value, str):
+        _fail(field, "must be a string")
+    _check_utf8(value, field)
+    if value == "" or value.strip() == "":
+        _fail(field, "must be a non-empty string")
+    if len(value) > max_len:
+        _fail(field, f"must be at most {max_len} characters")
+    if "\x00" in value or _has_control_chars(value):
+        _fail(field, "must not contain NUL or control characters")
+    return value
+
+
+def _validate_worktree_link_path(value: Any, field: str, *, is_source: bool) -> str:
+    path = _validate_relative_path(value, field)
+    if _has_control_chars(path):
+        _fail(field, "must not contain control characters")
+    parts = path.split("/")
+    if is_source and parts and parts[0] == ".git":
+        _fail(field, "must not reference .git")
+    if any(part == ".git" for part in parts):
+        _fail(field, "must not reference .git")
+    return path
+
+
+def _validate_worktree_link(entry: Any, field: str) -> dict:
+    entry = _require_obj(entry, field)
+    _check_keys(entry, field, required=("source", "target"), allowed=WORKTREE_LINK_FIELDS)
+    source = _validate_worktree_link_path(
+        entry["source"], f"{field}.source", is_source=True
+    )
+    target = _validate_worktree_link_path(
+        entry["target"], f"{field}.target", is_source=False
+    )
+    mode = entry.get("mode", "symlink")
+    if not isinstance(mode, str) or mode not in WORKTREE_LINK_MODES:
+        _fail(f"{field}.mode", f"must be one of {', '.join(WORKTREE_LINK_MODES)}")
+    optional = entry.get("optional", False)
+    if not isinstance(optional, bool):
+        _fail(f"{field}.optional", "must be a boolean")
+    return {
+        "source": source,
+        "target": target,
+        "mode": mode,
+        "optional": optional,
+    }
+
+
+def _validate_worktree_project(entry: Any, field: str) -> dict:
+    entry = _require_obj(entry, field)
+    _check_keys(
+        entry,
+        field,
+        required=("repo",),
+        allowed=WORKTREE_PROJECT_FIELDS,
+    )
+    repo = _validate_absolute_or_tilde_path(entry["repo"], f"{field}.repo")
+    default_branch = _validate_git_branch(
+        entry.get("default_branch", "main"), f"{field}.default_branch"
+    )
+    remote = _validate_remote_name(entry.get("remote", "origin"), f"{field}.remote")
+    am = entry.get("am", "auto")
+    if not isinstance(am, str) or am not in WORKTREE_AM_MODES:
+        _fail(f"{field}.am", f"must be one of {', '.join(WORKTREE_AM_MODES)}")
+    am_bin = _validate_command_value(entry.get("am_bin", "am"), f"{field}.am_bin")
+    fetch = entry.get("fetch", True)
+    if not isinstance(fetch, bool):
+        _fail(f"{field}.fetch", "must be a boolean")
+    retention = entry.get("retention_hours", 24)
+    if (
+        not _is_int(retention)
+        or retention < WORKTREE_HOURS_MIN
+        or retention > WORKTREE_HOURS_MAX
+    ):
+        _fail(
+            f"{field}.retention_hours",
+            f"must be an integer between {WORKTREE_HOURS_MIN} and {WORKTREE_HOURS_MAX}",
+        )
+    zombie = entry.get("zombie_hours", 24)
+    if (
+        not _is_int(zombie)
+        or zombie < WORKTREE_HOURS_MIN
+        or zombie > WORKTREE_HOURS_MAX
+    ):
+        _fail(
+            f"{field}.zombie_hours",
+            f"must be an integer between {WORKTREE_HOURS_MIN} and {WORKTREE_HOURS_MAX}",
+        )
+    links_raw = entry.get("bootstrap_links", [])
+    if not isinstance(links_raw, list):
+        _fail(f"{field}.bootstrap_links", "must be an array")
+    if len(links_raw) > WORKTREE_LINKS_MAX:
+        _fail(
+            f"{field}.bootstrap_links",
+            f"must have at most {WORKTREE_LINKS_MAX} items",
+        )
+    links = []
+    for idx, raw in enumerate(links_raw):
+        links.append(_validate_worktree_link(raw, f"{field}.bootstrap_links[{idx}]"))
+    return {
+        "repo": repo,
+        "default_branch": default_branch,
+        "remote": remote,
+        "am": am,
+        "am_bin": am_bin,
+        "fetch": fetch,
+        "retention_hours": retention,
+        "zombie_hours": zombie,
+        "bootstrap_links": links,
+    }
+
+
+def _validate_worktree_projects(value: Any, field: str) -> dict:
+    projects = _require_obj(value, field)
+    out: dict = {}
+    for key, raw in projects.items():
+        if not isinstance(key, str):
+            _fail(f"{field} key", "must be a string")
+        _slug(key, f"{field} key")
+        out[key] = _validate_worktree_project(raw, f"{field}['{key}']")
+    return out
 
 
 def _validate_company(entry: Any, field: str) -> dict:
@@ -655,6 +862,17 @@ def validate_team_profile(
                 "must include the active company (matching id and name)",
             )
 
+    worktree_root = None
+    if WORKTREE_ROOT_FIELD in profile:
+        worktree_root = _validate_absolute_or_tilde_path(
+            profile[WORKTREE_ROOT_FIELD], "team_profile.worktree_root"
+        )
+    projects = None
+    if WORKTREE_PROJECTS_FIELD in profile:
+        projects = _validate_worktree_projects(
+            profile[WORKTREE_PROJECTS_FIELD], "team_profile.projects"
+        )
+
     uses_members = "members" in profile
     if uses_members:
         members = _require_obj(profile["members"], "team_profile.members")
@@ -726,6 +944,8 @@ def validate_team_profile(
             **({"organization": profile["organization"]} if "organization" in profile else {}),
             **({"companies": profile.get("companies", [])}),
             **({"outreach": profile["outreach"]} if "outreach" in profile else {}),
+            **({"worktree_root": worktree_root} if worktree_root is not None else {}),
+            **({"projects": projects} if projects is not None else {}),
         }
 
     admin, lead, workers, lens_bots = _resolve_identities(profile)
@@ -761,6 +981,8 @@ def validate_team_profile(
         **({"organization": profile["organization"]} if "organization" in profile else {}),
         **({"companies": profile.get("companies", [])}),
         **({"outreach": profile["outreach"]} if "outreach" in profile else {}),
+        **({"worktree_root": worktree_root} if worktree_root is not None else {}),
+        **({"projects": projects} if projects is not None else {}),
     }
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified codync-diy CLI (stdlib only, Python 3.12+).
 
-Verbs: init, doctor, sync, check, status, run, rollback, gc, collab, intake.
+Verbs: init, doctor, sync, check, status, run, rollback, gc, collab, intake, wt.
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="store_true", help="print version and exit")
     sub = parser.add_subparsers(
         dest="command",
-        metavar="{init,doctor,sync,check,status,run,rollback,gc,collab,intake}",
+        metavar="{init,doctor,sync,check,status,run,rollback,gc,collab,intake,wt}",
     )
 
     init_parser = sub.add_parser(
@@ -239,33 +239,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         help="team_profile.json path (default: $CODYNC_HOME/diy/team_profile.json)",
     )
+    projection.load_wt_manage().add_wt_parser(sub)
     return parser
 
 
 def main(argv=None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.version:
-        print(f"codync-diy {VERSION}")
-        return 0
-    if not args.command:
-        parser.print_help(sys.stderr)
-        return 2
-    handlers = {
-        "init": command_init,
-        "doctor": command_doctor,
-        "sync": command_sync,
-        "check": command_check,
-        "status": command_status,
-        "run": command_run,
-        "collab": command_collab,
-        "rollback": command_rollback,
-        "gc": command_gc,
-        "intake": command_intake_save,
-    }
+    args = None
     try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        if args.version:
+            print(f"codync-diy {VERSION}")
+            return 0
+        if not args.command:
+            parser.print_help(sys.stderr)
+            return 2
+        handlers = {
+            "init": command_init,
+            "doctor": command_doctor,
+            "sync": command_sync,
+            "check": command_check,
+            "status": command_status,
+            "run": command_run,
+            "collab": command_collab,
+            "rollback": command_rollback,
+            "gc": command_gc,
+            "intake": command_intake_save,
+        }
         if args.command == "intake" and getattr(args, "intake_command", None) == "sync":
             return command_intake_sync(args)
+        if args.command == "wt":
+            return projection.load_wt_manage().dispatch(args)
         return handlers[args.command](args)
     except CliError as error:
         codync_home = resolve_codync_home(getattr(args, "codync_home", None))

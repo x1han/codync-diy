@@ -11,12 +11,13 @@ codync-diy 是 Codync 的外部增强扩展集合，所有能力都运行在宿�
 | [`outreach`](extensions/outreach/README.md) | 1.0.0 | 跨 bot 通信：工作单投递与结果回传、群聊触发、群安全护栏 | bot 需要在私聊或群聊之间传递工作并回收结果时 |
 | [`blackboard`](extensions/blackboard/README.md) | 0.5.0 | 基于共享黑板的开发协作状态机与高速协作层：确定性门禁、独立复验、lens 审阅/直接补丁与多点协作治理 | 中大型、高可靠要求的开发任务需要可验证交付流程时 |
 | [`bpc.manage`](extensions/bpc.manage/README.md) | 0.6.1 | 常驻指令与规则编译器：配置/清单校验、多公司选择、治理模式与 scope 变量、带 `rule_id` 的四节模板合并、默认严格分层扫描、确定性编译、注册表化 `on_demand` 只读安装与安全清理、`repair-mirrors`、漂移检查、`updateBot` 下发与 `rollback` | 需要按统一配置生成、校验并发布/回滚 bot 常驻指令时 |
+| [`wt.manage`](extensions/wt.manage/README.md) | 0.1.0 | 按 bot/task 确定性管理的 git worktree 生命周期：租约账本与 0600 锁、`open`/`list`/`close`/`doctor`/`gc`、主仓干净与分支守卫、AM doctor 钩子、bootstrap 忽略文件链接、只读诊断与按年龄回收 | 多个 bot 或 verify 任务需要隔离工作树并保证主仓干净与可回收时 |
 
-仓库根入口 `codync-diy`（`tools/cli.py` + 可执行包装，`ops/codync-diy.py` 保留兼容转发）为 L2/L4/L7 的统一集成层：共享 `core/` 提供语义校验、存储/路径安全、宿主只读访问与协议 helper；根入口消费同一份 `team_profile.json`，提供 `init`、`doctor`、`sync`、`check`、`status`、`run`、`rollback`、`gc`、`collab`、`intake` 子命令。
+仓库根入口 `codync-diy`（`tools/cli.py` + 可执行包装，`ops/codync-diy.py` 保留兼容转发）为 L2/L3/L4/L7 的统一集成层：共享 `core/` 提供语义校验、存储/路径安全、宿主只读访问与协议 helper；根入口消费同一份 `team_profile.json`，提供 `init`、`doctor`、`sync`、`check`、`status`、`run`、`rollback`、`gc`、`collab`、`intake`、`wt` 子命令。
 
 ## 分层关系
 
-`outreach` 位于 L4/L5 传输层，`blackboard` 位于 L7 协作执行层，`bpc.manage` 位于 L2 指令编译层；三者解耦，可独立使用，也可组合使用。根入口 `codync-diy` 通过子进程调用各扩展脚本，消费 `team_profile.json` 做统一投影与联检。
+`outreach` 位于 L4/L5 传输层，`blackboard` 位于 L7 协作执行层，`bpc.manage` 位于 L2 指令编译层，`wt.manage` 位于 L3 工作区生命周期层；四者解耦，可独立使用，也可组合使用。根入口 `codync-diy` 通过子进程调用各扩展脚本，消费 `team_profile.json` 做统一投影与联检；`codync-diy wt` 提供 worktree 管理子命令。
 
 ## 快速开始
 
@@ -38,7 +39,7 @@ python3 ~/.local/bin/codync-outreach-mcp.py --preflight
 
 ### 根入口 `codync-diy sync` / `codync-diy check`
 
-根仓库自带可执行 `codync-diy`（在仓库根目录直接运行 `./codync-diy`；也可软链到 PATH，例如 `ln -s "$PWD/codync-diy" ~/.local/bin/codync-diy`，包装脚本按真实路径定位 `ops/codync-diy.py` 并转发到 `tools/cli.py`；也可 `pip install .` 使用 `pyproject.toml` 注册的 `codync-diy` 入口）。`pip install .` 的自包含 wheel 打包 `core/`、`tools/`、`extensions/`（outreach、blackboard、bpc.manage 脚本/模板/核心资产）与 `schemas/`；投影器通过 `importlib.resources` 解析内置脚本、模板与示例 profile，在仓库 checkout 与安装包内均可用。它只依赖 Python 3.12 标准库，共享仓库根 `core/`（`profile.py`、`host.py`、`storage.py`、`protocol.py`、`projection.py`），通过子进程调用 `extensions/bpc.manage/scripts/bpc_manage.py` 与 `extensions/outreach/codync-outreach-mcp.py`。
+根仓库自带可执行 `codync-diy`（在仓库根目录直接运行 `./codync-diy`；也可软链到 PATH，例如 `ln -s "$PWD/codync-diy" ~/.local/bin/codync-diy`，包装脚本按真实路径定位 `ops/codync-diy.py` 并转发到 `tools/cli.py`；也可 `pip install .` 使用 `pyproject.toml` 注册的 `codync-diy` 入口）。`pip install .` 的自包含 wheel 打包 `core/`、`tools/`、`extensions/`（outreach、blackboard、bpc.manage 脚本/模板/核心资产、wt.manage worktree 生命周期）与 `schemas/`；投影器通过 `importlib.resources` 解析内置脚本、模板与示例 profile，在仓库 checkout 与安装包内均可用。它只依赖 Python 3.12 标准库，共享仓库根 `core/`（`profile.py`、`host.py`、`storage.py`、`protocol.py`、`projection.py`），通过子进程调用 `extensions/bpc.manage/scripts/bpc_manage.py` 与 `extensions/outreach/codync-outreach-mcp.py`。
 
 默认配置布局：
 
@@ -90,6 +91,13 @@ $CODYNC_HOME/
 # 回滚与清理旧快照
 ./codync-diy rollback --snapshot /path/outside/repo/snapshot.json --dry-run
 ./codync-diy gc --state-dir "$CODYNC_HOME/bpc.manage/state" --keep 20 --dry-run
+# worktree 生命周期：打开（输出 JSON）、只读列表/诊断、关闭与回收
+./codync-diy wt open --project demo --bot worker-one --task task-1 --codync-home "$CODYNC_HOME"
+./codync-diy wt list --codync-home "$CODYNC_HOME" --json
+./codync-diy wt doctor --codync-home "$CODYNC_HOME"
+./codync-diy wt close --task task-1 --codync-home "$CODYNC_HOME"
+./codync-diy wt gc --dry-run --codync-home "$CODYNC_HOME"
+./codync-diy wt gc --apply --codync-home "$CODYNC_HOME"
 ```
 
 - `sync` 细节：
@@ -130,6 +138,7 @@ $CODYNC_HOME/
 - `outreach` 只读访问本地 SQLite，并调用 `127.0.0.1:19222` 本地 API。
 - `blackboard` 不依赖宿主运行时，需要 Python 标准库与 Git；新增团队绑定加载器只读消费 `$CODYNC_HOME/blackboard/team_bindings.json`。
 - `codync-diy collab run` 需要可用 `claude` CLI（可用 `COLLAB_CLAUDE_BIN` 或 `BENCH_CLAUDE_BIN` 覆盖，单 worker 超时默认 2400 秒，可用 `--timeout` 或 `COLLAB_CLAUDE_TIMEOUT` 覆盖）；外部 `claude` 子进程只接收严格白名单环境变量（基础运行时、locale/XDG、代理/CA、Windows 必要项与 `CLAUDE_*`/`ANTHROPIC_*` 认证命名空间），嵌套会话标记 `CLAUDECODE`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_SSE_PORT` 及 `AWS_*`/`GITHUB_TOKEN`/`GH_TOKEN`/`OPENAI_API_KEY` 等无关/敏感变量不会透传；受信任的 `claude_worker.py` 进程由 `CLIAdapter` 启动，仍继承 runner 环境与 `BENCH_*`/`CODYNC_HOME`。`--permission-mode bypassPermissions` 仅用于受信任的内部 spec/bot 输入，不是 OS/容器隔离，禁止用于不可信外部仓库/输入。
+- `wt.manage` 只依赖 Python 3.12 标准库、Git CLI 与可选 AM 可执行文件；`worktree_root` 与 `projects` 是 `team_profile.json` 的可选字段，默认根目录为 `~/worktrees`；租约账本为 `$CODYNC_HOME/diy/worktrees.json`（Schema `codync-diy/worktree-leases/v1`，0600）与 `worktrees.lock`（0600）；`wt list`、`wt doctor`、`wt gc`（默认 dry-run）严格只读，`wt open`/`wt close` 与 `wt gc --apply` 持锁执行；主仓必须干净且位于默认分支才允许创建或 close 刷新，AM doctor 失败/超时会清理本次创建的 worktree 与分支。
 - `bpc.manage` 的 `validate-profile`/`validate`/`build`/`install-on-demand` 与离线 `diff`（`--against`/`--left`/`--right`）只依赖 Python 3.12 标准库；`check-live`/`diff --live`/`apply`/`rollback`/`repair-mirrors --apply` 只读访问 `$CODYNC_HOME/codync.db` 与 `$CODYNC_HOME/token`；`apply`/`rollback`/`repair-mirrors --apply` 仅通过宿主本地 `updateBot` API 下发，编译产物硬上限 3800 字符。
 - 根入口 `codync-diy` 与共享 `core/` 只依赖 Python 3.12 标准库；路径解析使用 `os.path.realpath(..., strict=True)` 受控处理符号链接循环（兼容 Python 3.14 `Path.resolve()` 行为变化）；`sync`/`check`/`doctor`/`rollback` 的离线测试使用临时 `CODYNC_HOME`、临时 SQLite、模拟 HTTP 宿主，不触碰真实 Bot 配置、真实 `group_policy` 或凭据。
 - `pyproject.toml` 声明包名 `codync-diy` 0.6.3、Python `>=3.12`、零第三方依赖，并注册 `codync-diy = tools.cli:main` 入口；wheel 以 package data 包含 `extensions/`、`schemas/` 与 `tools/sanitization.py`（排除 `__pycache__`/字节码）。公开仓 sanitization gate 由 `python3 tools/sanitization.py .` 执行，禁止内部名称/路径/凭据，覆盖新增内部名称模式且不误伤公开作者 handle `x1han`。
@@ -140,6 +149,7 @@ $CODYNC_HOME/
 - `extensions/outreach/` — outreach 扩展（[README](extensions/outreach/README.md) / [USAGE](extensions/outreach/USAGE.md)）
 - `extensions/blackboard/` — blackboard 扩展（[README](extensions/blackboard/README.md)）；共享 `core/profile.py`、`core/storage.py`、`core/protocol.py`
 - `extensions/bpc.manage/` — bpc.manage 扩展（[README](extensions/bpc.manage/README.md) / [SPEC](extensions/bpc.manage/SPEC.md)）；共享 `core/profile.py`、`core/storage.py`、`core/host.py`
+- `extensions/wt.manage/` — wt.manage 扩展（[README](extensions/wt.manage/README.md)）；`codync-diy wt` 子命令与只读 `wt doctor`；共享 `core/profile.py`、`core/storage.py`
 - `core/` — 共享语义校验、存储/锁、宿主只读访问、协议 helper 与投影实现
 - `tools/cli.py` — 统一 CLI 入口；`codync-diy`、`ops/codync-diy.py` — 可执行包装与兼容转发
 - `pyproject.toml` — 包元数据与 `codync-diy` console script 入口

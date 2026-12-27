@@ -54,6 +54,20 @@
         "governance mode is derived from lead presence (legacy lead slot or members governance_role=lead) and injected as {{governance.mode}} (mbe_with_lead or single_admin) with per-role scope variables; public templates embed the public-closeout channel contract and calibrated >15s main-chat command boundary with stable rule ids",
         "Uses repository-root core/profile.py, core/storage.py, and core/host.py; check-live and apply validate all deleted=0 active group mirror rows against the main bot record by default; resolve_live_target excludes group mirror rows for name-based main resolution; repair-mirrors inspects active mirrors via active_group_mirrors/mirror_config_differences"
       ]
+    },
+    "wt.manage": {
+      "version": "0.1.0",
+      "path": "extensions/wt.manage",
+      "requirements": [
+        "Python 3.12 (stdlib only; no third-party runtime dependencies)",
+        "Git CLI with linked worktree support (GIT_OPTIONAL_LOCKS=0, GIT_TERMINAL_PROMPT=0, LC_ALL=C for subprocess calls)",
+        "Optional AM executable (configured per project via am_bin, default am) when the selected base contains .am/project.json; doctor hook contract is [am, doctor, --repo, DEST, --json] returning exit 0 and a JSON object",
+        "Optional shared team_profile.json fields worktree_root and projects registry (repo, default_branch, remote, am, am_bin, fetch, retention_hours, zombie_hours, bootstrap_links); profiles without these fields remain valid",
+        "Lease ledger at $CODYNC_HOME/diy/worktrees.json (schema codync-diy/worktree-leases/v1, mode 0600) with adjacent 0600 worktrees.lock; malformed ledgers fail closed without overwrite",
+        "wt open, wt close, and wt gc --apply acquire the 0600 lease lock; wt list, wt doctor, and dry-run wt gc perform no writes, locks, fetch, prune, checkout, merge, or repair",
+        "wt close refreshes main only after successful close and never merges feature branches: a clean default-branch checkout fast-forwards strictly to refs/remotes/<remote>/<default_branch> when HEAD is its ancestor; aborted, diverged, dirty, and no-remote states skip refresh",
+        "Uses repository-root core/profile.py and core/storage.py; core doctor integrates read-only worktree diagnostics via doctor_for_profile when profile projects are configured"
+      ]
     }
   },
   "root": {
@@ -63,8 +77,8 @@
     "requirements": [
       "Python 3.12 (stdlib only; no third-party runtime dependencies)",
       "Run from the repository checkout (./codync-diy), symlink the root executable to PATH, or pip install . for the self-contained wheel (packages extensions/ and schemas/ assets); wrapper forwards to ops/codync-diy.py and tools/cli.py; pyproject.toml registers codync-diy = tools.cli:main",
-      "Shares repository-root core/ (profile validator, storage/path safety, host read-only access, protocol helpers, projection) with blackboard and bpc.manage",
-      "Consumes the shared team_profile.json and invokes outreach/bpc.manage as subprocesses for extension commands; sync/check/doctor/init/status/run/rollback/gc/intake are exposed by the unified CLI",
+      "Shares repository-root core/ (profile validator, storage/path safety, host read-only access, protocol helpers, projection) with blackboard, bpc.manage, and wt.manage",
+      "Consumes the shared team_profile.json and invokes outreach/bpc.manage as subprocesses for extension commands; sync/check/doctor/init/status/run/rollback/gc/intake/wt are exposed by the unified CLI",
       "sync writes projections under $CODYNC_HOME (outreach/group_policy.json, blackboard/team_bindings.json, diy/projections.json) and read-only on_demand documents; check chains outreach --preflight, bpc.manage check-live, and hash consistency checks; doctor reports unsynced manifests as untracked rather than drift; read-only doctor --audit-io [--hours N] opens SQLite with mode=ro and reports governance/chat audit metrics with exit 0 warnings, 1 fail, 2 undecidable; read-only intake sync [--bootstrap-last-seq N] streams entries after the persisted watermark, archives unanswered human batches over 1600 raw UTF-8 bytes to 0444 inbox files, maintains 0600 diy/intake-state.json and shared/inbox/LATEST.json (max 50), holds a 0600 single-writer lock, makes no DB/API/network calls, and ships generic ops/systemd/codync-diy-intake.{service,timer} templates (20s timer)",
       "All sync/check/doctor/rollback tests run offline with a temp CODYNC_HOME, temp SQLite, and mock local HTTP host; no real Bot config, group_policy, or credentials are required"
     ]

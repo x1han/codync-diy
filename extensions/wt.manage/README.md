@@ -1,0 +1,141 @@
+# wt.manage
+
+按 bot / task 确定性管理 git worktree 的轻量生命周期扩展（L3 workspace lifecycle）。所有状态保存在 `$CODYNC_HOME/diy/` 下的租约账本与锁文件中，不依赖第三方包，只使用 Python 3.12 标准库、Git CLI 与（可选）AM 可执行文件。目标平台为 POSIX/Linux（路径、符号链接与权限语义按 Linux 校验）；Windows 主机请通过 WSL 运行。
+
+## 配置
+
+在共享 `team_profile.json`（Schema `bpc.manage/v1`）中可选添加两个顶层字段：
+
+```json
+{
+  "schema": "bpc.manage/v1",
+  "company": { "id": "example-org", "name": "Example Org" },
+  "members": { "...": "..." },
+  "worktree_root": "~/worktrees",
+  "projects": {
+    "demo": {
+      "repo": "~/src/demo",
+      "default_branch": "main",
+      "remote": "origin",
+      "am": "auto",
+      "am_bin": "am",
+      "fetch": true,
+      "retention_hours": 24,
+      "zombie_hours": 24,
+      "bootstrap_links": [
+        { "source": "config/local.json", "target": "ignored/local.json", "mode": "symlink", "optional": true }
+      ]
+    }
+  }
+}
+```
+
+- `worktree_root`：非空字符串，最长 1000，绝对路径或以 `~/` 开头，不含 NUL/控制字符或 `..` 段；未配置时运行时默认 `~/worktrees`。
+- `projects`：项目 slug 到项目对象的映射。`repo` 必填，语义同 `worktree_root`。
+- 项目可选字段默认值：`default_branch="main"`（git 分支名语法）、`remote="origin"`、`am="auto"`（`auto|required|off`）、`am_bin="am"`、`fetch=true`、`retention_hours=24`、`zombie_hours=24`（整数 1..8760）、`bootstrap_links=[]`（最多 64 项）。
+- `bootstrap_links` 项必填 `source`/`target`，可选 `mode="symlink"`（`symlink|copy`）与 `optional=false`。两者都是仓库内相对 POSIX 路径，拒绝绝对路径、`..`、`.` 段与 `.git` 段；`source` 允许缺失（仅当 `optional=true`）。
+- 未知字段与错误类型都会被共享 `core/profile.py` 拒绝；没有这两个字段的旧 profile 保持完全兼容。
+
+## 命令
+
+统一入口为 `codync-diy wt <subcommand>`（也可直接运行 `python3 extensions/wt.manage/wt_manage.py <subcommand>`）：
+
+```bash
+codync-diy wt open --project demo --bot worker-one --task task-1 \
+  [--mode dev|verify] [--base main] [--no-fetch] [--profile FILE] [--codync-home DIR] [--json]
+codync-diy wt list [--all] [--profile FILE] [--codync-home DIR] [--json]
+codync-diy wt close --task task-1 [--project P] [--bot B] [--abort] [--delete-branch] \
+  [--profile FILE] [--codync-home DIR] [--json]
+codync-diy wt doctor [--profile FILE] [--codync-home DIR] [--json]
+codync-diy wt gc [--dry-run | --apply] [--profile FILE] [--codync-home DIR] [--json]
+```
+
+- `wt open`：确定路径 `<worktree_root>/<project>/<bot>/<task>/`。持有账本锁，先做主线守卫（repo 存在且是 git worktree、top-level 等于 repo realpath、当前分支等于 `default_branch`、`git status --porcelain --untracked-files=normal` 为空），再按配置 fetch、解析 base（优先 `refs/remotes/<remote>/<base>`，其次 `refs/heads/<base>`，最后 `<base>`，必须解析为 commit）、检查 dev 分支 `wt/<bot>/<task>` 不存在、创建唯一 worktree（dev 带 `-b`，verify 用 `--detach`）。`open` **总是输出单行 JSON**，键为 `pathA`、`path`（同值）、`project`、`bot`、`task`、`mode`、`branch`、`base_ref`、`base_sha`、`am_status`、`fetch`、`links`；`fetch` 取值 `fetched` / `skipped_no_remote` / `skipped_disabled`，`am_status` 取值 `ok` / `not_configured` / `disabled`。
+- `wt list`：只读展示活跃租约（`--all` 包含已关闭），字段 `project`、`bot`、`task`、`mode`、`path`、`branch`、`status`、`created_at`、`age_hours`、`exists`、`dirty`、`merged`（worktree HEAD 是否为默认分支祖先）；不获取锁、不写文件、不 fetch/prune。
+- `wt close`：持锁并重新校验租约归属（项目存在、repo 匹配、路径等于确定性路径、在 root 内、不等于/不落入主线、已注册为 repo 的 linked worktree）。非 `--abort` 时要求 worktree 干净；dev 模式要求实际分支等于租约分支、默认分支存在、HEAD 是默认分支祖先（verify 跳过祖先检查）。守卫通过后原子标记 `closing`、执行 `git worktree remove`（仅 `--abort` 使用 `--force`）与 `git worktree prune`，再原子标记 `closed`（`close_reason=closed|aborted`）。移除失败（含 git 异常/超时）会把租约恢复为 `open` 并返回错误；若上次 `closing` 中断后 worktree 已不存在，重试 `close` 会安全收口租约。默认保留分支；`--delete-branch` 使用 `git branch -d`（`--abort` 时 `-D`）并记录 `branch_deleted`。非 `--abort` 的 close 末尾仅在主线干净且位于默认分支时尝试刷新：需要远端、按配置 fetch 后只解析 `refs/remotes/<remote>/<default_branch>`，仅在当前 HEAD 是该远端引用的祖先时执行 `git merge --ff-only <remote_default_sha>`；本地领先、分叉、无远端、远端引用缺失或主线脏/错分支都跳过并记录 `main_refresh` 与 `warnings`。`wt close` 绝不合并 feature 分支，也绝不 force/checkout；`--abort` 直接跳过 main refresh。
+- `wt doctor`：严格只读。加载 profile 与账本（缺失账本视为空；损坏账本 exit 2）。逐个注册项目检查主线是否 dirty / 不在默认分支、解析 `git worktree list --porcelain`，报告 `wild_worktree`、`zombie_worktree`（open 租约、干净且已合并且年龄超过 `zombie_hours`）、`lease_missing_worktree`、`lease_path_invalid`（错误）、`lease_closing_incomplete`、`worktree_branch_mismatch`、`prunable_worktree`。不获取锁、不创建任何文件、不 fetch/prune/checkout/merge/repair。核心 `codync-diy doctor` 对配置了非空 `projects` 的 profile 调用只读 helper 并在摘要中输出 `projects=N active_leases=N issues=N errors=N`；未配置项目时输出 `[skipped] wt.manage (no projects configured)`。
+- `wt gc`：默认与 `--dry-run` 严格只读，`--apply` 才修改；`--dry-run` 与 `--apply` 互斥。候选条件：open 租约、已注册 worktree 存在且干净、HEAD 是默认分支祖先、年龄 >= `retention_hours`、dev 分支匹配（verify 需 detached）。`--apply` 持锁并在移除前立即重新校验，原子标记 `closing`、非强制 `git worktree remove` + prune、标记 `closed`（`close_reason=gc`），保留分支；失败恢复为 `open` 并报告；任一失败 exit 1。
+
+## 退出码
+
+- `0`：成功 / 诊断无问题 / gc 无失败。
+- `1`：输入校验、清理或策略守卫拒绝（主线 dirty 或分支不对、路径已存在或越界、重复活跃租约、AM 预期不满足、未忽略的 bootstrap 目标、未合并或 dirty 的 close、doctor 发现问题、gc 失败）。
+- `2`：运行条件或状态不可判定（profile 缺失、损坏账本且绝不覆盖、缺少 git、git 超时、fetch 失败、AM 可执行文件缺失/超时/输出非 JSON 对象、锁超时、doctor 发现错误级问题、git 不可用）。
+
+## 不变量与安全规则
+
+- **主线守卫**：`wt open` 以主线干净且在默认分支为前提，且主 checkout 路径不得与 worktree 路径重叠；`wt close` 不要求主线干净/在默认分支，仅在主线满足该条件且非 `--abort` 时尝试将默认分支 checkout 严格快进到 `refs/remotes/<remote>/<default_branch>`，绝不把 feature 分支合入 main（有 AM 时 feature→main 的合入审批归 AM merge governance）；`wt gc` 只依据租约与 worktree 自身的 clean、merged、retention 条件。
+- **确定性路径**：`<worktree_root>/<project>/<bot>/<task>/` 是唯一合法路径；路径必须真实位于 worktree root 内，所有校验都使用 `resolve_path_checked` / `path_is_within` 防止符号链接逃逸。
+- **失败只清理本次创建物**：创建后任意步骤失败（AM doctor、bootstrap link、账本写入）只移除本次 invocation 创建的 worktree 和新分支，然后执行 `git worktree prune`，不影响其他租约。
+- **账本单一提交点**：`open` 最后一步才原子写入租约；文件与锁均为 `0600`；损坏账本 fail closed（exit 2）且从不覆盖；账本记录 shape 严格校验（字段、类型、状态枚举、UTC `...Z` 时间戳、链接状态）。
+- **严格只读路径**：`wt list`、`wt doctor`、`wt gc`（默认/dry-run）与核心 `codync-diy doctor` 的 worktree 检查不写文件、不获取账本锁、不 fetch/prune/checkout/merge。
+- **分支保护**：dev 分支 `wt/<bot>/<task>` 创建前必须不存在；close 默认使用非强制 `worktree remove` 与 `git branch -d`；只有显式 `--abort` 才使用强制清理。
+- **一律受控退出**：缺失 git、git/AM 超时、非法 JSON 均映射为受控 exit 2，不输出 traceback。
+
+## AM 钩子机制
+
+对每个项目按以下顺序判断 AM 预期：
+
+1. `am="off"`：跳过 AM，`am_status="disabled"`。
+2. 检查 base commit 是否包含 `.am/project.json`（`git cat-file -e <base_sha>:.am/project.json`）以及主线 checkout 是否存在 `.am/project.json`。
+3. 若 `am="required"`，或 `am="auto"` 且主线存在 `.am/project.json`，但 base 不含 `.am/project.json` → 在创建 worktree **之前** exit 1。
+4. 若 base 含 `.am/project.json` 且 `am != off`：创建前解析 `am_bin`（绝对路径/`~/` 需存在且可执行，否则 `shutil.which`），缺失则 exit 2；创建后立即执行 `[am_bin, "doctor", "--repo", <dest>, "--json"]`（`PATH` 前插 am 可执行文件所在目录，超时 60 秒），要求退出码 0 且 stdout 是 JSON 对象；否则清理本次 worktree 与新分支、prune，并以非零退出。成功后 `am_status="ok"`。
+5. 否则 `am_status="not_configured"`。
+
+## Bootstrap 链接
+
+在 AM 检查之后、写租约之前执行：
+
+- 源路径必须相对、无 `..`/`.`/`.git`、不是符号链接，解析 realpath 后必须仍位于主线 repo 内；缺失且 `optional=false` 失败，`optional=true` 记录 `skipped_optional`。
+- 目标路径必须相对且规范化，目标本身不能存在；任意已存在的父级组件不能是符号链接或逃逸出 worktree；目标必须在新建 worktree 中被 git 忽略（`git -C <dest> check-ignore -q -- <target>`），否则失败。
+- `symlink` 创建指向源 realpath 的符号链接；`copy` 对文件用 `copy2`、目录用 `copytree`（目录树内出现任意符号链接即拒绝）。绝不覆盖或跟随已有目标。
+
+## 租约账本 Schema
+
+文件：`$CODYNC_HOME/diy/worktrees.json`（原子写入，模式 `0600`；锁文件 `$CODYNC_HOME/diy/worktrees.lock`，模式 `0600`）。
+
+```json
+{
+  "schema": "codync-diy/worktree-leases/v1",
+  "leases": [
+    {
+      "project": "demo",
+      "repo": "/srv/repos/demo",
+      "bot": "worker-one",
+      "task": "task-1",
+      "path": "/home/user/worktrees/demo/worker-one/task-1",
+      "mode": "dev",
+      "branch": "wt/worker-one/task-1",
+      "base_ref": "refs/remotes/origin/main",
+      "base_sha": "0123456789abcdef0123456789abcdef01234567",
+      "created_at": "2026-01-01T00:00:00Z",
+      "status": "open",
+      "close_reason": null,
+      "closed_at": null,
+      "closing_at": null,
+      "branch_deleted": false,
+      "bootstrap_links": [
+        {
+          "source": "config/local.json",
+          "target": "ignored/local.json",
+          "mode": "symlink",
+          "optional": true,
+          "status": "created"
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `mode`：`dev`（需要 `branch` 字符串）或 `verify`（`branch=null`、detached HEAD）。
+- `status`：`open` → `closing` → `closed`；`close_reason` 为 `null`/`closed`/`aborted`/`gc`；`closing_at`/`closed_at`/`created_at` 为 UTC ISO 时间戳并以 `Z` 结尾。
+- `bootstrap_links[].status`：`created` / `skipped_optional`。
+- 账本顶层只允许 `schema` 与 `leases`；任何字段缺失/未知、类型错误、时间戳非法、状态一致性错误都会被视为 malformed（exit 2），且不会被覆盖。
+
+## 测试
+
+```bash
+python3 -m unittest discover -s extensions/wt.manage/tests -v
+python3 extensions/wt.manage/tests/mutation-wt-manage.py
+```

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import errno
 import html
+import importlib.util
 import json
 import os
 import re
@@ -152,6 +153,42 @@ def package_root_path():
         return
     with resources.as_file(root) as extracted:
         yield Path(extracted)
+
+
+_WT_MANAGE_MODULE = None
+
+
+def load_wt_manage():
+    """Load extensions/wt.manage/wt_manage.py once, zip-safe."""
+    global _WT_MANAGE_MODULE
+    if _WT_MANAGE_MODULE is None:
+        try:
+            with package_root_path() as root:
+                script = root / "extensions" / "wt.manage" / "wt_manage.py"
+                if not script.is_file():
+                    raise CliError(
+                        2, f"cannot load wt.manage module: {script} is missing"
+                    )
+                spec = importlib.util.spec_from_file_location(
+                    "codync_diy_wt_manage", script
+                )
+                if spec is None or spec.loader is None:
+                    raise CliError(2, f"cannot load wt.manage module: {script}")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                if not callable(getattr(module, "add_wt_parser", None)) or not callable(
+                    getattr(module, "dispatch", None)
+                ):
+                    raise CliError(
+                        2,
+                        f"cannot load wt.manage module: {script} is missing add_wt_parser/dispatch",
+                    )
+            _WT_MANAGE_MODULE = module
+        except CliError:
+            raise
+        except (Exception, SystemExit) as error:
+            raise CliError(2, f"cannot load wt.manage module: {error}") from error
+    return _WT_MANAGE_MODULE
 
 
 class CliError(Exception):
@@ -2520,6 +2557,21 @@ def command_doctor(args) -> int:
     # 5. Delivery timer state.
     timer_code, timer_detail = _timer_check()
     record(timer_code, "timer", timer_detail)
+
+    # 6. wt.manage diagnostics (read-only) for profiles with configured projects.
+    projects = profile.get("projects") if isinstance(profile, dict) else None
+    if not isinstance(profile, dict):
+        lines.append("[skipped] wt.manage (profile unavailable)")
+    elif isinstance(projects, dict) and projects:
+        try:
+            wt_code, wt_detail = load_wt_manage().doctor_for_profile(
+                profile_path, codync_home
+            )
+            record(wt_code, "wt.manage", redact(wt_detail, codync_home))
+        except Exception as error:  # pragma: no cover - defensive integration guard
+            record(2, "wt.manage", redact(f"wt.manage doctor failed: {error}", codync_home))
+    else:
+        lines.append("[skipped] wt.manage (no projects configured)")
 
     print("codync-diy doctor:")
     for line in lines:
