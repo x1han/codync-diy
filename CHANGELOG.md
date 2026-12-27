@@ -5,6 +5,31 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.6.4 — 2026-12-27
+
+- Add the `wt.manage` extension (`codync-diy wt open|list|close|doctor|gc`)
+  for POSIX/Linux Git worktree lifecycle: deterministic worktree paths, a 0600
+  lease ledger (`$CODYNC_HOME/diy/worktrees.json`, schema
+  `codync-diy/worktree-leases/v1`) with lock, strict profile/lease validation,
+  dev/verify modes, safe close/abort/branch deletion, read-only diagnostics,
+  and dry-run/apply GC. Shared `team_profile.json` adds optional
+  `worktree_root`, `projects`, and bootstrap links; profiles without these
+  fields remain valid. Core `doctor` integrates read-only worktree diagnostics
+  when projects are configured.
+- AM boundary: when the selected base contains `.am/project.json`, `wt open`
+  requires real `am doctor --repo <dest> --json` to pass and fails closed if AM
+  validation or hooks fail; failure paths clean up the created worktree and
+  branch. `wt close` never merges feature branches into main; after a
+  successful close it only fast-forwards a clean default-branch main checkout
+  to `refs/remotes/<remote>/<default_branch>` when HEAD is its ancestor, and
+  skips refresh for aborted, dirty, diverged, local-ahead, wrong-branch, or
+  no-remote states.
+- CLI/loader hardening: wt.manage module loading and `build_parser` errors are
+  converted to controlled exit 2 without tracebacks; missing, empty,
+  syntax-broken, or incomplete modules fail closed.
+- CI adds wt.manage unit tests, mutation harness, wheel contents/CLI smoke
+  assertions, and `codync-diy wt --help`.
+
 ## 0.6.3 — 2026-12-24
 
 - Read-only `doctor --audit-io` adds a sixth WARN-only metric,

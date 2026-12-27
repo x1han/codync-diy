@@ -123,7 +123,7 @@ class SchemaTests(unittest.TestCase):
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
         root = data["root"]
-        self.assertEqual(root["version"], "0.6.3")
+        self.assertEqual(root["version"], "0.6.4")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertTrue((ROOT / root["entry"]).is_file())
@@ -186,7 +186,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("worktrees.json", " ".join(wt_manage["requirements"]))
         self.assertIn(".am/project.json", " ".join(wt_manage["requirements"]))
         root = data["root"]
-        self.assertEqual(root["version"], "0.6.3")
+        self.assertEqual(root["version"], "0.6.4")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertIsInstance(root["requirements"], list)
@@ -951,7 +951,7 @@ class RootCliTests(unittest.TestCase):
     def test_cli_help_version_and_usage_exit_code(self):
         version = self.run_cli(["--version"], direct=True)
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.3")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.4")
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
         for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc", "collab", "intake", "wt"):
@@ -2064,7 +2064,7 @@ class SharedCoreTests(unittest.TestCase):
 
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["name"], "codync-diy")
-        self.assertEqual(data["project"]["version"], "0.6.3")
+        self.assertEqual(data["project"]["version"], "0.6.4")
         self.assertEqual(data["project"]["requires-python"], ">=3.12")
         self.assertEqual(data["project"]["dependencies"], [])
         self.assertEqual(
@@ -2079,8 +2079,8 @@ class SharedCoreTests(unittest.TestCase):
         from core import projection
         from tools import cli
 
-        self.assertEqual(projection.VERSION, "0.6.3")
-        self.assertEqual(cli.VERSION, "0.6.3")
+        self.assertEqual(projection.VERSION, "0.6.4")
+        self.assertEqual(cli.VERSION, "0.6.4")
 
 
 class GovernanceModeTests(unittest.TestCase):
@@ -6456,7 +6456,7 @@ class IntakeSyncTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertEqual(version.returncode, 0)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.3")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.4")
 
         service = ROOT / "ops" / "systemd" / "codync-diy-intake.service"
         timer = ROOT / "ops" / "systemd" / "codync-diy-intake.timer"
