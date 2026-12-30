@@ -1,5 +1,7 @@
 # codync-outreach
 
+> **已退役/归档（RETIRED 2026-12-30）**：本扩展不再安装、不再默认启用，也不得修补后重装回生产；请使用 Codync 2.66.1 原生 `send_message` + `rounds` + `publish_artifact`。以下内容仅作历史归档参考；仅显式 `--enable-retired-outreach` 才会恢复旧的安装路径。详见 [README](README.md)。
+
 > **Component guide**: this is the component guide for the `extensions/outreach` outreach extension inside the [x1han/codync-diy](https://github.com/x1han/codync-diy) monorepo (folded in from the former standalone `codync-outreach` repo). Paths written as `extensions/outreach/...` are relative to the `codync-diy` repo root; inside this component directory, use the same paths without that prefix (for example `bash ops/install-codync-outreach-mcp.sh`). Whole-stack installation and the compatibility matrix live at the `codync-diy` repo root.
 
 [English TL;DR](#english-tldr--quick-start) · [安装](#安装) · [预检](#预检-preflight) · [工具](#工具一览) · [权限与信任模型](#权限与信任模型) · [Live acceptance](#live-acceptance-codync-host-2643)

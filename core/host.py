@@ -50,6 +50,13 @@ MIRROR_IGNORED_FIELDS = frozenset(
         "threadFastMode",
         "threadCompaction",
         "projects",
+        # Codync 2.66.1: dormant group mirror rows only refresh on the next
+        # group turn (upstream follow only syncs running rows), so these
+        # newer main-bot fields can legitimately lag in dormant mirrors.
+        "agentMessaging",
+        "cacheWarming",
+        "idleCompaction",
+        "limits",
     }
 )
 

@@ -291,8 +291,8 @@ MUTANTS = [
     ),
     (
         "default warn_chars reverted to 2200",
-        "test_warn_chars_default_1600_and_max_3800",
-        """DEFAULT_WARN_CHARS = 1600""",
+        "test_warn_chars_default_2000_and_max_3800",
+        """DEFAULT_WARN_CHARS = 2000""",
         """DEFAULT_WARN_CHARS = 2200""",
     ),
     (
@@ -508,6 +508,46 @@ MUTANTS = [
         "{{governance.admin_scope}}",
         "{{governance.lead_scope}}",
         "extensions/bpc.manage/templates/roles/admin.md",
+    ),
+    (
+        "governance scopes reverted to retired message_bot",
+        "test_governance_mode_variables_and_role_templates",
+        '''        "worker": (
+            "report routine results and closeout to lead in origin group; "
+            "NEVER send private-chat ledger receipts to admin"
+        ),''',
+        '''        "worker": (
+            "report routine results and closeout to lead in origin group; "
+            "NEVER send message_bot ledger receipts to admin"
+        ),''',
+    ),
+    (
+        "governance send_message rule reverted to mention wording",
+        "test_governance_mode_variables_and_role_templates",
+        "DO call native send_message with concise structured payload",
+        "DO call message_bot with concise structured payload",
+        "extensions/bpc.manage/templates/roles/worker.md",
+    ),
+    (
+        "governance collab native add_task contract dropped",
+        "test_governance_mode_variables_and_role_templates",
+        "DO run codync-diy wt open + collab run inside native add_task thread",
+        "DO run codync-diy wt open inside native add_task thread",
+        "extensions/bpc.manage/templates/roles/worker.md",
+    ),
+    (
+        "governance last_tagged synthesis rule dropped",
+        "test_governance_mode_variables_and_role_templates",
+        "WHEN acting as the last-tagged member in a multi-tagged group round -> DO synthesize prior members' answers into one concise conclusion.",
+        "WHEN acting as the last-tagged member -> DO answer.",
+        "extensions/bpc.manage/templates/roles/worker.md",
+    ),
+    (
+        "governance closeout private-chat wording reverted",
+        "test_governance_mode_variables_and_role_templates",
+        "NEVER use private chat.",
+        "NEVER use message_bot.",
+        "extensions/bpc.manage/templates/roles/worker.md",
     ),
 ]
 

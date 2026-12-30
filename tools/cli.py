@@ -57,8 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="codync-diy",
         description=(
             "Codync DIY unified CLI: project one team_profile.json to standing "
-            "instructions, outreach policy, and blackboard bindings; inspect "
-            "health; manage snapshots."
+            "instructions and blackboard bindings (legacy outreach projection retired); "
+            "inspect health; manage snapshots."
         ),
     )
     parser.add_argument("--version", action="store_true", help="print version and exit")
@@ -91,7 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sync_parser = sub.add_parser(
         "sync",
-        help="validate team_profile and project instructions, outreach policy, and blackboard bindings",
+        help="validate team_profile and project instructions and blackboard bindings (outreach retired/skipped)",
     )
     add_common_options(sync_parser)
     sync_parser.add_argument(
@@ -230,6 +230,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--bootstrap-last-seq",
         type=int,
         help="initialize missing intake state and scan entries after seq N (N >= 0)",
+    )
+    intake_sync.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate and report would_archive/skipped/last_seq without writing, locking, or creating directories",
     )
     intake_sync.add_argument(
         "--codync-home",

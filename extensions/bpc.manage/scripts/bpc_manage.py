@@ -39,7 +39,7 @@ MANIFEST_ROLES = ("admin", "lead", "worker", "lens", "member")
 MODE_NAMES = ("x-as-a-service", "collaboration", "facilitating")
 MIX_KEYS = ("x_as_a_service", "collaboration", "facilitating")
 DEFAULT_MIX = {"x_as_a_service": 80, "collaboration": 15, "facilitating": 5}
-DEFAULT_WARN_CHARS = 1600
+DEFAULT_WARN_CHARS = 2000
 DEFAULT_MAX_CHARS = 3800
 APPLY_HARD_MAX_CHARS = 3800
 HOST_UPDATEBOT_LIMIT = 4000
@@ -651,41 +651,40 @@ def select_role_binding(profile: dict, manifest: dict) -> dict:
 GOVERNANCE_SCOPES = {
     "mbe_with_lead": {
         "admin": (
-            "admin exits the daily hot path and acts only for 4 explicit exceptions: "
-            "cross-company/cross-group boundary conflict; BLOCKED_FOR_HUMAN or "
-            "undecidable exit 2; irreversible high-risk action (formal release, DB "
-            "deletion, public publishing) final escalation; boss offline explicit "
+            "admin exits daily hot path; 4 exceptions: cross-company/group boundary "
+            "conflict; BLOCKED_FOR_HUMAN/exit 2 undecidable; irreversible high-risk "
+            "(release/DB delete/publish) final escalation; boss offline explicit "
             "handoff_commander takeover"
         ),
         "lead": (
-            "lead owns daily dispatch, independent verification coordination, and "
-            "routine task receipts/closeout in the origin group without routing to admin"
+            "lead owns daily dispatch, independent verification coordination, "
+            "origin-group routine closeout; no admin routing"
         ),
         "worker": (
-            "report routine results and closeout to the lead in the origin group; "
-            "NEVER send private message_bot ledger receipts to admin"
+            "report routine results and closeout to lead in origin group; "
+            "NEVER send private-chat ledger receipts to admin"
         ),
         "lens": (
-            "report routine results and closeout to the lead in the origin group; "
-            "NEVER send private message_bot ledger receipts to admin"
+            "report routine results and closeout to lead in origin group; "
+            "NEVER send private-chat ledger receipts to admin"
         ),
     },
     "single_admin": {
         "admin": (
-            "admin is the default commander for daily work: owns routine dispatch, "
-            "verification coordination, and public closeout in the origin group"
+            "admin is default commander for daily work: routine dispatch, "
+            "verification coordination, and public origin-group closeout"
         ),
         "lead": (
-            "lead not compiled in single_admin: defer daily command to admin and "
-            "report in the origin group"
+            "lead not compiled in single_admin: defer daily command to admin "
+            "and report in origin group"
         ),
         "worker": (
-            "report routine results and closeout to the admin commander in the origin "
-            "group; NEVER send private message_bot ledger receipts"
+            "report routine results and closeout to admin commander in origin "
+            "group; NEVER send private-chat ledger receipts"
         ),
         "lens": (
-            "report routine results and closeout to the admin commander in the origin "
-            "group; NEVER send private message_bot ledger receipts"
+            "report routine results and closeout to admin commander in origin "
+            "group; NEVER send private-chat ledger receipts"
         ),
     },
 }

@@ -11,6 +11,10 @@
       "modules[].layer": "Architectural layer provided by the component.",
       "modules[].entry": "Component entry directory relative to the repository root.",
       "modules[].frozen": "Whether the component is frozen and accepts no feature changes.",
+      "modules[].status": "Optional lifecycle status (for example: active, retired).",
+      "modules[].retired": "Whether the component is retired/archived and skipped by default.",
+      "modules[].retired_at": "ISO date when the component was retired (for example: 2026-12-30).",
+      "modules[].replacement": "Native host capability that replaces a retired component.",
       "modules[].tested_hosts": "codync-host version identifiers on which the component was verified.",
       "modules[].verify": "Commands, relative to the repository root, that verify the component.",
       "future_modules": "Planned extension components not yet added under extensions/.",
@@ -29,6 +33,10 @@
       "layer": "L4/L5 transport",
       "entry": "extensions/outreach",
       "frozen": true,
+      "status": "retired",
+      "retired": true,
+      "retired_at": "2026-12-30",
+      "replacement": "Codync 2.66.1 native send_message + rounds + publish_artifact",
       "tested_hosts": [
         "codync-host 2.64.3"
       ],
@@ -46,7 +54,7 @@
       "entry": "extensions/blackboard/core",
       "frozen": false,
       "tested_hosts": [
-        "codync-host 2.64.3"
+        "codync-host 2.66.1"
       ],
       "verify": [
         "python3 -m unittest discover -s extensions/blackboard/tests",
@@ -61,7 +69,7 @@
       "entry": "extensions/bpc.manage/scripts",
       "frozen": false,
       "tested_hosts": [
-        "codync-host 2.64.3"
+        "codync-host 2.66.1"
       ],
       "verify": [
         "python3 -m unittest discover -s extensions/bpc.manage/tests",
@@ -76,7 +84,7 @@
       "entry": "extensions/wt.manage",
       "frozen": false,
       "tested_hosts": [
-        "codync-host 2.64.3"
+        "codync-host 2.66.1"
       ],
       "verify": [
         "python3 -m unittest discover -s extensions/wt.manage/tests -v",
@@ -86,7 +94,7 @@
   ],
   "future_modules": [],
   "root": {
-    "version": "0.6.6",
+    "version": "0.7.0",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "verify": [

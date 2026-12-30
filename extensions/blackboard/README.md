@@ -5,8 +5,8 @@
 ## 适用范围（opt-in）
 
 - 面向中大型、高可靠要求的开发任务，不是所有小任务的默认方案；小任务直接执行即可。
-- 与 `outreach` 解耦，独立可用；需要通知人类时可选通过 `adapters/` 接入。
-- 团队 profile 为可选配置：使用高速协作层时默认读取 `~/.codync/diy/team_profile.json`；它是仓库根共享层 `schemas/team-profile.schema.json` 定义的单一份 `bpc.manage/v1` 配置，由 `bpc.manage`、`blackboard` 与根投影共同消费，黑板的协作运行配置位于同一个 profile 的 `blackboard` 块中（`blackboard` 加载运行时要求该块存在；仅用 bpc.manage/outreach 投影的 profile 可省略）。示例见 `schemas/examples/team_profile.example.json` 与 `schemas/examples/team_profile.legacy.example.json`。profile 必须使用中性占位 ID（如 `admin-bot`、`lead-bot`、`worker-1`、`lens-1`），`transport` 两个开关必须为 `false`；`VERDICT_ONLY` lens 的 `allowed_patch_globs` 必须为空，`DIRECT_PATCH` lens 必须非空且每项必须属于低风险 allowlist `README.md` / `docs/**`（根 `core/profile.py`、`validate_role_lens` 与共享 Schema 同步强制）。
+- 与已退役归档的 `outreach` 解耦，独立可用；需要通知人类时可选通过 `adapters/` 接入。协作契约使用 Codync 2.66.1 原生 `send_message` / `add_task` threads / `publish_artifact`；`CodyncOutreachAdapter` 仅作为通用 legacy bridge 保留，outreach 运行时已退役，不再是 active 依赖路径。
+- 团队 profile 为可选配置：使用高速协作层时默认读取 `~/.codync/diy/team_profile.json`；它是仓库根共享层 `schemas/team-profile.schema.json` 定义的单一份 `bpc.manage/v1` 配置，由 `bpc.manage`、`blackboard` 与根投影共同消费，黑板的协作运行配置位于同一个 profile 的 `blackboard` 块中（`blackboard` 加载运行时要求该块存在；仅用 bpc.manage 编译的 profile 可省略）。示例见 `schemas/examples/team_profile.example.json` 与 `schemas/examples/team_profile.legacy.example.json`。profile 必须使用中性占位 ID（如 `admin-bot`、`lead-bot`、`worker-1`、`lens-1`），`transport` 两个开关必须为 `false`；`VERDICT_ONLY` lens 的 `allowed_patch_globs` 必须为空，`DIRECT_PATCH` lens 必须非空且每项必须属于低风险 allowlist `README.md` / `docs/**`（根 `core/profile.py`、`validate_role_lens` 与共享 Schema 同步强制）。
 
 ## 根入口 `codync-diy collab run`
 

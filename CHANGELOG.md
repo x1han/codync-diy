@@ -5,6 +5,65 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.7.0 — 2026-12-30
+
+- Codync 2.66.1 native collaboration adaptation and legacy outreach retirement:
+  - Integrated branch `feat/mentioned-delegation-intake` (intake sync
+    command/timer/latest checks and board intake wiring).
+  - `extensions/outreach` is retired/archived 2026-12-30: replaced by native
+    `send_message` + `rounds` + `publish_artifact`. Registry/compatibility keep
+    historical metadata with `status=retired`, `retired=true`; README banner
+    says do not patch/reinstall; active modules tested against `codync-host
+    2.66.1` (outreach keeps historical 2.64.3 tested host).
+  - Installer skips the outreach installer and Claude MCP `codync_outreach`
+    registration by default and never modifies `~/.claude.json`; only
+    `--enable-retired-outreach` restores the legacy path. `--skip-outreach` is
+    a deprecated no-op warning; `--allow-downgrade` requires the enable flag;
+    conflicting skip+enable exits 2; help/tests cover all paths.
+  - Root `sync` no longer reads, backs up, or writes
+    `$CODYNC_HOME/outreach/group_policy.json`: it prints
+    `[skipped] outreach (retired)` and records `{"retired": true}`. `check`
+    skips outreach hash/preflight and only prints the retired line.
+    `doctor` replaces outreach preflight with a read-only local host check
+    (`load_token` + loopback TCP connect) and reports the retired timer
+    `codync-outreach-deliver.timer` as `[retired/skipped]` unless unexpectedly
+    active, while keeping `intake-timer` and `intake-latest` checks. `init`
+    no longer creates an outreach directory; `status` prints `outreach=retired`.
+  - `doctor --audit-io` metric 6 replaces `unanswered_agent_mentions` with
+    `stray_bot_mentions`: flags active non-thread group agent entries that
+    mention group members unless exempted by a same-turn/author/group
+    `kind='tool'` native `send_message` entry (title/tool-name/string-or-JSON
+    input variants) or a valid native `data.request` envelope on the agent row
+    (live 2.66.1 request-relay shape). Different turns/authors/groups do not
+    exempt; malformed request data does not exempt; output remains
+    privacy-safe (`ok count=0` / `WARN count=N seqs=...`). Core tests and
+    mutation harness updated.
+  - `bpc.manage` role templates updated for the 2.66.1 contract: removed
+    `governance.mentioned_reply` and retired `message_bot`; added
+    `governance.send_message`, `governance.collab`, `governance.last_tagged`
+    with exact bodies; `governance.closeout` and `GOVERNANCE_SCOPES` now use
+    `private chat`; kept `governance.worktree`, lens `--mode verify --ref
+    <sha>`, main-chat >15s/>500-char/>1600-byte rules, and compiled budget
+    warn 2000/max 3800 with all four templates <=2000 chars and bytes.
+    Docs/SPEC/schema/tests updated; blackboard docs note native
+    `send_message`/`add_task` contract and generic legacy bridge only.
+  - `intake sync --dry-run` added: validates home/group/state/LATEST/
+    bootstrap exactly like real sync and scans DB read-only, prints
+    `would_archive` / `would_skip` and summary
+    `scanned/would_archive/skipped/last_seq`, returns 0, creates no
+    directories/locks/state/LATEST/archives and changes no modes/mtimes;
+    invalid args/state/symlinks/bad JSON still fail closed.
+  - Host mirror comparison ignores Codync 2.66.1 dormant-mirror lag fields
+    `agentMessaging`, `cacheWarming`, `idleCompaction`, `limits` (upstream
+    `follow` only syncs running rows, so dormant group mirrors can lag until
+    their next turn), while other config drift still fails closed; bpc tests
+    and mutation seeds cover this. CI installed-wheel smoke version assertion
+    bumped to `codync-diy 0.7.0`.
+  - Version bump to 0.7.0 in `pyproject.toml`, `core/projection.py`,
+    `registry.json`, `compatibility.json`, docs/tests; root README updated for
+    retired outreach, 2.66.1 rules, retired timer/intake checks,
+    `stray_bot_mentions`, and intake dry-run.
+
 ## 0.6.6 — 2026-12-27
 
 - Align `wt.manage` AM warning/status handling with real AM 0.6.2/v0.7

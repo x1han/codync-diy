@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """wt.manage: per-bot deterministic git worktree lifecycle manager (stdlib only).
 
-Commands: open, list, close, doctor, gc.  Exit codes: 0 ok, 1 rejected or
+Commands: open, list, close, doctor, gc, hook.  Exit codes: 0 ok, 1 rejected or
 issue, 2 operational/undecidable failure.  The lease ledger lives at
 ``$CODYNC_HOME/diy/worktrees.json`` (schema
 ``codync-diy/worktree-leases/v1``) and is protected by the adjacent
@@ -29,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from core import host as core_host
 from core.profile import (
     SLUG_RE,
     ProfileValidationError,
@@ -1318,23 +1319,39 @@ def _default_branch_sha(repo: Path, cfg: dict) -> str | None:
     return None
 
 
-def _lease_merged(repo: Path, cfg: dict, lease: dict) -> bool:
+def _lease_merge_state(repo: Path, cfg: dict, lease: dict) -> str:
+    """Classify a lease as unmodified, merged, or unmerged.
+
+    A freshly opened dev lease has HEAD == base_sha and ahead == 0; it has no
+    work to merge yet and must not be reported as merged. A lease whose
+    worktree/branch is gone falls back to base_sha for legacy reporting.
+    """
     default_sha = _default_branch_sha(repo, cfg)
     if default_sha is None:
-        return False
+        return "unmerged"
     head = None
+    have_head = False
     path = Path(lease["path"])
     if path.is_dir():
         proc = _git(["rev-parse", "HEAD"], cwd=path)
         if proc.returncode == 0:
             head = proc.stdout.strip()
+            have_head = bool(head)
     if head is None and lease.get("branch"):
         head = _rev_parse(repo, f"refs/heads/{lease['branch']}")
+        have_head = head is not None
     if head is None:
         head = lease.get("base_sha")
     if not head:
-        return False
-    return _is_ancestor(repo, head, default_sha)
+        return "unmerged"
+    base_sha = lease.get("base_sha")
+    if have_head and isinstance(base_sha, str) and base_sha == head:
+        return "unmodified"
+    return "merged" if _is_ancestor(repo, head, default_sha) else "unmerged"
+
+
+def _lease_merged(repo: Path, cfg: dict, lease: dict) -> bool:
+    return _lease_merge_state(repo, cfg, lease) == "merged"
 
 
 def _worktree_dirty(path: Path) -> bool:
@@ -1352,9 +1369,14 @@ def command_list(args) -> int:
     _profile, validated = _load_profile(profile_path)
     ledger = _load_ledger(_ledger_path(home))
     show_all = bool(getattr(args, "all", False))
+    project_filter = getattr(args, "project", None)
+    if project_filter is not None:
+        project_filter = _validate_project_arg(project_filter, validated)
     now = _now_dt()
     items = []
     for lease in ledger["leases"]:
+        if project_filter is not None and lease["project"] != project_filter:
+            continue
         if not show_all and lease["status"] not in ("open", "closing"):
             continue
         cfg = _projects(validated).get(lease["project"])
@@ -1362,13 +1384,15 @@ def command_list(args) -> int:
         exists = path.is_dir()
         dirty = False
         merged = False
+        merge_state = "unmerged"
         if cfg is not None:
             try:
                 repo = _resolve_project_repo(cfg)
                 if exists:
                     dirty = _worktree_dirty(path)
                 if repo.is_dir():
-                    merged = _lease_merged(repo, cfg, lease)
+                    merge_state = _lease_merge_state(repo, cfg, lease)
+                    merged = merge_state == "merged"
             except WtError as error:
                 if error.code == 2:
                     raise
@@ -1388,6 +1412,7 @@ def command_list(args) -> int:
                 "exists": exists,
                 "dirty": dirty,
                 "merged": merged,
+                "merge_state": merge_state,
             }
         )
     if getattr(args, "json", False):
@@ -1401,6 +1426,7 @@ def command_list(args) -> int:
                 f"mode={item['mode']} status={item['status']} "
                 f"branch={item['branch'] or '-'} exists={item['exists']} "
                 f"dirty={item['dirty']} merged={item['merged']} "
+                f"merge_state={item['merge_state']} "
                 f"age_hours={item['age_hours']} path={item['path']}"
             )
     return 0
@@ -1859,7 +1885,12 @@ def _doctor_result(
     }
 
 
-def _collect_doctor(profile_path: Path, codync_home: Path) -> dict:
+def _collect_doctor(
+    profile_path: Path,
+    codync_home: Path,
+    *,
+    project_filter: str | None = None,
+) -> dict:
     issues: list[str] = []
     errors: list[str] = []
     try:
@@ -1872,7 +1903,21 @@ def _collect_doctor(profile_path: Path, codync_home: Path) -> dict:
             issues=[] if code == 2 else [error.message],
             errors=[error.message] if code == 2 else [],
         )
+    if project_filter is not None:
+        try:
+            project_filter = _validate_project_arg(project_filter, validated)
+        except WtError as error:
+            return _doctor_result(
+                projects_count=0,
+                active_leases=0,
+                issues=[],
+                errors=[error.message],
+            )
     projects = _projects(validated)
+    if project_filter is not None:
+        projects = {
+            name: cfg for name, cfg in projects.items() if name == project_filter
+        }
     try:
         ledger = _load_ledger(_ledger_path(codync_home))
     except WtError as error:
@@ -1885,6 +1930,10 @@ def _collect_doctor(profile_path: Path, codync_home: Path) -> dict:
     active_leases = [
         lease for lease in ledger["leases"] if lease["status"] in ("open", "closing")
     ]
+    if project_filter is not None:
+        active_leases = [
+            lease for lease in active_leases if lease["project"] == project_filter
+        ]
     try:
         root = _resolve_root(validated)
     except WtError as error:
@@ -1981,7 +2030,10 @@ def _collect_doctor(profile_path: Path, codync_home: Path) -> dict:
                         )
                         if st.returncode == 0:
                             clean = not st.stdout.strip()
-                        merged = _lease_merged(repo, cfg, matched)
+                        merged = _lease_merge_state(repo, cfg, matched) in (
+                            "merged",
+                            "unmodified",
+                        )
                     if clean and merged:
                         issues.append(
                             f"zombie_worktree: project={project} "
@@ -2050,7 +2102,9 @@ def doctor_for_profile(profile_path, codync_home) -> tuple[int, str]:
 def command_doctor(args) -> int:
     home = _resolve_home(getattr(args, "codync_home", None))
     profile_path = _profile_path(args, home)
-    result = _collect_doctor(profile_path, home)
+    result = _collect_doctor(
+        profile_path, home, project_filter=getattr(args, "project", None)
+    )
     if getattr(args, "json", False):
         payload = {
             "code": result["code"],
@@ -2337,6 +2391,358 @@ def command_gc(args) -> int:
     return exit_code
 
 
+# --- Claude workspace delegate hooks -----------------------------------------
+
+CLAUDE_HOOK_EVENTS = ("PreToolUse", "PostToolUse", "Stop")
+CLAUDE_HOOK_MATCHERS = {
+    "PreToolUse": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+    "PostToolUse": "Write|Edit|MultiEdit|NotebookEdit",
+}
+CLAUDE_SETTINGS_REL = ".claude/settings.local.json"
+
+
+def _thin_claude_hook_command(event: str) -> str:
+    return (
+        "am hook-dispatch --host claude --event "
+        f"{event} --auto-resolve-repo"
+    )
+
+
+def _is_thin_delegate_handler(handler, event: str) -> bool:
+    if not isinstance(handler, dict):
+        return False
+    command = handler.get("command")
+    if not isinstance(command, str):
+        return False
+    tokens = command.split()
+    if not tokens or tokens[0] not in ("am", "am.exe"):
+        return False
+    required = (
+        "hook-dispatch",
+        "--host",
+        "claude",
+        "--event",
+        event,
+        "--auto-resolve-repo",
+    )
+    return all(token in tokens for token in required)
+
+
+def _strip_thin_delegate_entries(entries, event: str) -> list:
+    if not isinstance(entries, list):
+        return []
+    kept = []
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+            remaining = [
+                handler
+                for handler in entry["hooks"]
+                if not _is_thin_delegate_handler(handler, event)
+            ]
+            if remaining:
+                updated = dict(entry)
+                updated["hooks"] = remaining
+                kept.append(updated)
+            continue
+        if _is_thin_delegate_handler(entry, event):
+            continue
+        kept.append(entry)
+    return kept
+
+
+def _validate_claude_settings_file(path: Path) -> dict:
+    if path.is_symlink():
+        raise WtError(1, f"refusing symlinked Claude settings file: {path}")
+    if path.exists():
+        if not path.is_file():
+            raise WtError(1, f"Claude settings path is not a regular file: {path}")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise WtError(1, f"invalid JSON in {path}: {error}") from error
+        if not isinstance(data, dict):
+            raise WtError(1, f"{path} must contain a JSON object")
+        hooks_obj = data.get("hooks")
+        if hooks_obj is not None and not isinstance(hooks_obj, dict):
+            raise WtError(1, f"{path}: 'hooks' must be a JSON object")
+        return data
+    return {}
+
+
+def _claude_delegate_status(path: Path) -> dict:
+    data = _validate_claude_settings_file(path)
+    hooks_obj = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    events = {}
+    for event in CLAUDE_HOOK_EVENTS:
+        entries = hooks_obj.get(event)
+        found = False
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                    if any(
+                        _is_thin_delegate_handler(handler, event)
+                        for handler in entry["hooks"]
+                    ):
+                        found = True
+                        break
+                elif _is_thin_delegate_handler(entry, event):
+                    found = True
+                    break
+        events[event] = found
+    installed = all(events.values())
+    return {
+        "exists": path.is_file(),
+        "installed": installed,
+        "events": events,
+        "missing_events": [e for e in CLAUDE_HOOK_EVENTS if not events[e]],
+    }
+
+
+def _resolve_am_bin_dir(args) -> tuple[Path | None, str | None]:
+    explicit = getattr(args, "am_bin", None)
+    if explicit:
+        raw = os.path.expanduser(str(explicit))
+        candidate = Path(raw)
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            raise WtError(2, f"am executable not found or not executable: {raw}")
+        return candidate.resolve().parent, None
+    found = shutil.which("am")
+    if not found:
+        return None, "am executable not found on PATH; settings.local.json PATH pin skipped"
+    try:
+        return Path(os.path.realpath(found)).parent, None
+    except OSError:
+        return Path(found).resolve().parent, None
+
+
+def _install_claude_delegate_settings(
+    path: Path, am_bin_dir: Path | None = None
+) -> tuple[str, dict]:
+    data = _validate_claude_settings_file(path)
+    existed = path.is_file()
+    hooks_obj = data.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        hooks_obj = {}
+    changed = not existed
+    if am_bin_dir is not None:
+        env_obj = data.get("env")
+        if env_obj is None:
+            env_obj = {}
+        if not isinstance(env_obj, dict):
+            raise WtError(1, f"{path}: 'env' must be a JSON object")
+        cur_path = env_obj.get("PATH")
+        cur_parts = (
+            [part for part in cur_path.split(os.pathsep) if part]
+            if isinstance(cur_path, str)
+            else []
+        )
+        norm_am_bin = os.path.normcase(os.path.realpath(str(am_bin_dir)))
+        if not cur_parts:
+            seed_raw = os.environ.get("PATH") or os.defpath
+            seed_parts = [part for part in seed_raw.split(os.pathsep) if part]
+            deduped = [
+                part
+                for part in seed_parts
+                if os.path.normcase(os.path.realpath(part)) != norm_am_bin
+            ]
+            env_obj["PATH"] = os.pathsep.join([str(am_bin_dir), *deduped])
+            data["env"] = env_obj
+            changed = True
+        else:
+            norm_parts = {
+                os.path.normcase(os.path.realpath(part)) for part in cur_parts
+            }
+            if norm_am_bin not in norm_parts:
+                env_obj["PATH"] = os.pathsep.join([str(am_bin_dir), *cur_parts])
+                data["env"] = env_obj
+                changed = True
+    for event in CLAUDE_HOOK_EVENTS:
+        kept = _strip_thin_delegate_entries(hooks_obj.get(event), event)
+        entry = {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": _thin_claude_hook_command(event),
+                }
+            ]
+        }
+        if event in CLAUDE_HOOK_MATCHERS:
+            entry["matcher"] = CLAUDE_HOOK_MATCHERS[event]
+        before = json.dumps(hooks_obj.get(event), sort_keys=True)
+        kept.append(entry)
+        after = json.dumps(kept, sort_keys=True)
+        if before != after:
+            changed = True
+        hooks_obj[event] = kept
+    data["hooks"] = hooks_obj
+    if changed:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        atomic_write_bytes(path, payload.encode("utf-8"), mode=0o600)
+        status = "updated" if existed else "created"
+    else:
+        status = "unchanged"
+    return status, _claude_delegate_status(path)
+
+
+def _read_manifest_targets(profile_path: Path, manifests_dir: str | None) -> list[tuple[str, str]]:
+    directory = (
+        Path(manifests_dir)
+        if manifests_dir
+        else profile_path.parent / "manifests"
+    )
+    if not directory.is_dir():
+        raise WtError(2, f"manifests directory not found: {directory}")
+    targets: list[tuple[str, str]] = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise WtError(2, f"manifest {path.name} is unreadable or invalid: {error}") from error
+        if not isinstance(data, dict):
+            raise WtError(2, f"manifest {path.name} must be a JSON object")
+        deploy = data.get("deploy")
+        target = deploy.get("target") if isinstance(deploy, dict) else None
+        if not isinstance(target, str) or not target.strip():
+            raise WtError(2, f"manifest {path.name} has no deploy.target")
+        targets.append((target.strip(), path.name))
+    if not targets:
+        raise WtError(2, f"no manifest JSON files in {directory}")
+    return targets
+
+
+def _lookup_hook_bot(home: Path, target: str) -> tuple[str | None, Path | None]:
+    bot_id, cwd = core_host.lookup_bot_cwd(home, target)
+    if bot_id is not None:
+        return bot_id, cwd
+    try:
+        rows = core_host.load_bot_rows(home / "codync.db")
+    except (core_host.HostError, OSError):
+        return None, None
+    usable = [
+        row
+        for row in rows
+        if row["id"]
+        and not row["id"].startswith("groupchat-")
+        and not (
+            row["deleted"]
+            or row["malformed"]
+            or row["config"].get("kind") == "group"
+            or row["config"].get("hidden")
+        )
+    ]
+    wanted = target.strip().lower()
+    matches = [row for row in usable if row["id"].lower() == wanted]
+    if not matches:
+        matches = [
+            row
+            for row in usable
+            if isinstance(row["config"].get("name"), str)
+            and row["config"]["name"].lower() == wanted
+        ]
+    if not matches:
+        for row in usable:
+            name = row["config"].get("name")
+            if isinstance(name, str) and wanted in name.lower().split():
+                matches.append(row)
+    if len(matches) != 1:
+        return None, None
+    row = matches[0]
+    raw_cwd = row["config"].get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        return row["id"], Path(raw_cwd)
+    return row["id"], None
+
+
+def _resolve_hook_targets(args, profile_path: Path, home: Path) -> list[dict]:
+    if getattr(args, "all", False):
+        targets = _read_manifest_targets(
+            profile_path, getattr(args, "manifests_dir", None)
+        )
+    else:
+        targets = [(target, None) for target in (getattr(args, "bot", None) or [])]
+    if not targets:
+        raise WtError(1, "wt hook: specify --bot TARGET (repeatable) or --all")
+    resolved: list[dict] = []
+    for target, manifest_name in targets:
+        bot_id, cwd = _lookup_hook_bot(home, target)
+        item = {
+            "target": target,
+            "manifest": manifest_name,
+            "bot_id": bot_id,
+            "workspace": None,
+            "path": None,
+        }
+        if bot_id is None:
+            item["error"] = f"cannot resolve Codync bot for target: {target}"
+            resolved.append(item)
+            continue
+        workspace = cwd if cwd is not None else home / "bots" / bot_id / "workspace"
+        if not workspace.is_dir():
+            item["error"] = f"bot workspace directory not found: {workspace}"
+            resolved.append(item)
+            continue
+        item["workspace"] = str(workspace)
+        item["path"] = str(workspace / CLAUDE_SETTINGS_REL)
+        resolved.append(item)
+    return resolved
+
+
+def command_hook(args) -> int:
+    home = _resolve_home(getattr(args, "codync_home", None))
+    profile_path = _profile_path(args, home)
+    _load_profile(profile_path)
+    action = getattr(args, "hook_action", None)
+    targets = _resolve_hook_targets(args, profile_path, home)
+    am_bin_dir = None
+    warnings: list[str] = []
+    if action == "install":
+        am_bin_dir, am_warning = _resolve_am_bin_dir(args)
+        if am_warning:
+            warnings.append(am_warning)
+    results = []
+    exit_code = 0
+    for item in targets:
+        if item.get("error"):
+            results.append(item)
+            exit_code = max(exit_code, 2)
+            continue
+        path = Path(item["path"])
+        try:
+            if action == "install":
+                status, detail = _install_claude_delegate_settings(path, am_bin_dir)
+                item.update(detail)
+                item["status"] = status
+            else:
+                detail = _claude_delegate_status(path)
+                item.update(detail)
+                item["status"] = "installed" if detail["installed"] else "missing"
+                if not detail["installed"]:
+                    exit_code = max(exit_code, 1)
+        except WtError as error:
+            item["error"] = error.message
+            item["status"] = "error"
+            exit_code = max(exit_code, error.code)
+        results.append(item)
+    payload = {"action": action, "bots": results, "warnings": warnings}
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    else:
+        for item in results:
+            if item.get("error"):
+                print(
+                    f"wt hook {action}: target={item['target']} "
+                    f"status=error error={item['error']}"
+                )
+            else:
+                print(
+                    f"wt hook {action}: target={item['target']} "
+                    f"bot_id={item['bot_id']} status={item['status']} "
+                    f"path={item['path']}"
+                )
+    return exit_code
+
+
 # --- CLI ---------------------------------------------------------------------
 
 
@@ -2385,6 +2791,7 @@ def _add_commands(sub) -> None:
     list_parser.add_argument(
         "--all", action="store_true", help="include closed leases"
     )
+    list_parser.add_argument("--project", help="optional project slug filter")
     _add_common(list_parser)
 
     close_parser = sub.add_parser(
@@ -2413,6 +2820,7 @@ def _add_commands(sub) -> None:
     doctor_parser = sub.add_parser(
         "doctor", help="read-only worktree and lease diagnostics"
     )
+    doctor_parser.add_argument("--project", help="optional project slug filter")
     _add_common(doctor_parser)
 
     gc_parser = sub.add_parser(
@@ -2427,6 +2835,37 @@ def _add_commands(sub) -> None:
         "--apply", action="store_true", help="remove eligible worktrees"
     )
     _add_common(gc_parser)
+
+    hook_parser = sub.add_parser(
+        "hook",
+        help="install or check the thin Claude workspace delegate hook for Codync bots",
+    )
+    hook_sub = hook_parser.add_subparsers(dest="hook_action", required=True)
+    for action, help_text in (
+        ("install", "install/refresh the thin delegate hook in bot workspaces"),
+        ("status", "read-only check of thin delegate hook installation"),
+    ):
+        item = hook_sub.add_parser(action, help=help_text)
+        selector = item.add_mutually_exclusive_group(required=True)
+        selector.add_argument(
+            "--bot",
+            action="append",
+            help="Codync bot id/name/profile key (repeatable)",
+        )
+        selector.add_argument(
+            "--all",
+            action="store_true",
+            help="resolve all bots from deployment manifests",
+        )
+        item.add_argument(
+            "--manifests-dir",
+            help="manifest directory for --all (default: <profile dir>/manifests)",
+        )
+        item.add_argument(
+            "--am-bin",
+            help="am executable to pin on PATH (default: resolve 'am' from PATH)",
+        )
+        _add_common(item)
 
 
 def add_wt_parser(subparsers) -> None:
@@ -2443,6 +2882,7 @@ HANDLERS = {
     "close": command_close,
     "doctor": command_doctor,
     "gc": command_gc,
+    "hook": command_hook,
 }
 
 

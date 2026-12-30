@@ -7,6 +7,7 @@ import copy
 import io
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -2345,7 +2346,8 @@ class WorktreeListDoctorGcTests(unittest.TestCase):
             self.assertIn(key, item)
         self.assertTrue(item["exists"])
         self.assertFalse(item["dirty"])
-        self.assertTrue(item["merged"])
+        self.assertFalse(item["merged"])
+        self.assertEqual(item["merge_state"], "unmodified")
         self.assertEqual(item["status"], "open")
         self.assertFalse(lock_path.exists())
         self.assertEqual(fx.ledger_path.read_bytes(), ledger_bytes)
@@ -2362,9 +2364,15 @@ class WorktreeListDoctorGcTests(unittest.TestCase):
         run_git(path, "add", "feature.txt")
         run_git(path, "commit", "-m", "feature")
         code, out, err = run_wt(fx.base_args("list") + ["--json"])
-        self.assertFalse(json.loads(out)["leases"][0]["merged"])
+        item = json.loads(out)["leases"][0]
+        self.assertFalse(item["merged"])
+        self.assertEqual(item["merge_state"], "unmerged")
 
         run_git(fx.repo, "merge", "--ff-only", "wt/worker-one/task-list")
+        code, out, err = run_wt(fx.base_args("list") + ["--json"])
+        item = json.loads(out)["leases"][0]
+        self.assertTrue(item["merged"])
+        self.assertEqual(item["merge_state"], "merged")
         code, out, err = run_wt(fx.base_args("close") + ["--task", "task-list"])
         self.assertEqual(code, 0, err)
         code, out, err = run_wt(fx.base_args("list") + ["--json"])
@@ -2372,6 +2380,47 @@ class WorktreeListDoctorGcTests(unittest.TestCase):
         code, out, err = run_wt(fx.base_args("list") + ["--all", "--json"])
         self.assertEqual(len(json.loads(out)["leases"]), 1)
         self.assertEqual(json.loads(out)["leases"][0]["status"], "closed")
+
+    def test_list_and_doctor_project_filter(self):
+        fx = Fixture(self)
+        payload, _, _ = fx.open_dev(task="task-demo")
+        other_repo = fx.base / "other-repo"
+        other_repo.mkdir()
+        run_git(other_repo, "init")
+        run_git(other_repo, "symbolic-ref", "HEAD", "refs/heads/main")
+        run_git(other_repo, "config", "user.email", "test@example.invalid")
+        run_git(other_repo, "config", "user.name", "Test User")
+        (other_repo / "README.md").write_text("other\n", encoding="utf-8")
+        run_git(other_repo, "add", "README.md")
+        run_git(other_repo, "commit", "-m", "other initial")
+        profile = json.loads(fx.profile_path.read_text(encoding="utf-8"))
+        profile["projects"]["other"] = dict(profile["projects"]["demo"])
+        profile["projects"]["other"]["repo"] = str(other_repo)
+        fx.profile_path.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
+
+        code, out, err = run_wt(fx.base_args("list") + ["--project", "demo", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(json.loads(out)["leases"]), 1)
+        code, out, err = run_wt(fx.base_args("list") + ["--project", "other", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["leases"], [])
+        code, out, err = run_wt(fx.base_args("list") + ["--project", "missing", "--json"])
+        self.assertEqual(code, 1)
+        self.assertIn("unknown project", err)
+
+        code, out, err = run_wt(fx.base_args("doctor") + ["--project", "demo", "--json"])
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["projects"], 1)
+        self.assertEqual(data["active_leases"], 1)
+        code, out, err = run_wt(fx.base_args("doctor") + ["--project", "other", "--json"])
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["projects"], 1)
+        self.assertEqual(data["active_leases"], 0)
+        code, out, err = run_wt(fx.base_args("doctor") + ["--project", "missing", "--json"])
+        self.assertEqual(code, 2)
+        self.assertIn("unknown project", json.loads(out)["errors"][0])
 
     def test_doctor_clean_and_wild_detection(self):
         fx = Fixture(self)
@@ -2928,9 +2977,11 @@ class WorktreeCliTests(unittest.TestCase):
         )
         out = io.StringIO()
         with mock.patch.object(
-            projection, "run_outreach_preflight", return_value=(0, "[ok] x\n", "")
+            projection, "_host_connectivity_check", return_value=(0, "ok")
         ), mock.patch.object(
             projection, "_check_db_schema", return_value=(0, "ok")
+        ), mock.patch.object(
+            projection, "_retired_timer_check", return_value=(0, "retired")
         ), mock.patch.object(
             projection, "_timer_check", return_value=(0, "ok")
         ):
@@ -2950,9 +3001,11 @@ class WorktreeCliTests(unittest.TestCase):
         args.profile = str(no_projects)
         out2 = io.StringIO()
         with mock.patch.object(
-            projection, "run_outreach_preflight", return_value=(0, "[ok] x\n", "")
+            projection, "_host_connectivity_check", return_value=(0, "ok")
         ), mock.patch.object(
             projection, "_check_db_schema", return_value=(0, "ok")
+        ), mock.patch.object(
+            projection, "_retired_timer_check", return_value=(0, "retired")
         ), mock.patch.object(
             projection, "_timer_check", return_value=(0, "ok")
         ):
@@ -2961,6 +3014,137 @@ class WorktreeCliTests(unittest.TestCase):
         self.assertIn(
             "[skipped] wt.manage (no projects configured)", out2.getvalue()
         )
+
+
+@POSIX_ONLY
+class WorktreeClaudeHookTests(unittest.TestCase):
+    def _fixture_with_bot(self):
+        fx = Fixture(self)
+        db_path = fx.home / "codync.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(db_path)
+        con.execute("create table bots (id text primary key, deleted integer, config text)")
+        bot_id = "11111111-2222-3333-4444-555555555555"
+        con.execute(
+            "insert into bots values (?, 0, ?)",
+            (bot_id, json.dumps({"name": "worker-one", "kind": "bot"})),
+        )
+        con.execute(
+            "insert into bots values (?, 0, ?)",
+            (
+                "groupchat-99999999-0000-0000-0000-000000000000." + bot_id,
+                json.dumps({"name": "worker-one", "kind": "bot"}),
+            ),
+        )
+        con.commit()
+        con.close()
+        workspace = fx.home / "bots" / bot_id / "workspace"
+        workspace.mkdir(parents=True)
+        return fx, bot_id, workspace
+
+    def _hook_args(self, fx, action, extra):
+        return [
+            "hook",
+            action,
+            "--profile",
+            str(fx.profile_path),
+            "--codync-home",
+            str(fx.home),
+            "--json",
+        ] + extra
+
+    def test_hook_install_status_preserves_settings_and_is_idempotent(self):
+        fx, bot_id, workspace = self._fixture_with_bot()
+        settings = workspace / ".claude" / "settings.local.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(
+            json.dumps(
+                {
+                    "env": {"KEEP": "1"},
+                    "hooks": {
+                        "PreToolUse": [
+                            {
+                                "matcher": "Bash",
+                                "hooks": [{"type": "command", "command": "echo keep"}],
+                            }
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        code, out, err = run_wt(
+            self._hook_args(fx, "install", ["--bot", "worker-one"])
+        )
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        bot = data["bots"][0]
+        self.assertEqual(bot["bot_id"], bot_id)
+        self.assertEqual(bot["status"], "updated")
+        self.assertTrue(bot["installed"])
+        saved = json.loads(settings.read_text(encoding="utf-8"))
+        self.assertEqual(saved["env"], {"KEEP": "1"})
+        self.assertEqual(
+            saved["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "echo keep"
+        )
+        for event in ("PreToolUse", "PostToolUse", "Stop"):
+            commands = []
+            for entry in saved["hooks"][event]:
+                commands.extend(h["command"] for h in entry.get("hooks", []))
+            self.assertIn(
+                f"am hook-dispatch --host claude --event {event} --auto-resolve-repo",
+                commands,
+            )
+        code, out, err = run_wt(self._hook_args(fx, "install", ["--bot", bot_id]))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["bots"][0]["status"], "unchanged")
+        code, out, err = run_wt(
+            self._hook_args(fx, "status", ["--bot", "worker-one"])
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["bots"][0]["installed"])
+
+    def test_hook_status_missing_and_bad_settings(self):
+        fx, bot_id, workspace = self._fixture_with_bot()
+        code, out, err = run_wt(
+            self._hook_args(fx, "status", ["--bot", "worker-one"])
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(out)["bots"][0]["installed"])
+        settings = workspace / ".claude" / "settings.local.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text("{broken", encoding="utf-8")
+        code, out, err = run_wt(
+            self._hook_args(fx, "install", ["--bot", "worker-one"])
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("invalid JSON", json.loads(out)["bots"][0]["error"])
+        code, out, err = run_wt(
+            self._hook_args(fx, "status", ["--bot", "missing-bot"])
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("cannot resolve", json.loads(out)["bots"][0]["error"])
+
+    def test_hook_install_all_uses_manifest_targets(self):
+        fx, bot_id, workspace = self._fixture_with_bot()
+        manifests = fx.profile_path.parent / "manifests"
+        manifests.mkdir(parents=True)
+        (manifests / "worker.json").write_text(
+            json.dumps(
+                {
+                    "schema": "bpc.manage/v1",
+                    "id": "worker-one",
+                    "deploy": {"target": bot_id, "via": "updateBot"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        code, out, err = run_wt(self._hook_args(fx, "install", ["--all"]))
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(len(data["bots"]), 1)
+        self.assertTrue(data["bots"][0]["installed"])
+        self.assertTrue((workspace / ".claude" / "settings.local.json").is_file())
 
 
 if __name__ == "__main__":

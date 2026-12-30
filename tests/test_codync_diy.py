@@ -26,6 +26,7 @@ BLACKBOARD_DIR = ROOT / "extensions" / "blackboard"
 BPC_MANAGE_DIR = ROOT / "extensions" / "bpc.manage"
 WT_MANAGE_DIR = ROOT / "extensions" / "wt.manage"
 BACKUP_RE = re.compile(r"\.bak\.\d{8}T\d{6}Z$")
+BASH = shutil.which("bash") or "bash"
 
 
 def run_helper(home, args, extra_env=None):
@@ -53,7 +54,7 @@ def run_installer(fake_home, cody_home, args, extra_env=None):
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["bash", str(INSTALLER)] + args,
+        [BASH, str(INSTALLER)] + args,
         env=env,
         capture_output=True,
         text=True,
@@ -80,6 +81,10 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(outreach["layer"], "L4/L5 transport")
         self.assertEqual(outreach["entry"], "extensions/outreach")
         self.assertIs(outreach["frozen"], True)
+        self.assertEqual(outreach["status"], "retired")
+        self.assertIs(outreach["retired"], True)
+        self.assertEqual(outreach["retired_at"], "2026-12-30")
+        self.assertIn("send_message", outreach["replacement"])
         self.assertEqual(outreach["tested_hosts"], ["codync-host 2.64.3"])
         self.assertIsInstance(outreach["verify"], list)
         self.assertTrue(outreach["verify"])
@@ -90,7 +95,7 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(blackboard["layer"], "L7 collaboration protocol")
         self.assertEqual(blackboard["entry"], "extensions/blackboard/core")
         self.assertIs(blackboard["frozen"], False)
-        self.assertEqual(blackboard["tested_hosts"], ["codync-host 2.64.3"])
+        self.assertEqual(blackboard["tested_hosts"], ["codync-host 2.66.1"])
         self.assertIsInstance(blackboard["verify"], list)
         self.assertTrue(blackboard["verify"])
 
@@ -100,7 +105,7 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(bpc_manage["layer"], "L2 instruction compiler")
         self.assertEqual(bpc_manage["entry"], "extensions/bpc.manage/scripts")
         self.assertIs(bpc_manage["frozen"], False)
-        self.assertEqual(bpc_manage["tested_hosts"], ["codync-host 2.64.3"])
+        self.assertEqual(bpc_manage["tested_hosts"], ["codync-host 2.66.1"])
         self.assertIsInstance(bpc_manage["verify"], list)
         self.assertTrue(bpc_manage["verify"])
 
@@ -110,7 +115,7 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(wt_manage["layer"], "L3 workspace lifecycle")
         self.assertEqual(wt_manage["entry"], "extensions/wt.manage")
         self.assertIs(wt_manage["frozen"], False)
-        self.assertEqual(wt_manage["tested_hosts"], ["codync-host 2.64.3"])
+        self.assertEqual(wt_manage["tested_hosts"], ["codync-host 2.66.1"])
         self.assertIsInstance(wt_manage["verify"], list)
         self.assertTrue(wt_manage["verify"])
         for module in data["modules"]:
@@ -123,7 +128,7 @@ class SchemaTests(unittest.TestCase):
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
         root = data["root"]
-        self.assertEqual(root["version"], "0.6.6")
+        self.assertEqual(root["version"], "0.7.0")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertTrue((ROOT / root["entry"]).is_file())
@@ -138,24 +143,34 @@ class SchemaTests(unittest.TestCase):
         self.assertIsInstance(data["tested"], list)
         self.assertTrue(data["tested"])
         entry = next(
-            (item for item in data["tested"] if item.get("version") == "2.64.3"),
+            (item for item in data["tested"] if item.get("version") == "2.66.1"),
             None,
         )
         self.assertIsNotNone(entry)
         self.assertEqual(entry["status"], "tested")
-        self.assertEqual(entry["verified_at"], "2026-12-18")
-        self.assertIn("Linux + systemd --user", entry["notes"])
-        self.assertIn("isolated test group", entry["notes"])
-        self.assertIn("Claude Code backend", entry["notes"])
+        self.assertEqual(entry["verified_at"], "2026-12-30")
+        self.assertIn("isolated-group", entry["notes"])
+        self.assertIn("send_message", entry["notes"])
+        historical = next(
+            (item for item in data["tested"] if item.get("version") == "2.64.3"),
+            None,
+        )
+        self.assertIsNotNone(historical)
+        self.assertEqual(historical["status"], "historical")
         self.assertIn("Linux + systemd --user", data["supported_runtime"])
         self.assertIn("Python 3", data["supported_runtime"])
         self.assertIn("does not enforce", data["installer_behavior"])
-        self.assertIn("preflight", data["installer_behavior"])
-        self.assertIn("No submodules are required", data["installer_behavior"])
+        self.assertIn("skipped by default", data["installer_behavior"])
+        self.assertIn("--enable-retired-outreach", data["installer_behavior"])
+        self.assertIn("no submodules are required", data["installer_behavior"])
         self.assertIsInstance(data["modules"], dict)
         outreach = data["modules"]["outreach"]
         self.assertEqual(outreach["version"], "1.0.0")
         self.assertEqual(outreach["path"], "extensions/outreach")
+        self.assertEqual(outreach["status"], "retired")
+        self.assertIs(outreach["retired"], True)
+        self.assertEqual(outreach["retired_at"], "2026-12-30")
+        self.assertIn("send_message", outreach["replacement"])
         self.assertNotIn("pinned_tag", outreach)
         self.assertNotIn("pinned_commit", outreach)
         self.assertIsInstance(outreach["requirements"], list)
@@ -186,7 +201,7 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("worktrees.json", " ".join(wt_manage["requirements"]))
         self.assertIn(".am/project.json", " ".join(wt_manage["requirements"]))
         root = data["root"]
-        self.assertEqual(root["version"], "0.6.6")
+        self.assertEqual(root["version"], "0.7.0")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertIsInstance(root["requirements"], list)
@@ -196,7 +211,12 @@ class SchemaTests(unittest.TestCase):
         registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
         compat = json.loads(COMPAT.read_text(encoding="utf-8"))
         tested_versions = [item["version"] for item in compat["tested"]]
-        expected_hosts = ["codync-host %s" % v for v in tested_versions]
+        active_hosts = [
+            "codync-host %s" % item["version"]
+            for item in compat["tested"]
+            if item.get("status") == "tested"
+        ]
+        self.assertTrue(active_hosts)
         self.assertEqual(
             set(compat["modules"]), {item["id"] for item in registry["modules"]}
         )
@@ -206,7 +226,11 @@ class SchemaTests(unittest.TestCase):
                 compat["modules"][module_id]["version"], module["version"]
             )
             self.assertEqual(compat["modules"][module_id]["path"], module["path"])
-            self.assertEqual(module["tested_hosts"], expected_hosts)
+            if module_id == "outreach":
+                self.assertEqual(module["tested_hosts"], ["codync-host 2.64.3"])
+                self.assertEqual(compat["modules"][module_id]["status"], "retired")
+            else:
+                self.assertEqual(module["tested_hosts"], active_hosts)
         self.assertEqual(compat["root"]["version"], registry["root"]["version"])
         self.assertEqual(compat["root"]["entry"], registry["root"]["entry"])
         self.assertEqual(compat["root"]["module"], registry["root"]["module"])
@@ -534,30 +558,132 @@ class InstallerTests(unittest.TestCase):
         self.cody_home = self.fake_home / ".codync"
         self.cody_home.mkdir()
 
+    def make_repo_copy(self, name="repo-copy", with_installer=True):
+        temp_root = self.base / name
+        (temp_root / "ops").mkdir(parents=True)
+        (temp_root / "core").mkdir(parents=True)
+        for relative in (
+            "install-codync-diy.sh",
+            "compatibility.json",
+            "registry.json",
+            "ops/register-claude-mcp.py",
+            "core/__init__.py",
+            "core/storage.py",
+        ):
+            shutil.copy2(ROOT / relative, temp_root / relative)
+        if with_installer:
+            fake_install = (
+                temp_root
+                / "extensions"
+                / "outreach"
+                / "ops"
+                / "install-codync-outreach-mcp.sh"
+            )
+            fake_install.parent.mkdir(parents=True)
+            fake_install.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        return temp_root
+
+    def run_repo_installer(self, root, args, extra_env=None):
+        env = os.environ.copy()
+        env["HOME"] = str(self.fake_home)
+        env["USERPROFILE"] = str(self.fake_home)
+        env["CODYNC_HOME"] = str(self.cody_home)
+        env["CODYNC_PORT"] = "19222"
+        env["PYTHON"] = sys.executable
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [BASH, "install-codync-diy.sh"] + args,
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
     def test_bash_syntax_and_help(self):
         syntax = subprocess.run(
-            ["bash", "-n", str(INSTALLER)],
+            [BASH, "-n", "install-codync-diy.sh"],
+            cwd=str(ROOT),
             capture_output=True,
             text=True,
             encoding="utf-8",
         )
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
         help_result = subprocess.run(
-            ["bash", str(INSTALLER), "--help"],
+            [BASH, "install-codync-diy.sh", "--help"],
+            cwd=str(ROOT),
             capture_output=True,
             text=True,
             encoding="utf-8",
         )
         self.assertEqual(help_result.returncode, 0, help_result.stderr)
         for token in (
+            "--enable-retired-outreach",
             "--allow-downgrade",
             "--claude-project",
             "--skip-outreach",
+            "Deprecated",
+            "Requires --enable-retired-outreach",
             "--help",
         ):
             self.assertIn(token, help_result.stdout)
 
-    def test_skip_outreach_discovers_workspaces_and_explicit(self):
+    def test_default_skips_outreach_and_never_touches_claude_json(self):
+        explicit = self.base / "explicit" / "project"
+        workspace = self.cody_home / "bots" / "a" / "workspace"
+        explicit.mkdir(parents=True)
+        workspace.mkdir(parents=True)
+        temp_root = self.make_repo_copy(with_installer=False)
+        result = self.run_repo_installer(
+            temp_root,
+            ["--claude-project", str(explicit) + "/"],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("compatibility matrix", result.stdout)
+        self.assertIn("codync-host 2.66.1", result.stdout)
+        self.assertIn("Skipping retired outreach extension installer", result.stdout)
+        self.assertIn("outreach: retired/archived 2026-12-30", result.stdout)
+        self.assertIn("send_message + rounds + publish_artifact", result.stdout)
+        self.assertIn("Done.", result.stdout)
+        self.assertFalse((self.fake_home / ".claude.json").exists())
+        self.assertNotIn("Registering codync_outreach", result.stdout)
+
+    def test_skip_outreach_deprecated_noop(self):
+        result = self.run_repo_installer(ROOT, ["--skip-outreach"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--skip-outreach is deprecated and now a no-op", result.stderr)
+        self.assertIn("Skipping retired outreach extension installer", result.stdout)
+        self.assertFalse((self.fake_home / ".claude.json").exists())
+
+    def test_allow_downgrade_without_enable_rejected(self):
+        result = self.run_repo_installer(ROOT, ["--allow-downgrade"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--allow-downgrade requires --enable-retired-outreach", result.stderr)
+        self.assertFalse((self.fake_home / ".claude.json").exists())
+
+    def test_skip_and_enable_conflict(self):
+        result = self.run_repo_installer(
+            ROOT, ["--skip-outreach", "--enable-retired-outreach"]
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--skip-outreach conflicts with --enable-retired-outreach", result.stderr)
+        self.assertFalse((self.fake_home / ".claude.json").exists())
+
+    def test_enable_restores_legacy_install_and_registration(self):
+        temp_root = self.make_repo_copy(name="repo-legacy")
+        fake_install = (
+            temp_root
+            / "extensions"
+            / "outreach"
+            / "ops"
+            / "install-codync-outreach-mcp.sh"
+        )
+        fake_install.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "INSTALLER_ARGS:%s\\n" "$*"\n',
+            encoding="utf-8",
+        )
         bot_a = self.cody_home / "bots" / "a" / "workspace"
         bot_b = self.cody_home / "bots" / "b" / "workspace"
         not_workspace = self.cody_home / "bots" / "c" / "workspace"
@@ -567,15 +693,20 @@ class InstallerTests(unittest.TestCase):
         not_workspace.parent.mkdir(parents=True)
         not_workspace.write_text("not a directory", encoding="utf-8")
 
-        result = run_installer(
-            self.fake_home,
-            self.cody_home,
-            ["--skip-outreach", "--claude-project", str(explicit) + "/"],
+        result = self.run_repo_installer(
+            temp_root,
+            [
+                "--enable-retired-outreach",
+                "--allow-downgrade",
+                "--claude-project",
+                str(explicit) + "/",
+            ],
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("compatibility matrix", result.stdout)
-        self.assertIn("Skipping outreach extension installer", result.stdout)
+        self.assertIn("Installing retired outreach extension", result.stdout)
+        self.assertIn("Registering codync_outreach in Claude Code", result.stdout)
         self.assertIn("Summary", result.stdout)
+        self.assertIn("INSTALLER_ARGS:--allow-downgrade", result.stdout)
 
         config_path = self.fake_home / ".claude.json"
         data = json.loads(config_path.read_text(encoding="utf-8"))
@@ -594,70 +725,32 @@ class InstallerTests(unittest.TestCase):
             entry = data["projects"][key]["mcpServers"]["codync_outreach"]
             self.assertEqual(entry["type"], "stdio")
             self.assertEqual(entry["command"], sys.executable)
-            self.assertEqual(entry["args"], [server])
+            self.assertEqual(len(entry["args"]), 1)
+            self.assertEqual(os.path.normpath(entry["args"][0]), os.path.normpath(server))
             self.assertEqual(entry["env"], {})
 
-        # A rerun remains a no-op.
-        rerun = run_installer(
-            self.fake_home,
-            self.cody_home,
-            ["--skip-outreach", "--claude-project", str(explicit) + "/"],
-        )
-        self.assertEqual(rerun.returncode, 0, rerun.stderr)
-        self.assertIn("unchanged", rerun.stdout)
-
-    def test_skip_outreach_no_projects_warns_and_succeeds(self):
-        result = run_installer(
-            self.fake_home, self.cody_home, ["--skip-outreach"]
+    def test_enable_no_projects_warns_and_succeeds(self):
+        temp_root = self.make_repo_copy(name="repo-noproj")
+        result = self.run_repo_installer(
+            temp_root, ["--enable-retired-outreach"]
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("warning: no Claude Code project directories", result.stderr)
+        self.assertIn("hint: pass --claude-project DIR", result.stderr)
         self.assertFalse((self.fake_home / ".claude.json").exists())
 
-    def test_missing_outreach_installer_fails_without_skip(self):
-        # Simulate a checkout missing extensions/outreach in a temporary
-        # copy; never invoke the real outreach installer.
-        temp_root = self.base / "repo-copy"
-        (temp_root / "ops").mkdir(parents=True)
-        (temp_root / "core").mkdir(parents=True)
-        for relative in (
-            "install-codync-diy.sh",
-            "compatibility.json",
-            "registry.json",
-            "ops/register-claude-mcp.py",
-            "core/__init__.py",
-            "core/storage.py",
-        ):
-            shutil.copy2(ROOT / relative, temp_root / relative)
-        env = os.environ.copy()
-        env["HOME"] = str(self.fake_home)
-        env["CODYNC_HOME"] = str(self.cody_home)
-        env["PYTHON"] = sys.executable
-        missing = subprocess.run(
-            ["bash", str(temp_root / "install-codync-diy.sh")],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
+    def test_enable_missing_outreach_installer_fails(self):
+        temp_root = self.make_repo_copy(name="repo-missing", with_installer=False)
+        missing = self.run_repo_installer(
+            temp_root, ["--enable-retired-outreach"]
         )
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("missing outreach extension installer", missing.stderr)
         self.assertIn("git checkout -- extensions/outreach", missing.stderr)
         self.assertNotIn("git submodule", missing.stderr)
 
-    def test_allow_downgrade_forwarded_and_failure_propagates(self):
-        temp_root = self.base / "repo-fake-outreach"
-        (temp_root / "ops").mkdir(parents=True)
-        (temp_root / "core").mkdir(parents=True)
-        for relative in (
-            "install-codync-diy.sh",
-            "compatibility.json",
-            "registry.json",
-            "ops/register-claude-mcp.py",
-            "core/__init__.py",
-            "core/storage.py",
-        ):
-            shutil.copy2(ROOT / relative, temp_root / relative)
+    def test_enable_installer_failure_propagates(self):
+        temp_root = self.make_repo_copy(name="repo-fail")
         fake_install = (
             temp_root
             / "extensions"
@@ -665,47 +758,9 @@ class InstallerTests(unittest.TestCase):
             / "ops"
             / "install-codync-outreach-mcp.sh"
         )
-        fake_install.parent.mkdir(parents=True)
-        log_file = self.base / "installer-args.txt"
-        fake_install.write_text(
-            "#!/usr/bin/env bash\n"
-            'printf "%s\\n" "$@" > "%s"\n' % ("%s", log_file.as_posix()),
-            encoding="utf-8",
-        )
-        bot = self.cody_home / "bots" / "a" / "workspace"
-        bot.mkdir(parents=True)
-
-        env = os.environ.copy()
-        env["HOME"] = str(self.fake_home)
-        env["CODYNC_HOME"] = str(self.cody_home)
-        env["CODYNC_PORT"] = "19222"
-        env["PYTHON"] = sys.executable
-
-        ok = subprocess.run(
-            [
-                "bash",
-                str(temp_root / "install-codync-diy.sh"),
-                "--allow-downgrade",
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-        )
-        self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertEqual(
-            log_file.read_text(encoding="utf-8").splitlines(), ["--allow-downgrade"]
-        )
-        self.assertTrue((self.fake_home / ".claude.json").exists())
-
-        # Failure from the outreach installer propagates as nonzero.
         fake_install.write_text("#!/usr/bin/env bash\nexit 7\n", encoding="utf-8")
-        failed = subprocess.run(
-            ["bash", str(temp_root / "install-codync-diy.sh")],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
+        failed = self.run_repo_installer(
+            temp_root, ["--enable-retired-outreach"]
         )
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("outreach extension installer failed", failed.stderr)
@@ -906,7 +961,10 @@ class RootCliTests(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         if direct:
-            cmd = [str(ROOT_CLI)] + args
+            if os.name == "nt":
+                cmd = [sys.executable, str(ROOT_CLI)] + args
+            else:
+                cmd = [str(ROOT_CLI)] + args
         else:
             cmd = [sys.executable, str(ROOT_SCRIPT)] + args
         return subprocess.run(
@@ -951,7 +1009,7 @@ class RootCliTests(unittest.TestCase):
     def test_cli_help_version_and_usage_exit_code(self):
         version = self.run_cli(["--version"], direct=True)
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.6")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.7.0")
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
         for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc", "collab", "intake", "wt"):
@@ -980,18 +1038,9 @@ class RootCliTests(unittest.TestCase):
         proc = self.run_cli(self.sync_args())
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        data = json.loads(policy_path.read_text(encoding="utf-8"))
-        self.assertEqual(data["defaults"]["briefing_mode"], "cooldown")
-        self.assertEqual(data["defaults"]["allow_cross_group_reach"], True)
-        self.assertEqual(data["defaults"]["brief_quota_without_boss"], 5)
-        self.assertEqual(data["defaults"]["strict_workorder"], True)
-        self.assertEqual(data["defaults"]["custom_default"], "keep-me")
-        self.assertEqual(data["groups"], old_policy["groups"])
-        self.assertEqual(data["custom_top"], {"unchanged": True})
-        backups = list(policy_path.parent.glob("group_policy.json.bak.*"))
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_bytes(), old_bytes)
-        self.assertIn(f"backup={backups[0].name}", proc.stdout)
+        self.assertIn("[skipped] outreach (retired)", proc.stdout)
+        self.assertEqual(policy_path.read_bytes(), old_bytes)
+        self.assertEqual(list(policy_path.parent.glob("group_policy.json.bak.*")), [])
 
         bindings = json.loads(
             (self.home / "blackboard" / "team_bindings.json").read_text(encoding="utf-8")
@@ -1025,9 +1074,8 @@ class RootCliTests(unittest.TestCase):
         state = json.loads(state_path.read_text(encoding="utf-8"))
         self.assertEqual(state["schema"], "codync-diy/projections/v1")
         self.assertEqual(state["profile_sha256"], sha256_file(self.profile_path))
-        self.assertEqual(state["outreach"]["previous_file_sha256"], hashlib.sha256(old_bytes).hexdigest())
-        self.assertEqual(state["outreach"]["file_sha256"], sha256_file(policy_path))
-        self.assertEqual(state["outreach"]["backup"], backups[0].name)
+        self.assertEqual(state["outreach"], {"retired": True})
+        self.assertEqual(policy_path.read_bytes(), old_bytes)
         self.assertEqual(
             state["blackboard"]["file_sha256"],
             sha256_file(self.home / "blackboard" / "team_bindings.json"),
@@ -1045,9 +1093,9 @@ class RootCliTests(unittest.TestCase):
         rerun = self.run_cli(self.sync_args())
         self.assertEqual(rerun.returncode, 0, rerun.stderr)
         self.assertIn("changed=no", rerun.stdout)
-        self.assertEqual(
-            len(list(policy_path.parent.glob("group_policy.json.bak.*"))), 1
-        )
+        self.assertIn("[skipped] outreach (retired)", rerun.stdout)
+        self.assertEqual(policy_path.read_bytes(), old_bytes)
+        self.assertEqual(list(policy_path.parent.glob("group_policy.json.bak.*")), [])
 
     def test_sync_dry_run_writes_nothing_and_apply_uses_public_update_bot(self):
         proc = self.run_cli(self.sync_args("--dry-run"))
@@ -1094,25 +1142,22 @@ class RootCliTests(unittest.TestCase):
         ok = self.run_cli(self.check_args(), extra_env={"CODYNC_PORT": str(mock.port)})
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         self.assertIn("codync-diy check: ok", ok.stdout)
-        self.assertIn("[ok] profile:", ok.stdout)
-        self.assertIn("[ok] outreach-hash:", ok.stdout)
+        self.assertIn("[skipped] outreach (retired)", ok.stdout)
+        self.assertNotIn("outreach-hash", ok.stdout)
+        self.assertNotIn("outreach-preflight", ok.stdout)
         self.assertIn("[ok] blackboard-hash:", ok.stdout)
         self.assertIn("[ok] bpc.manage:example-worker.json:", ok.stdout)
         self.assertIn("[ok] check-live:example-worker.json:", ok.stdout)
-        self.assertIn("[ok] outreach-preflight:", ok.stdout)
         self.assert_no_leak(ok.stdout + ok.stderr)
 
         policy_path = self.home / "outreach" / "group_policy.json"
-        good_policy = policy_path.read_bytes()
-        data = json.loads(good_policy.decode("utf-8"))
-        data["defaults"]["strict_workorder"] = False
-        policy_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        drift = self.run_cli(self.check_args(), extra_env={"CODYNC_PORT": str(mock.port)})
-        self.assertEqual(drift.returncode, 1, drift.stdout + drift.stderr)
-        self.assertIn("[FAIL] outreach-hash:", drift.stdout)
-        self.assertIn("codync-diy check: failed", drift.stdout)
-        self.assert_no_leak(drift.stdout + drift.stderr)
-        policy_path.write_bytes(good_policy)
+        policy_path.parent.mkdir(parents=True, exist_ok=True)
+        policy_path.write_text('{"version": 1}\n', encoding="utf-8")
+        ignored = self.run_cli(
+            self.check_args(), extra_env={"CODYNC_PORT": str(mock.port)}
+        )
+        self.assertEqual(ignored.returncode, 0, ignored.stdout + ignored.stderr)
+        self.assertIn("[skipped] outreach (retired)", ignored.stdout)
 
         installed = self.cwd / "bpc.manage" / "on_demand" / "deep-review.md"
         os.chmod(installed, 0o644)
@@ -1126,14 +1171,6 @@ class RootCliTests(unittest.TestCase):
         installed.write_bytes((self.diy / 'on_demand' / 'deep-review.md').read_bytes())
         os.chmod(installed, 0o444)
 
-        fail_mock = MockHostServer(self.db_path, fail_preflight=True)
-        self.addCleanup(fail_mock.close)
-        preflight_fail = self.run_cli(
-            self.check_args(),
-            extra_env={"CODYNC_PORT": str(fail_mock.port)},
-        )
-        self.assertEqual(preflight_fail.returncode, 1)
-        self.assertIn("[FAIL] outreach-preflight:", preflight_fail.stdout)
 
     def test_sync_supports_declared_non_active_company_under_organization(self):
         manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -1186,6 +1223,7 @@ class RootCliTests(unittest.TestCase):
             script = bin_dir / "systemctl"
             script.write_text(
                 "#!/bin/sh" + chr(10)
+                + 'if [ "$3" = "codync-outreach-deliver.timer" ]; then echo inactive; exit 3; fi' + chr(10)
                 + 'if [ "$2" = "is-active" ]; then echo active; exit 0; fi' + chr(10)
                 + "exit 1" + chr(10),
                 encoding="utf-8",
@@ -1194,11 +1232,28 @@ class RootCliTests(unittest.TestCase):
             extra["PATH"] = str(bin_dir) + os.pathsep + self.env.get("PATH", "")
         return extra
 
+    def _write_intake_latest(self, payload=None):
+        inbox = self.home / "shared" / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        doc = (
+            payload
+            if payload is not None
+            else {
+                "version": 1,
+                "updated_at": "2026-12-24T00:00:00Z",
+                "archives": [],
+            }
+        )
+        path = inbox / "LATEST.json"
+        path.write_text(json.dumps(doc, indent=2) + chr(10), encoding="utf-8")
+        return path
+
     def test_doctor_ok_and_untracked_vs_drift(self):
         mock = MockHostServer(self.db_path)
         self.addCleanup(mock.close)
         extra = {"CODYNC_PORT": str(mock.port)}
         extra.update(self._fake_systemctl_env())
+        self._write_intake_latest()
         sync = self.run_cli(self.sync_args(), extra_env=extra)
         self.assertEqual(sync.returncode, 0, sync.stderr)
 
@@ -1223,15 +1278,22 @@ class RootCliTests(unittest.TestCase):
             "db-schema",
             "profile",
             "profile-hash",
-            "outreach-hash",
             "blackboard-hash",
             "manifest-hash:example-worker.json",
             "bpc.manage:example-worker.json",
             "on_demand:example-worker.json",
             "compiled-hash:example-worker.json",
-            "timer",
+            "intake-timer",
+            "intake-latest",
         ):
             self.assertIn(f"[ok] {name}:", ok.stdout)
+        self.assertIn("[retired/skipped] timer: codync-outreach-deliver.timer retired", ok.stdout)
+        if os.name == "posix":
+            self.assertIn(
+                "[retired/skipped] timer: codync-outreach-deliver.timer retired (state=inactive)",
+                ok.stdout,
+            )
+        self.assertNotIn("outreach-hash", ok.stdout)
         self.assert_no_leak(ok.stdout + ok.stderr)
 
         # A new manifest that has never been synced is untracked, not drift.
@@ -1286,6 +1348,120 @@ class RootCliTests(unittest.TestCase):
         self.assertIn("codync-diy doctor: failed", drift.stdout)
         self.manifest_path.write_bytes(original)
 
+    def test_doctor_checks_intake_timer_and_latest(self):
+        mock = MockHostServer(self.db_path)
+        self.addCleanup(mock.close)
+        extra = {"CODYNC_PORT": str(mock.port)}
+        extra.update(self._fake_systemctl_env())
+        sync = self.run_cli(self.sync_args(), extra_env=extra)
+        self.assertEqual(sync.returncode, 0, sync.stderr)
+        doctor_args = [
+            "doctor",
+            "--codync-home",
+            str(self.home),
+            "--profile",
+            str(self.profile_path),
+            "--manifests-dir",
+            str(self.manifests),
+            "--local-root",
+            str(self.diy),
+        ]
+        missing = self.run_cli(doctor_args, extra_env=extra)
+        self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+        self.assertIn("[FAIL] intake-latest:", missing.stdout)
+        self.assertIn("shared/inbox/LATEST.json not found", missing.stdout)
+
+        latest_path = self._write_intake_latest()
+        ok = self.run_cli(doctor_args, extra_env=extra)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("[ok] intake-timer:", ok.stdout)
+        if os.name == "posix":
+            self.assertIn("[ok] intake-timer: codync-diy-intake.timer is active", ok.stdout)
+        self.assertIn("[ok] intake-latest: shared/inbox/LATEST.json readable archives=0", ok.stdout)
+
+        latest_path.write_text('{"version": 999}' + chr(10), encoding="utf-8")
+        bad_schema = self.run_cli(doctor_args, extra_env=extra)
+        self.assertEqual(bad_schema.returncode, 1, bad_schema.stdout + bad_schema.stderr)
+        self.assertIn("[FAIL] intake-latest:", bad_schema.stdout)
+
+        if os.name != "posix":
+            return
+        self._write_intake_latest()
+        bin_dir = self.base / "fakebin-inactive-intake"
+        bin_dir.mkdir(exist_ok=True)
+        script = bin_dir / "systemctl"
+        script.write_text(
+            "#!/bin/sh" + chr(10)
+            + 'if [ "$3" = "codync-diy-intake.timer" ]; then echo inactive; exit 3; fi' + chr(10)
+            + 'if [ "$3" = "codync-outreach-deliver.timer" ]; then echo inactive; exit 3; fi' + chr(10)
+            + 'if [ "$2" = "is-active" ]; then echo active; exit 0; fi' + chr(10)
+            + "exit 1" + chr(10),
+            encoding="utf-8",
+        )
+        os.chmod(script, 0o755)
+        inactive_env = dict(extra)
+        inactive_env["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+        inactive = self.run_cli(doctor_args, extra_env=inactive_env)
+        self.assertEqual(inactive.returncode, 1, inactive.stdout + inactive.stderr)
+        self.assertIn("[FAIL] intake-timer:", inactive.stdout)
+        self.assertIn("codync-diy-intake.timer state=inactive", inactive.stdout)
+
+    def test_retired_timer_and_host_connectivity_checks_unit(self):
+        from unittest import mock
+        from core import projection
+        from core import host as core_host
+
+        class FakeProc:
+            def __init__(self, rc, out):
+                self.returncode = rc
+                self.stdout = out
+                self.stderr = ""
+
+        with mock.patch.object(
+            projection.shutil, "which", return_value="/bin/systemctl"
+        ), mock.patch.object(
+            projection.subprocess, "run", return_value=FakeProc(3, "inactive")
+        ):
+            code, detail = projection._retired_timer_check()
+            self.assertEqual(code, 0)
+            self.assertIn("retired (state=inactive)", detail)
+        with mock.patch.object(
+            projection.shutil, "which", return_value="/bin/systemctl"
+        ), mock.patch.object(
+            projection.subprocess, "run", return_value=FakeProc(0, "active")
+        ):
+            code, detail = projection._retired_timer_check()
+            self.assertEqual(code, 1)
+            self.assertIn("unexpectedly active", detail)
+        with mock.patch.object(
+            projection.shutil, "which", return_value="/bin/systemctl"
+        ), mock.patch.object(
+            projection.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired("systemctl", 1),
+        ):
+            code, detail = projection._retired_timer_check()
+            self.assertEqual(code, 2)
+            self.assertIn("cannot query retired timer", detail)
+
+        with mock.patch.object(
+            projection._host, "load_token", return_value="token"
+        ), mock.patch.object(
+            projection._host, "get_port", return_value=19222
+        ), mock.patch.object(
+            projection.socket, "create_connection", side_effect=OSError("refused")
+        ) as connect:
+            code, detail = projection._host_connectivity_check(self.home)
+            self.assertEqual(code, 1)
+            self.assertIn("unreachable", detail)
+            connect.assert_called_once_with(("127.0.0.1", 19222), timeout=projection.HOST_CONNECTIVITY_TIMEOUT)
+        with mock.patch.object(
+            projection._host, "load_token", side_effect=core_host.HostError("bad token")
+        ):
+            code, detail = projection._host_connectivity_check(self.home)
+            self.assertEqual(code, 1)
+            self.assertIn("host token unreadable", detail)
+
     def test_lifecycle_init_status_run_gc_and_rollback(self):
         new_home = self.base / "init-home"
         init = self.run_cli(["init", "--codync-home", str(new_home)])
@@ -1294,6 +1470,7 @@ class RootCliTests(unittest.TestCase):
         profile = new_home / "diy" / "team_profile.json"
         self.assertTrue(profile.is_file())
         self.assertTrue((new_home / "diy" / "manifests").is_dir())
+        self.assertFalse((new_home / "outreach").exists())
         self.assertEqual(
             profile.read_bytes(),
             (ROOT / "schemas" / "examples" / "team_profile.example.json").read_bytes(),
@@ -1318,7 +1495,7 @@ class RootCliTests(unittest.TestCase):
         status = self.run_cli(["status", "--codync-home", str(self.home)])
         self.assertEqual(status.returncode, 0, status.stderr)
         self.assertIn("profile_sha256=", status.stdout)
-        self.assertIn("outreach=", status.stdout)
+        self.assertIn("outreach=retired", status.stdout)
         self.assertIn("blackboard=", status.stdout)
         self.assertIn("manifests=1", status.stdout)
 
@@ -1436,14 +1613,8 @@ class RootCliTests(unittest.TestCase):
 
         policy_path = self.home / "outreach" / "group_policy.json"
         policy_path.parent.mkdir(parents=True)
-        policy_path.write_text(
-            json.dumps(
-                {"version": 1, "defaults": {"strict_workorder": False}, "groups": {}},
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        old_policy = b'{"version": 1, "defaults": {"strict_workorder": false}}\n'
+        policy_path.write_bytes(old_policy)
         blackboard_path = self.home / "blackboard" / "team_bindings.json"
         state_path = self.home / "diy" / "projections.json"
         writes = []
@@ -1461,9 +1632,12 @@ class RootCliTests(unittest.TestCase):
             with redirect_stdout(out), redirect_stderr(err):
                 rc = cli.main(self.sync_args())
         self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
-        self.assertEqual(writes, [policy_path, blackboard_path, state_path])
+        self.assertEqual(writes, [blackboard_path, state_path])
+        self.assertEqual(policy_path.read_bytes(), old_policy)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["outreach"], {"retired": True})
 
-    def test_sync_failure_after_outreach_write_then_rerun_recovers(self):
+    def test_sync_failure_after_blackboard_write_then_rerun_recovers(self):
         import io
         from contextlib import redirect_stderr, redirect_stdout
         from unittest import mock
@@ -1472,23 +1646,15 @@ class RootCliTests(unittest.TestCase):
 
         policy_path = self.home / "outreach" / "group_policy.json"
         policy_path.parent.mkdir(parents=True)
-        old_policy = (
-            json.dumps(
-                {"version": 1, "defaults": {"strict_workorder": False}, "groups": {}},
-                indent=2,
-            )
-            + "\n"
-        ).encode("utf-8")
+        old_policy = b'{"version": 1, "defaults": {"strict_workorder": false}}\n'
         policy_path.write_bytes(old_policy)
         first = self.run_cli(self.sync_args())
         self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("[skipped] outreach (retired)", first.stdout)
         state_path = self.home / "diy" / "projections.json"
         blackboard_path = self.home / "blackboard" / "team_bindings.json"
         state_path.unlink()
         blackboard_path.unlink()
-        policy_path.write_bytes(old_policy)
-        for backup in policy_path.parent.glob("group_policy.json.bak.*"):
-            backup.unlink()
 
         real_write = projection.atomic_write_bytes
         written = []
@@ -1505,36 +1671,30 @@ class RootCliTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     cli.main(self.sync_args())
-        self.assertIn(policy_path, written)
-        self.assertIn(blackboard_path, written)
+        self.assertEqual(written, [blackboard_path])
         self.assertFalse(state_path.exists())
-        backups = list(policy_path.parent.glob("group_policy.json.bak.*"))
-        self.assertEqual(len(backups), 1)
+        self.assertEqual(policy_path.read_bytes(), old_policy)
+        self.assertEqual(list(policy_path.parent.glob("group_policy.json.bak.*")), [])
 
         rerun = self.run_cli(self.sync_args())
         self.assertEqual(rerun.returncode, 0, rerun.stderr)
         self.assertIn("changed=no", rerun.stdout)
+        self.assertIn("[skipped] outreach (retired)", rerun.stdout)
         state = json.loads(state_path.read_text(encoding="utf-8"))
-        self.assertEqual(state["outreach"]["file_sha256"], sha256_file(policy_path))
-        self.assertIsNone(state["outreach"]["backup"])
+        self.assertEqual(state["outreach"], {"retired": True})
         self.assertEqual(
             state["blackboard"]["file_sha256"], sha256_file(blackboard_path)
         )
-        self.assertEqual(
-            len(list(policy_path.parent.glob("group_policy.json.bak.*"))), 1
-        )
-        again = self.run_cli(self.sync_args())
-        self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertIn("changed=no", again.stdout)
-        self.assertEqual(
-            len(list(policy_path.parent.glob("group_policy.json.bak.*"))), 1
-        )
+        self.assertEqual(policy_path.read_bytes(), old_policy)
+        self.assertEqual(list(policy_path.parent.glob("group_policy.json.bak.*")), [])
+        self.assertEqual(list(policy_path.parent.glob("group_policy.json.bak.*")), [])
 
     def test_blackboard_require_skip_and_v050_state_compatibility(self):
         mock = MockHostServer(self.db_path)
         self.addCleanup(mock.close)
         extra = {"CODYNC_PORT": str(mock.port)}
         extra.update(self._fake_systemctl_env())
+        self._write_intake_latest()
         doctor_args = [
             "doctor",
             "--codync-home",
@@ -2064,7 +2224,7 @@ class SharedCoreTests(unittest.TestCase):
 
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["name"], "codync-diy")
-        self.assertEqual(data["project"]["version"], "0.6.6")
+        self.assertEqual(data["project"]["version"], "0.7.0")
         self.assertEqual(data["project"]["requires-python"], ">=3.12")
         self.assertEqual(data["project"]["dependencies"], [])
         self.assertEqual(
@@ -2079,8 +2239,8 @@ class SharedCoreTests(unittest.TestCase):
         from core import projection
         from tools import cli
 
-        self.assertEqual(projection.VERSION, "0.6.6")
-        self.assertEqual(cli.VERSION, "0.6.6")
+        self.assertEqual(projection.VERSION, "0.7.0")
+        self.assertEqual(cli.VERSION, "0.7.0")
 
 
 class GovernanceModeTests(unittest.TestCase):
@@ -2483,11 +2643,18 @@ class AuditIoTests(unittest.TestCase):
             now = int(time.time() * 1000)
             if schema_mode != "missing_entries":
                 for index, spec in enumerate(entries, 1):
+                    turn = None
                     if len(spec) == 4:
                         seq, bot_id, kind, data = spec
                         created_at = now - 60_000 - index
+                    elif len(spec) == 6:
+                        seq, bot_id, kind, data, created_at, turn = spec
                     else:
                         seq, bot_id, kind, data, created_at = spec
+                    if isinstance(created_at, int) and created_at < 10**12:
+                        created_at = now - 60_000 - index
+                    if turn is None:
+                        turn = seq
                     if data is None:
                         raw_data = None
                     elif isinstance(data, str):
@@ -2497,7 +2664,7 @@ class AuditIoTests(unittest.TestCase):
                     connection.execute(
                         "insert into entries (seq, bot_id, kind, turn, created_at, data) "
                         "values (?, ?, ?, ?, ?, ?)",
-                        (seq, bot_id, kind, seq, str(created_at), raw_data),
+                        (seq, bot_id, kind, turn, str(created_at), raw_data),
                     )
             connection.commit()
         finally:
@@ -2565,7 +2732,7 @@ class AuditIoTests(unittest.TestCase):
             "main_chat_heavy_exec",
             "group_task_truncated_without_artifact",
             "group_bot_msg_over_byte_limit",
-            "unanswered_agent_mentions",
+            "stray_bot_mentions",
         ):
             self.assertIn(f"[ok] {name}:", proc.stdout)
         self.assertIn("admin_messages=0/2 (0.0%)", proc.stdout)
@@ -2578,8 +2745,8 @@ class AuditIoTests(unittest.TestCase):
         self.assertEqual(before_files, after_files)
         self.assertEqual(before_bytes, self.db_path.read_bytes())
 
-        # Prove the audit command loads the extended 25h range exactly once
-        # and gives only the 1h window slice to the five normal metrics.
+        # Spy on the single window load and metric call (no 25h lookback
+        # remains after the unanswered-mention metric was replaced).
         import contextlib
         import io
         import time
@@ -2595,22 +2762,22 @@ class AuditIoTests(unittest.TestCase):
                     self.group_id,
                     "agent",
                     {"author": self.lead_id, "text": "x" * 2000},
-                    int(time.time() * 1000) - 2 * 3600 * 1000,
+                    int(time.time() * 1000) - 30 * 60 * 1000,
                 ),
             ]
         )
         loaded = []
         captured = {}
         real_load = projection._host.load_window_entries
-        real_unanswered = projection._audit_metric_unanswered_agent_mentions
+        real_metric = projection._audit_metric_stray_bot_mentions
 
         def spy_load(db_path, since_ms, until_ms):
             loaded.append((since_ms, until_ms))
             return real_load(db_path, since_ms, until_ms)
 
-        def capture_unanswered(groups, entries, bot_rows, since_ms, until_ms):
-            captured["link_entries"] = entries
-            return real_unanswered(groups, entries, bot_rows, since_ms, until_ms)
+        def capture_metric(groups, entries, bot_rows):
+            captured["entries"] = entries
+            return real_metric(groups, entries, bot_rows)
 
         buffer = io.StringIO()
         with (
@@ -2619,8 +2786,8 @@ class AuditIoTests(unittest.TestCase):
             ),
             mock.patch.object(
                 projection,
-                "_audit_metric_unanswered_agent_mentions",
-                side_effect=capture_unanswered,
+                "_audit_metric_stray_bot_mentions",
+                side_effect=capture_metric,
             ),
             contextlib.redirect_stdout(buffer),
         ):
@@ -2632,11 +2799,9 @@ class AuditIoTests(unittest.TestCase):
             )
         self.assertEqual(code, 0)
         self.assertEqual(len(loaded), 1)
-        self.assertEqual(loaded[0][1] - loaded[0][0], 25 * 3600 * 1000)
-        self.assertIn("[ok] group_bot_msg_over_byte_limit:", buffer.getvalue())
-        self.assertEqual(
-            [entry["seq"] for entry in captured["link_entries"]], [1]
-        )
+        self.assertEqual(loaded[0][1] - loaded[0][0], 1 * 3600 * 1000)
+        self.assertIn("[ok] stray_bot_mentions:", buffer.getvalue())
+        self.assertEqual([entry["seq"] for entry in captured["entries"]], [1])
 
     def test_audit_io_admin_hot_path_warns_each_signal(self):
         cases = [
@@ -3081,935 +3246,178 @@ class AuditIoTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, output)
 
-    def test_audit_io_unanswered_agent_mentions_report_wave(self):
-        import time
-
-        now = int(time.time() * 1000)
-        base = now - 3 * 3600 * 1000
-        entries = [
+    def _stray_extra_bots(self):
+        members = ["bot-ada", "bot-ben", "bot-third"]
+        return [
+            ("bot-ada", 0, {"name": "Ada", "kind": "agent"}),
+            ("bot-ben", 0, {"name": "Ben", "kind": "agent"}),
+            ("bot-third", 0, {"name": "Third", "kind": "agent"}),
             (
-                100,
-                self.group_id,
-                "user",
-                {"text": "go"},
-                base - 1000,
+                "group-stray-0002",
+                0,
+                {"name": "Stray Team", "kind": "group", "members": members},
             ),
             (
-                101,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.lead_id,
-                    "text": "Finished: done @Example Worker",
-                    "final": True,
-                },
-                base,
+                "group-stray-0004",
+                0,
+                {"name": "Other Team", "kind": "group", "members": members},
             ),
             (
-                102,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.worker_id,
-                    "text": "@Example Lens 麻烦改一下 README.md",
-                    "final": True,
-                },
-                base + 1000,
-            ),
-            (
-                103,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.worker_id,
-                    "text": "感谢 @Example Worker，已处理",
-                    "final": True,
-                },
-                base + 2000,
-            ),
-            (
-                104,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.worker_id,
-                    "text": (
-                        "感谢 @Example Lens 负责本次发布；"
-                        "感谢 @Example Lens 邀请；"
-                        "感谢 @Example Lens 申请已通过；"
-                        "感谢 @Example Lens 帮忙；"
-                        "感谢 @Example Lens 尽快处理；"
-                        "感谢 @Example Lens 麻烦你了"
-                    ),
-                    "final": True,
-                },
-                base + 3000,
-            ),
-            (
-                105,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.worker_id,
-                    "text": (
-                        "抄送 @Example Lens，请知悉；"
-                        "感谢 @Example Lens，请查收；"
-                        "Thanks @Example Lens for the update/fix; "
-                        "cc @Example Lens 已处理"
-                    ),
-                    "final": True,
-                },
-                base + 4000,
-            ),
-        ]
-        self.setup_clean(entries)
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[WARN] unanswered_agent_mentions: count=1 seqs=102",
-            proc.stdout,
-        )
-        self.assertIn("warnings=1", proc.stdout)
-        self.assertNotIn("README.md", proc.stdout)
-        self.assertNotIn("Example Lens", proc.stdout)
-
-    def test_audit_io_unanswered_agent_mentions_comma_split_and_cc_word(self):
-        import time
-
-        now = int(time.time() * 1000)
-        base = now - 3 * 3600 * 1000
-
-        def scenario(responded):
-            entries = [
-                (
-                    201,
-                    self.group_id,
-                    "user",
-                    {"text": "go"},
-                    base - 1000,
-                ),
-                (
-                    202,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lead_id,
-                        "text": "Finished: done @Example Admin - Ops",
-                        "final": True,
-                    },
-                    base,
-                ),
-                (
-                    203,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "感谢 @Example Worker，请 @Example Lens 处理发布",
-                        "final": True,
-                    },
-                    base + 1000,
-                ),
-            ]
-            if responded:
-                entries.append(
-                    (
-                        204,
-                        self.group_id,
-                        "agent",
-                        {
-                            "author": self.lens_id,
-                            "text": "收到",
-                            "final": True,
-                        },
-                        base + 5000,
-                    )
-                )
-            return entries
-
-        self.setup_clean(scenario(True))
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
-            proc.stdout,
-        )
-
-        self.setup_clean(scenario(False))
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[WARN] unanswered_agent_mentions: count=1 seqs=203",
-            proc.stdout,
-        )
-
-        self.setup_clean(
-            [
-                (
-                    211,
-                    self.group_id,
-                    "user",
-                    {"text": "go"},
-                    base - 1000,
-                ),
-                (
-                    212,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lead_id,
-                        "text": "Finished: done @Example Admin - Ops",
-                        "final": True,
-                    },
-                    base,
-                ),
-                (
-                    213,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "according to plan @Example Lens 麻烦改一下",
-                        "final": True,
-                    },
-                    base + 1000,
-                ),
-            ]
-        )
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[WARN] unanswered_agent_mentions: count=1 seqs=213",
-            proc.stdout,
-        )
-
-    def test_audit_io_unanswered_agent_mentions_mention_boundary_and_unknown(self):
-        import time
-
-        now = int(time.time() * 1000)
-        base = now - 3 * 3600 * 1000
-        entries = [
-            (
-                221,
-                self.group_id,
-                "user",
-                {"text": "go"},
-                base - 1000,
-            ),
-            (
-                222,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.lead_id,
-                    "text": "Finished: done @Example Admin - Ops",
-                    "final": True,
-                },
-                base,
-            ),
-            (
-                223,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.admin_id,
-                    "text": "foo@Example Lens 麻烦改一下",
-                    "final": True,
-                },
-                base + 1000,
-            ),
-            (
-                224,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.admin_id,
-                    "text": "@Unknown Outsider 麻烦改一下",
-                    "final": True,
-                },
-                base + 2000,
-            ),
-        ]
-        self.setup_clean(entries)
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
-            proc.stdout,
-        )
-
-    def test_audit_io_unanswered_agent_mentions_thread_linked_and_dispatch(self):
-        import time
-
-        now = int(time.time() * 1000)
-        base = now - 3 * 3600 * 1000
-        thread_id = "thread-lane-91001"
-        extra_bots = [
-            (
-                thread_id,
+                "thread-stray-0003",
                 0,
                 {
-                    "name": "Thread Worker",
-                    "kind": "agent",
-                    "threadOf": self.worker_id,
+                    "name": "Stray Thread",
+                    "kind": "group",
+                    "members": members,
+                    "threadOf": "group-stray-0002",
                 },
-            )
-        ]
-        entries = [
-            (
-                301,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.worker_id,
-                    "text": "Started: Task title",
-                    "groupTask": {
-                        "bot": self.worker_id,
-                        "task": "task-1",
-                        "title": "Task title",
-                        "status": "started",
-                    },
-                    "final": True,
-                },
-                base,
             ),
             (
-                302,
-                thread_id,
-                "user",
-                {
-                    "text": (
-                        '<task_brief title="Task title" turn="first">\n'
-                        "do the task"
-                    )
-                },
-                base + 500,
-            ),
-            (
-                303,
-                thread_id,
-                "agent",
-                {
-                    "author": thread_id,
-                    "text": "Task title done",
-                    "final": True,
-                },
-                base + 1000,
-            ),
-            (
-                304,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.worker_id,
-                    "text": "@Example Lead @Example Admin - Ops 任务完成，请知悉",
-                    "final": True,
-                },
-                base + 1500,
-            ),
-            (
-                305,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.admin_id,
-                    "text": "@Example Lens 麻烦改一下 README.md",
-                    "final": True,
-                },
-                base + 2000,
-            ),
-        ]
-        self.setup_clean(entries, extra_bots=extra_bots)
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[WARN] unanswered_agent_mentions: count=1 seqs=305",
-            proc.stdout,
-        )
-
-        self.setup_clean(
-            [
-                (
-                    311,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.worker_id,
-                        "text": "Started: Task title",
-                        "groupTask": {
-                            "bot": self.worker_id,
-                            "task": "task-1",
-                            "title": "Task title",
-                            "status": "started",
-                        },
-                        "final": True,
-                    },
-                    base,
-                ),
-                (
-                    312,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "@Example Lens 麻烦改一下 README.md",
-                        "final": True,
-                    },
-                    base + 1000,
-                ),
-            ]
-        )
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
-            proc.stdout,
-        )
-
-        duplicate_entries = [
-            (
-                321,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.worker_id,
-                    "text": "Started: Task title",
-                    "groupTask": {
-                        "bot": self.worker_id,
-                        "task": "task-1",
-                        "title": "Task title",
-                        "status": "started",
-                    },
-                    "final": True,
-                },
-                base,
-            ),
-            (
-                322,
-                thread_id,
-                "user",
-                {"text": '<task_brief title="Task title">'},
-                base + 200,
-            ),
-            (
-                323,
-                thread_id,
-                "agent",
-                {"author": thread_id, "text": "done", "final": True},
-                base + 400,
-            ),
-            (
-                324,
-                "thread-lane-91002",
-                "user",
-                {"text": '<task_brief title="Task title">'},
-                base + 250,
-            ),
-            (
-                325,
-                "thread-lane-91002",
-                "agent",
-                {"author": "thread-lane-91002", "text": "done", "final": True},
-                base + 450,
-            ),
-            (
-                326,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.worker_id,
-                    "text": "@Example Lead @Example Admin - Ops done",
-                    "final": True,
-                },
-                base + 600,
-            ),
-            (
-                327,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.admin_id,
-                    "text": "@Example Lens 麻烦改一下",
-                    "final": True,
-                },
-                base + 800,
-            ),
-        ]
-        duplicate_extra = extra_bots + [
-            (
-                "thread-lane-91002",
+                "group-pair-0005",
                 0,
                 {
-                    "name": "Thread Worker Two",
-                    "kind": "agent",
-                    "threadOf": self.worker_id,
+                    "name": "Pair",
+                    "kind": "group",
+                    "members": ["bot-ada", "bot-ben"],
                 },
-            )
+            ),
         ]
-        self.setup_clean(duplicate_entries, extra_bots=duplicate_extra)
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
-            proc.stdout,
-        )
 
-    def test_audit_io_unanswered_agent_mentions_report_precedence_and_target_windows(self):
-        import time
-
-        now = int(time.time() * 1000)
-        base = now - 3 * 3600 * 1000
-        self.setup_clean(
-            [
-                (
-                    401,
-                    self.group_id,
-                    "user",
-                    {"text": "go"},
-                    base - 1000,
-                ),
-                (
-                    402,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lead_id,
-                        "text": "Finished: r1 @Example Worker",
-                        "final": True,
-                    },
-                    base,
-                ),
-                (
-                    403,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "Finished: r2 @Example Lens",
-                        "final": True,
-                    },
-                    base + 1000,
-                ),
-            ]
-        )
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
-            proc.stdout,
-        )
-
-        self.setup_clean(
-            [
-                (
-                    411,
-                    self.group_id,
-                    "user",
-                    {"text": "go"},
-                    base - 1000,
-                ),
-                (
-                    412,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lead_id,
-                        "text": "Finished: done @Example Admin - Ops",
-                        "final": True,
-                    },
-                    base,
-                ),
-                (
-                    413,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "@Example Lens 麻烦改一下",
-                        "final": True,
-                    },
-                    base + 1000,
-                ),
-                (
-                    414,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lens_id,
-                        "text": "收到",
-                        "final": True,
-                    },
-                    base + 1000 + 10 * 60 * 1000 + 1000,
-                ),
-            ]
-        )
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[WARN] unanswered_agent_mentions: count=1 seqs=413",
-            proc.stdout,
-        )
-
-        self.setup_clean(
-            [
-                (
-                    421,
-                    self.group_id,
-                    "user",
-                    {"text": "go"},
-                    base - 1000,
-                ),
-                (
-                    422,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lead_id,
-                        "text": "Finished: done @Example Admin - Ops",
-                        "final": True,
-                    },
-                    base,
-                ),
-                (
-                    423,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "@Example Lens 麻烦改一下",
-                        "final": True,
-                    },
-                    base + 11 * 60 * 1000,
-                ),
-            ]
-        )
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
-            proc.stdout,
-        )
-
-        recent_base = now - 60_000
-        self.setup_clean(
-            [
-                (
-                    431,
-                    self.group_id,
-                    "user",
-                    {"text": "go"},
-                    recent_base - 1000,
-                ),
-                (
-                    432,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lead_id,
-                        "text": "Finished: done @Example Admin - Ops",
-                        "final": True,
-                    },
-                    recent_base,
-                ),
-                (
-                    433,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "@Example Lens 麻烦改一下",
-                        "final": True,
-                    },
-                    recent_base + 1000,
-                ),
-            ]
-        )
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
-            proc.stdout,
-        )
-
-    def test_audit_io_unanswered_agent_mentions_reply_wave_membership_and_target_time(self):
-        import time
-
-        now = int(time.time() * 1000)
-        base = now - 3 * 3600 * 1000
-        self.setup_clean(
-            [
-                (
-                    601,
-                    self.group_id,
-                    "user",
-                    {"text": "go"},
-                    base - 1000,
-                ),
-                (
-                    602,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lead_id,
-                        "text": "Finished: done @Example Worker",
-                        "final": True,
-                    },
-                    base,
-                ),
-                (
-                    603,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "@Example Lens 麻烦改一下",
-                        "final": True,
-                    },
-                    base + 1000,
-                ),
-            ]
-        )
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
-            proc.stdout,
-        )
-
-        self.setup_clean(
-            [
-                (
-                    611,
-                    self.group_id,
-                    "user",
-                    {"text": "go"},
-                    base - 1000,
-                ),
-                (
-                    612,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lead_id,
-                        "text": "Finished: done @Example Admin - Ops",
-                        "final": True,
-                    },
-                    base,
-                ),
-                (
-                    613,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lens_id,
-                        "text": "working",
-                        "final": True,
-                    },
-                    base + 6000,
-                ),
-                (
-                    614,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "@Example Lens 麻烦改一下",
-                        "final": True,
-                    },
-                    base + 5000,
-                ),
-            ]
-        )
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[WARN] unanswered_agent_mentions: count=1 seqs=614",
-            proc.stdout,
-        )
-
-        self.setup_clean(
-            [
-                (
-                    615,
-                    self.group_id,
-                    "user",
-                    {"text": "go"},
-                    base - 1000,
-                ),
-                (
-                    616,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.lead_id,
-                        "text": "Finished: done @Example Admin - Ops",
-                        "final": True,
-                    },
-                    base,
-                ),
-                (
-                    617,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "@Example Lead 收到",
-                        "final": True,
-                    },
-                    base + 1000,
-                ),
-            ]
-        )
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
-            proc.stdout,
-        )
-
-        thread_id = "thread-lane-93001"
-        self.setup_clean(
-            [
-                (
-                    621,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.worker_id,
-                        "text": "Started: Task title",
-                        "groupTask": {
-                            "bot": self.worker_id,
-                            "task": "task-1",
-                            "title": "Task title",
-                            "status": "started",
-                        },
-                        "final": True,
-                    },
-                    base,
-                ),
-                (
-                    622,
-                    thread_id,
-                    "user",
-                    {"text": '<task_brief title="Task title">'},
-                    base + 200,
-                ),
-                (
-                    623,
-                    thread_id,
-                    "agent",
-                    {"author": thread_id, "text": "done", "final": True},
-                    base + 400,
-                ),
-                (
-                    624,
-                    self.group_id,
-                    "user",
-                    {"text": "human message"},
-                    base + 600,
-                ),
-                (
-                    625,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.worker_id,
-                        "text": "@Example Admin - Ops done",
-                        "final": True,
-                    },
-                    base + 800,
-                ),
-                (
-                    626,
-                    self.group_id,
-                    "agent",
-                    {
-                        "author": self.admin_id,
-                        "text": "@Example Lens 麻烦改一下",
-                        "final": True,
-                    },
-                    base + 1000,
-                ),
-            ],
-            extra_bots=[
-                (
-                    thread_id,
-                    0,
-                    {
-                        "name": "Thread Worker",
-                        "kind": "agent",
-                        "threadOf": self.worker_id,
-                    },
-                )
-            ],
-        )
-        proc = self.run_audit()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
-            proc.stdout,
-        )
-
-    def test_audit_io_unanswered_agent_mentions_target_thread_lane_activity(self):
-        import time
-
-        now = int(time.time() * 1000)
-        base = now - 3 * 3600 * 1000
-        thread_id = "thread-lens-92001"
-        extra_bots = [
-            (
-                thread_id,
-                0,
-                {
-                    "name": "Thread Lens",
-                    "kind": "agent",
-                    "threadOf": self.lens_id,
+    def test_audit_io_stray_bot_mentions_detected_and_exempted(self):
+        extra = self._stray_extra_bots()
+        entries = [
+            # Normal agent text without any group-member @ mention is ignored.
+            (9, "group-stray-0002", "agent", {"author": "bot-ada", "text": "nomention here"}, 39, 4),
+            # Normal final with an @ mention: stray.
+            (10, "group-stray-0002", "agent", {"author": "bot-ada", "text": "ask @Ben please"}, 40, 5),
+            # Same group/author/turn has a native send_message tool entry.
+            (11, "group-stray-0002", "tool", {
+                "author": "bot-ada",
+                "title": "mcp__chat__send_message",
+                "tool": {"server": "chat", "name": "send_message"},
+                "input": {"to": "bot:bot-ben", "text": "hi"},
+            }, 41, 6),
+            (12, "group-stray-0002", "agent", {"author": "bot-ada", "text": "sent @Ben"}, 42, 6),
+            # Measured 2.66.1 request relay row (separate turn) carries a valid envelope.
+            (13, "group-stray-0002", "tool", {
+                "author": "bot-ada",
+                "title": "mcp__chat__send_message",
+                "tool": {"name": "send_message"},
+                "input": json.dumps({"to": "bot:bot-ben", "text": "req"}),
+            }, 43, 7),
+            (14, "group-stray-0002", "agent", {
+                "author": "bot-ada",
+                "text": "request @Ben",
+                "request": {
+                    "id": "req-1",
+                    "from": "bot-ada",
+                    "to": [{"id": "bot-ben", "state": "answered"}],
+                    "state": "answered",
                 },
-            )
+            }, 44, 8),
+            # Tool on a different turn does not exempt.
+            (15, "group-stray-0002", "tool", {
+                "author": "bot-ada",
+                "tool": {"name": "send_message"},
+            }, 45, 9),
+            (16, "group-stray-0002", "agent", {"author": "bot-ada", "text": "@Ben other turn"}, 46, 10),
+            # Tool from a different author does not exempt.
+            (17, "group-stray-0002", "tool", {
+                "author": "bot-ben",
+                "tool": {"name": "send_message"},
+            }, 47, 11),
+            (18, "group-stray-0002", "agent", {"author": "bot-ada", "text": "@Ben author"}, 48, 11),
+            # Tool in another group does not exempt.
+            (19, "group-stray-0004", "tool", {
+                "author": "bot-ada",
+                "tool": {"name": "send_message"},
+            }, 49, 12),
+            (20, "group-stray-0002", "agent", {"author": "bot-ada", "text": "@Ben other group"}, 50, 12),
+            # (pass) and malformed/arbitrary request envelopes do not escape detection.
+            (21, "group-stray-0002", "agent", {"author": "bot-ada", "text": "(pass)"}, 51, 13),
+            (22, "group-stray-0002", "agent", {"author": "bot-ada", "text": "@Ben arbitrary", "request": {"foo": 1}}, 52, 14),
+            (23, "group-stray-0002", "agent", {"author": "bot-ada", "text": "@Ben bad request", "request": {"id": "", "from": 123, "to": "x"}}, 53, 15),
+            # Thread lane and non-group/too-small lanes are ignored.
+            (24, "thread-stray-0003", "agent", {"author": "bot-ada", "text": "@Ben thread"}, 54, 16),
+            (25, "group-pair-0005", "agent", {"author": "bot-ada", "text": "@Ben pair"}, 55, 17),
         ]
+        self.setup_clean(entries, extra_bots=extra)
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(
+            "[WARN] stray_bot_mentions: count=6 seqs=10,16,18,20,22,23",
+            proc.stdout,
+        )
+        self.assertIn("codync-diy doctor --audit-io: ok (warnings=1)", proc.stdout)
+        self.assertNotIn("bot-ada", proc.stdout)
+        self.assertNotIn("Ada", proc.stdout)
+
+    def test_audit_io_stray_bot_mentions_tool_title_name_variants(self):
+        cases = [
+            ("name_only", {"title": "", "tool": {"name": "send_message"}}),
+            ("mcp_title", {"title": "mcp__chat__send_message", "tool": {}}),
+            ("double_underscore", {"title": "chat__send_message"}),
+            ("plain_title", {"title": "send_message"}),
+            ("string_input", {"title": "mcp__chat__send_message", "tool": {"name": "send_message"}, "input": "{not json"}),
+            ("json_input", {"title": "chat_send_message", "input": json.dumps({"to": "bot:bot-ben", "text": "x"})}),
+        ]
+        entries = []
+        seq = 100
+        for index, (_label, payload) in enumerate(cases):
+            turn = 200 + index
+            entries.append((seq, "group-stray-0002", "tool", {"author": "bot-ada", **payload}, 10 + seq, turn))
+            seq += 1
+            entries.append((seq, "group-stray-0002", "agent", {"author": "bot-ada", "text": f"@Ben variant {index}"}, 10 + seq, turn))
+            seq += 1
+        # A tool with an unrelated title/name must not exempt.
+        entries.append((seq, "group-stray-0002", "tool", {"author": "bot-ada", "title": "mcp__chat__other", "tool": {"name": "other"}}, 999, 300))
+        seq += 1
+        entries.append((seq, "group-stray-0002", "agent", {"author": "bot-ada", "text": "@Ben unrelated tool"}, 1000, 300))
+        self.setup_clean(entries, extra_bots=self._stray_extra_bots())
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(f"[WARN] stray_bot_mentions: count=1 seqs={seq}", proc.stdout)
+
+    def test_audit_io_stray_bot_mentions_request_envelope_and_multiple_mentions(self):
+        extra = self._stray_extra_bots()
+        entries = [
+            # Request envelope with @ text is exempt even without a tool row.
+            (30, "group-stray-0002", "agent", {
+                "author": "bot-ada",
+                "text": "@Ben @Ada request relay",
+                "request": {
+                    "id": "req-2",
+                    "from": "bot-ada",
+                    "to": "answered",
+                    "state": "answered",
+                },
+            }, 60, 30),
+            # Multiple mentions in one normal agent message still count one entry.
+            (31, "group-stray-0002", "agent", {"author": "bot-ada", "text": "@Ben @Ada ping"}, 61, 31),
+        ]
+        self.setup_clean(entries, extra_bots=extra)
+        proc = self.run_audit()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("[WARN] stray_bot_mentions: count=1 seqs=31", proc.stdout)
+
+    def test_audit_io_stray_bot_mentions_seq_cap(self):
         entries = [
             (
-                501,
-                self.group_id,
-                "user",
-                {"text": "go"},
-                base - 1000,
-            ),
-            (
-                502,
-                self.group_id,
+                100 + index,
+                "group-stray-0002",
                 "agent",
-                {
-                    "author": self.lead_id,
-                    "text": "Finished: done @Example Admin - Ops",
-                    "final": True,
-                },
-                base,
-            ),
-            (
-                503,
-                self.group_id,
-                "agent",
-                {
-                    "author": self.admin_id,
-                    "text": "@Example Lens 麻烦改一下",
-                    "final": True,
-                },
-                base + 1000,
-            ),
-            (
-                504,
-                thread_id,
-                "tool",
-                {"author": thread_id, "title": "working"},
-                base + 5000,
-            ),
+                {"author": "bot-ada", "text": f"@Ben ping {index}"},
+                1000 + index,
+                index,
+            )
+            for index in range(25)
         ]
-        self.setup_clean(entries, extra_bots=extra_bots)
+        self.setup_clean(entries, extra_bots=self._stray_extra_bots())
         proc = self.run_audit()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        expected_seqs = ",".join(str(100 + index) for index in range(20))
         self.assertIn(
-            "[ok] unanswered_agent_mentions: count=0",
+            f"[WARN] stray_bot_mentions: count=25 seqs={expected_seqs} +5 more",
             proc.stdout,
         )
 
@@ -6249,6 +5657,215 @@ class IntakeSyncTests(unittest.TestCase):
         self.assertEqual(self.latest_path().read_bytes(), latest_before)
         self.assertEqual(self.latest_path().stat().st_mtime_ns, latest_mtime)
 
+    def snapshot_tree(self, root):
+        result = {}
+
+        def record(path):
+            info = os.lstat(str(path))
+            rel = path.relative_to(root).as_posix()
+            if stat.S_ISDIR(info.st_mode):
+                result[rel] = ("dir", stat.S_IMODE(info.st_mode), info.st_mtime_ns)
+                for child in sorted(path.iterdir()):
+                    record(child)
+            elif stat.S_ISLNK(info.st_mode):
+                result[rel] = ("link", os.readlink(str(path)), info.st_mtime_ns)
+            else:
+                result[rel] = (
+                    "file",
+                    stat.S_IMODE(info.st_mode),
+                    info.st_mtime_ns,
+                    path.read_bytes(),
+                )
+
+        for child in sorted(root.iterdir()):
+            record(child)
+        return result
+
+    def dry_archive_line(self, status, path, data, seq_text):
+        return (
+            f"codync-diy intake sync: dry-run would_archive status={status} "
+            f"path={json.dumps(str(path), ensure_ascii=False)} "
+            f"sha256={hashlib.sha256(data).hexdigest()} "
+            f"seq={seq_text} bytes={len(data)}"
+        )
+
+    def dry_skip_line(self, seq_text, batch_bytes):
+        return (
+            f"codync-diy intake sync: dry-run would_skip "
+            f"seq={seq_text} bytes={batch_bytes}"
+        )
+
+    def dry_summary_line(self, scanned, would_archive, skipped, last_seq):
+        return (
+            f"codync-diy intake sync: status=dry-run scanned={scanned} "
+            f"would_archive={would_archive} skipped={skipped} last_seq={last_seq}"
+        )
+
+    def test_intake_sync_dry_run_read_only_plan(self):
+        import time
+
+        self.write_state(0)
+        self.write_db(
+            [
+                (100, self.group_id, "user", {"text": "a" * 1601}),
+                (
+                    101,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (102, self.group_id, "user", {"text": "short"}),
+                (
+                    103,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (104, self.group_id, "user", {"text": "e" * 1601}),
+                (
+                    105,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": False, "text": "progress"},
+                ),
+            ]
+        )
+        before = self.snapshot_tree(self.home)
+        time.sleep(0.02)
+        proc = self.run_sync(["--dry-run"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        long_path = self.inbox_dir() / "2026-01-02-100.md"
+        trailing_path = self.inbox_dir() / "2026-01-02-104.md"
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                self.dry_archive_line("saved", long_path, b"a" * 1601, "100"),
+                self.dry_skip_line("102", len(b"short")),
+                self.dry_archive_line("saved", trailing_path, b"e" * 1601, "104"),
+                self.dry_summary_line(6, 2, 1, 105),
+            ],
+        )
+        self.assertEqual(self.snapshot_tree(self.home), before)
+        self.assertFalse(self.inbox_dir().exists())
+        self.assertFalse(self.lock_path().exists())
+
+    def test_intake_sync_dry_run_bootstrap_missing_state_creates_nothing(self):
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": "short"}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+                (3, self.group_id, "user", {"text": "x" * 1601}),
+            ]
+        )
+        before = self.snapshot_tree(self.home)
+        proc = self.run_sync(["--dry-run", "--bootstrap-last-seq", "0"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        trailing_path = self.inbox_dir() / "2026-01-02-3.md"
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            [
+                self.dry_skip_line("1", len(b"short")),
+                self.dry_archive_line("saved", trailing_path, b"x" * 1601, "3"),
+                self.dry_summary_line(3, 1, 1, 3),
+            ],
+        )
+        self.assertEqual(self.snapshot_tree(self.home), before)
+        self.assertFalse(self.state_path().exists())
+        self.assertFalse(self.lock_path().exists())
+        self.assertFalse((self.home / "shared").exists())
+
+    def test_intake_sync_dry_run_fails_closed_without_writes(self):
+        self.write_db(
+            [
+                (1, self.group_id, "user", {"text": "a" * 1601}),
+                (
+                    2,
+                    self.group_id,
+                    "agent",
+                    {"author": self.worker_id, "final": True, "text": "done"},
+                ),
+            ]
+        )
+        before = self.snapshot_tree(self.home)
+        missing = self.run_sync(["--dry-run"])
+        self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+        self.assertNotIn("Traceback", missing.stderr)
+        self.assertIn("intake state not found", missing.stderr)
+        self.assertEqual(self.snapshot_tree(self.home), before)
+
+        negative = self.run_sync(["--dry-run", "--bootstrap-last-seq", "-1"])
+        self.assertEqual(negative.returncode, 2, negative.stdout + negative.stderr)
+        self.assertNotIn("Traceback", negative.stderr)
+        self.assertEqual(self.snapshot_tree(self.home), before)
+
+        bad_arg = self.run_sync(["--dry-run", "--bootstrap-last-seq", "abc"])
+        self.assertEqual(bad_arg.returncode, 2, bad_arg.stdout + bad_arg.stderr)
+        self.assertEqual(self.snapshot_tree(self.home), before)
+
+        self.write_state(0)
+        state_before = self.state_path().read_bytes()
+        state_mtime = self.state_path().stat().st_mtime_ns
+        conflict_bootstrap = self.run_sync(
+            ["--dry-run", "--bootstrap-last-seq", "1"]
+        )
+        self.assertEqual(
+            conflict_bootstrap.returncode, 2,
+            conflict_bootstrap.stdout + conflict_bootstrap.stderr,
+        )
+        self.assertNotIn("Traceback", conflict_bootstrap.stderr)
+        self.assertEqual(self.state_path().read_bytes(), state_before)
+        self.assertEqual(self.state_path().stat().st_mtime_ns, state_mtime)
+        self.assertFalse((self.home / "shared").exists())
+
+        self.reset_sync_state()
+        self.write_state(0)
+        self.write_latest_raw(b"{not json")
+        before = self.snapshot_tree(self.home)
+        bad_latest = self.run_sync(["--dry-run"])
+        self.assertEqual(bad_latest.returncode, 1, bad_latest.stdout + bad_latest.stderr)
+        self.assertNotIn("Traceback", bad_latest.stderr)
+        self.assertEqual(self.snapshot_tree(self.home), before)
+
+        self.reset_sync_state()
+        self.write_state(0)
+        inbox = self.inbox_dir()
+        inbox.mkdir(parents=True)
+        target = inbox / "2026-01-02-1.md"
+        target.write_bytes(b"different bytes")
+        before = self.snapshot_tree(self.home)
+        conflict = self.run_sync(["--dry-run"])
+        self.assertEqual(conflict.returncode, 2, conflict.stdout + conflict.stderr)
+        self.assertIn("different content", conflict.stderr)
+        self.assertNotIn("Traceback", conflict.stderr)
+        self.assertEqual(target.read_bytes(), b"different bytes")
+        self.assertEqual(self.snapshot_tree(self.home), before)
+
+        self.reset_sync_state()
+        self.write_state(0)
+        inbox = self.inbox_dir()
+        inbox.mkdir(parents=True)
+        target = inbox / "2026-01-02-1.md"
+        other = self.base / "outside.md"
+        other.write_bytes(b"outside")
+        try:
+            os.symlink(other, target)
+        except (OSError, NotImplementedError):
+            return
+        before = self.snapshot_tree(self.home)
+        linked = self.run_sync(["--dry-run"])
+        self.assertEqual(linked.returncode, 2, linked.stdout + linked.stderr)
+        self.assertIn("symlink", linked.stderr)
+        self.assertNotIn("Traceback", linked.stderr)
+        self.assertEqual(other.read_bytes(), b"outside")
+        self.assertEqual(self.snapshot_tree(self.home), before)
+
     def test_intake_sync_preflight_errors_and_refusals(self):
         self.write_db(
             [
@@ -6449,14 +6066,20 @@ class IntakeSyncTests(unittest.TestCase):
         self.assertIn("--bootstrap-last-seq", help_proc.stdout)
         self.assertIn("--codync-home", help_proc.stdout)
         self.assertIn("--profile", help_proc.stdout)
+        self.assertIn("--dry-run", help_proc.stdout)
+        version_command = (
+            [sys.executable, str(ROOT_CLI), "--version"]
+            if os.name == "nt"
+            else [str(ROOT_CLI), "--version"]
+        )
         version = subprocess.run(
-            [str(ROOT_CLI), "--version"],
+            version_command,
             capture_output=True,
             text=True,
             encoding="utf-8",
         )
         self.assertEqual(version.returncode, 0)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.6.6")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.7.0")
 
         service = ROOT / "ops" / "systemd" / "codync-diy-intake.service"
         timer = ROOT / "ops" / "systemd" / "codync-diy-intake.timer"

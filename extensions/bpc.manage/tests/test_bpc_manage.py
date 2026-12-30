@@ -101,7 +101,7 @@ def base_manifest(role="worker", bot_id="worker-one", includes=None, **extra):
         else ["builtin:templates/roles/worker.md"],
         "on_demand": [],
         "overrides": [],
-        "budget": {"warn_chars": 1600, "max_chars": 3800},
+        "budget": {"warn_chars": 2000, "max_chars": 3800},
         "deploy": {"target": bot_id, "via": "updateBot"},
     }
     data.update(extra)
@@ -356,7 +356,7 @@ class ExampleAndTemplateTests(unittest.TestCase):
                     "includes": ["builtin:templates/roles/worker.md"],
                     "on_demand": [],
                     "overrides": [],
-                    "budget": {"warn_chars": 1600, "max_chars": 3800},
+                    "budget": {"warn_chars": 2000, "max_chars": 3800},
                     "deploy": {"target": "example-worker-one", "via": "updateBot"},
                 },
                 indent=2,
@@ -424,27 +424,51 @@ class ExampleAndTemplateTests(unittest.TestCase):
                 text = out.read_text(encoding="utf-8")
                 self.assertIn(expected_name, text)
                 self.assertIn(
-                    "WHEN routine task -> DO x-as-a-service; mix "
+                    "WHEN task -> DO x-as-a-service; mix "
                     "x-as-a-service 80% / collaboration 15% / facilitating 5%; "
-                    "WHEN scope ambiguous -> DO collaboration.",
+                    "else collaboration.",
                     text,
                 )
                 self.assertNotIn("WHEN mode ->", text)
                 self.assertNotIn("bpc.manage:rule", text)
                 self.assertIn(
-                    "Group msg >500 chars or >1600 UTF-8 bytes: save to file; "
+                    "Group msg >500 chars/>1600 UTF-8 bytes: save to file; "
                     "post <=400-char summary + absolute path + sha256.",
+                    text,
+                )
+                self.assertIn(
+                    "WHEN requesting or delegating to another bot -> DO call native send_message with concise structured payload (<=500 chars: task_id, goal, worktree path/SHA); NEVER rely on @-mention in text (wakes nobody; counts as stray_mention).",
+                    text,
+                )
+                self.assertIn(
+                    "WHEN executing multi-role coding/review work -> DO run codync-diy wt open + collab run inside native add_task thread; report concise result with artifact path/SHA (or native publish_artifact).",
+                    text,
+                )
+                self.assertIn(
+                    "WHEN acting as the last-tagged member in a multi-tagged group round -> DO synthesize prior members' answers into one concise conclusion.",
                     text,
                 )
                 if role == "lead":
                     self.assertIn(
-                        "WHEN human review >500 chars or >1600 UTF-8 bytes -> "
-                        "DO first codync-diy intake save; post <=400-char summary "
-                        "+ absolute path + sha256.",
+                        "WHEN human review >500 chars or >1600 UTF-8 bytes -> DO read shared/inbox/LATEST.json; post <=400-char summary + absolute path + sha256.",
                         text,
                     )
-                self.assertLessEqual(len(text), 1600)
-                self.assertLessEqual(len(text.encode("utf-8")), 1600)
+                if role == "lens":
+                    self.assertIn(
+                        "Read-only review: --mode verify --ref <sha>.",
+                        text,
+                    )
+                else:
+                    self.assertNotIn(
+                        "Read-only review: --mode verify --ref <sha>.",
+                        text,
+                    )
+                self.assertIn(
+                    "WHEN coding -> DO codync-diy wt open/close --project P --bot B --task T; NEVER use main checkout, /tmp, or am worktree create.",
+                    text,
+                )
+                self.assertLessEqual(len(text), 2000)
+                self.assertLessEqual(len(text.encode("utf-8")), 2000)
                 headings = [
                     line for line in text.splitlines() if line.startswith("# ")
                 ]
@@ -457,6 +481,8 @@ class ExampleAndTemplateTests(unittest.TestCase):
                     "speak_in_group",
                     "post_room_line",
                     "outreach",
+                    "message_bot",
+                    "mentioned_reply",
                 ):
                     self.assertNotIn(forbidden, text)
                 summary = parse_summary(proc.stdout)
@@ -464,8 +490,12 @@ class ExampleAndTemplateTests(unittest.TestCase):
 
     def test_governance_mode_variables_and_role_templates(self):
         contracts = [
-            "WHEN closing a group-origin task -> DO post final receipt/closeout publicly in the origin group; NEVER close solely via private message_bot.",
-            "WHEN running heavy builds/tests or writing production code -> DO use background add_task; NEVER mutate code or run long commands (>15s) in main group chat. Short read-only facts (e.g. git status, ls) are allowed.",
+            "WHEN closing a group-origin task -> DO origin-group closeout; NEVER use private chat.",
+            "WHEN requesting or delegating to another bot -> DO call native send_message with concise structured payload (<=500 chars: task_id, goal, worktree path/SHA); NEVER rely on @-mention in text (wakes nobody; counts as stray_mention).",
+            "WHEN executing multi-role coding/review work -> DO run codync-diy wt open + collab run inside native add_task thread; report concise result with artifact path/SHA (or native publish_artifact).",
+            "WHEN acting as the last-tagged member in a multi-tagged group round -> DO synthesize prior members' answers into one concise conclusion.",
+            "WHEN heavy builds/tests/code edits -> DO background add_task; NEVER mutate code or run >15s in main chat; read-only facts ok.",
+            "WHEN coding -> DO codync-diy wt open/close --project P --bot B --task T; NEVER use main checkout, /tmp, or am worktree create.",
         ]
         forbidden = (
             "outreach",
@@ -474,6 +504,8 @@ class ExampleAndTemplateTests(unittest.TestCase):
             "post_room_line",
             "NEVER run commands in main group chat",
             "NEVER use main group chat",
+            "message_bot",
+            "mentioned_reply",
         )
 
         def compile_role(profile, role, bot_id, testcase):
@@ -502,21 +534,18 @@ class ExampleAndTemplateTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertNotIn("WARNING", proc.stderr)
             text = out.read_text(encoding="utf-8")
-            self.assertLessEqual(len(text), 1600)
-            self.assertLessEqual(len(text.encode("utf-8")), 1600)
+            self.assertLessEqual(len(text), 2000)
+            self.assertLessEqual(len(text.encode("utf-8")), 2000)
             for sentence in contracts:
                 self.assertIn(sentence, text)
             self.assertIn(
-                "Short read-only facts (e.g. git status, ls) are allowed. "
-                "Group msg >500 chars or >1600 UTF-8 bytes: save to file; "
+                "Group msg >500 chars/>1600 UTF-8 bytes: save to file; "
                 "post <=400-char summary + absolute path + sha256.",
                 text,
             )
             if role == "lead":
                 self.assertIn(
-                    "WHEN human review >500 chars or >1600 UTF-8 bytes -> "
-                    "DO first codync-diy intake save; post <=400-char summary "
-                    "+ absolute path + sha256.",
+                    "WHEN human review >500 chars or >1600 UTF-8 bytes -> DO read shared/inbox/LATEST.json; post <=400-char summary + absolute path + sha256.",
                     text,
                 )
             for term in forbidden:
@@ -527,15 +556,27 @@ class ExampleAndTemplateTests(unittest.TestCase):
 
         lead_profile = compact_profile()
         lead_scopes = {
-            "admin": ("4 explicit exceptions", "handoff_commander takeover"),
-            "lead": ("lead owns daily dispatch", "without routing to admin"),
+            "admin": (
+                "4 exceptions",
+                "cross-company/group boundary conflict",
+                "exit 2 undecidable",
+                "irreversible high-risk",
+                "final escalation",
+                "boss offline explicit handoff_commander takeover",
+            ),
+            "lead": (
+                "lead owns daily dispatch",
+                "independent verification coordination",
+                "origin-group routine closeout",
+                "no admin routing",
+            ),
             "worker": (
-                "report routine results and closeout to the lead in the origin group",
-                "NEVER send private message_bot ledger receipts to admin",
+                "report routine results and closeout to lead in origin group",
+                "NEVER send private-chat ledger receipts to admin",
             ),
             "lens": (
-                "report routine results and closeout to the lead in the origin group",
-                "NEVER send private message_bot ledger receipts to admin",
+                "report routine results and closeout to lead in origin group",
+                "NEVER send private-chat ledger receipts to admin",
             ),
         }
         for role, bot_id in (
@@ -546,7 +587,7 @@ class ExampleAndTemplateTests(unittest.TestCase):
         ):
             with self.subTest(mode="mbe_with_lead", role=role):
                 text = compile_role(lead_profile, role, bot_id, self)
-                self.assertIn("WHEN governance mode=mbe_with_lead -> DO ", text)
+                self.assertIn("WHEN mode=mbe_with_lead -> DO ", text)
                 for needle in lead_scopes[role]:
                     self.assertIn(needle, text)
 
@@ -559,18 +600,21 @@ class ExampleAndTemplateTests(unittest.TestCase):
         ):
             with self.subTest(mode="single_admin", role=role):
                 text = compile_role(no_lead_profile, role, bot_id, self)
-                self.assertIn("WHEN governance mode=single_admin -> DO ", text)
+                self.assertIn("WHEN mode=single_admin -> DO ", text)
                 self.assertNotIn("mbe_with_lead", text)
                 if role == "admin":
-                    self.assertIn("admin is the default commander for daily work", text)
-                    self.assertIn("public closeout in the origin group", text)
+                    self.assertIn("admin is default commander for daily work", text)
+                    self.assertIn(
+                        "routine dispatch, verification coordination, and public origin-group closeout",
+                        text,
+                    )
                 else:
                     self.assertIn(
-                        "report routine results and closeout to the admin commander in the origin group",
+                        "report routine results and closeout to admin commander in origin group",
                         text,
                     )
                     self.assertIn(
-                        "NEVER send private message_bot ledger receipts", text
+                        "NEVER send private-chat ledger receipts", text
                     )
 
     def test_duplicated_schema_defs_stay_synchronized(self):
@@ -1991,6 +2035,68 @@ class LiveTests(unittest.TestCase):
         malformed = run_cli(ws.compile_args("check-live"), env=env)
         self.assertEqual(malformed.returncode, 2)
         self.assertIn("malformed", malformed.stderr)
+
+    def test_check_live_ignores_host_2661_lag_fields_only(self):
+        ws = make_live_ws(self)
+        expected = build_compiled(ws)
+        token = "secret-mirror-2661-token"
+        home = ws.root / "codync-home"
+        main_config = {
+            "name": "Example Worker One",
+            "description": expected,
+            "cwd": "/workspace/bot-1",
+            "backend": "claude",
+            "model": "model-main",
+            "agentMessaging": False,
+            "cacheWarming": False,
+            "idleCompaction": True,
+            "limits": {"conversationRounds": 8},
+        }
+        mirror_config = {
+            **main_config,
+            "threadOf": "bot-1",
+            "agentMessaging": True,
+            "cacheWarming": True,
+            "idleCompaction": False,
+            "limits": {"botRounds": 4},
+        }
+        db_path = write_fake_host(
+            home,
+            [
+                {"id": "bot-1", "config": dict(main_config)},
+                {
+                    "id": "groupchat-dormant.bot-1",
+                    "config": dict(mirror_config),
+                },
+            ],
+            token=token,
+        )
+        env = {"CODYNC_HOME": str(home)}
+        ok = run_cli(ws.compile_args("check-live"), env=env)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("mirrors=1", ok.stdout)
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute(
+                "select config from bots where id = 'groupchat-dormant.bot-1'"
+            ).fetchone()
+            leftover = json.loads(row[0])
+            leftover["backend"] = "other-backend"
+            leftover["model"] = "other-model"
+            conn.execute(
+                "update bots set config = ? where id = 'groupchat-dormant.bot-1'",
+                (json.dumps(leftover),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        drift = run_cli(ws.compile_args("check-live"), env=env)
+        self.assertEqual(drift.returncode, 1)
+        self.assertIn("active group mirror drift", drift.stderr)
+        self.assertIn("backend", drift.stderr)
+        self.assertIn("model", drift.stderr)
+        self.assertNotIn("agentMessaging", drift.stderr)
 
     def test_check_live_undecidable_cases_exit2(self):
         token = "secret-live-token-456"
@@ -3786,10 +3892,10 @@ class SchemaUpgradeTests(unittest.TestCase):
     def test_member_profile_compiles_and_selects_templates(self):
         cases = [
             ("admin-one", [], "profile/locks/budgets.", "admin", "(none)"),
-            ("lead-one", [], "bound tasks with acceptance criteria", "lead", "(none)"),
-            ("worker-code", [], "execute and report outcome", "member", "worker:code"),
+            ("lead-one", [], "bounds+acceptance", "lead", "(none)"),
+            ("worker-code", [], "report outcome", "member", "worker:code"),
             ("lens-verdict", [], "external criteria, not proposer framing", "member", "lens:verdict_only"),
-            ("worker-design", [], "execute and report outcome", "member", "worker:design, lens:direct_patch"),
+            ("worker-design", [], "report outcome", "member", "worker:design, lens:direct_patch"),
             ("worker-design", ["builtin:templates/roles/lens.md"], "external criteria, not proposer framing", "member", "worker:design, lens:direct_patch"),
         ]
         for bot_id, includes, expected_text, governance, caps in cases:
@@ -4065,11 +4171,11 @@ class SchemaUpgradeTests(unittest.TestCase):
         self.assertIn("## Hard red lines", default_text)
         self.assertIn("Legacy locked red lines.", default_text)
 
-    def test_warn_chars_default_1600_and_max_3800(self):
+    def test_warn_chars_default_2000_and_max_3800(self):
         ws = Workspace(self)
         ws.write_local("body.md", "---\nid: body-frag\n---\n")
         body = ws.deploy_dir / "body.md"
-        body.write_text("---\nid: body-frag\n---\n" + "A" * 1599 + "\n", encoding="utf-8")
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 1999 + "\n", encoding="utf-8")
         ws.manifest = base_manifest(includes=["local:body.md"])
         del ws.manifest["budget"]
         ws.setup_files()
@@ -4077,16 +4183,16 @@ class SchemaUpgradeTests(unittest.TestCase):
         ok = run_cli(ws.compile_args("build") + ["--out", str(out)])
         self.assertEqual(ok.returncode, 0, ok.stderr)
         summary = parse_summary(ok.stdout)
-        self.assertEqual(int(summary["chars"]), 1600)
+        self.assertEqual(int(summary["chars"]), 2000)
         self.assertEqual(summary["budget"], "ok")
         self.assertNotIn("WARNING", ok.stderr)
 
-        body.write_text("---\nid: body-frag\n---\n" + "A" * 1600 + "\n", encoding="utf-8")
+        body.write_text("---\nid: body-frag\n---\n" + "A" * 2000 + "\n", encoding="utf-8")
         warn = run_cli(ws.compile_args("build") + ["--out", str(out)])
         self.assertEqual(warn.returncode, 0, warn.stderr)
         self.assertEqual(parse_summary(warn.stdout)["budget"], "warn")
         self.assertIn("WARNING", warn.stderr)
-        self.assertIn("warn_chars 1600", warn.stderr)
+        self.assertIn("warn_chars 2000", warn.stderr)
 
         body.write_text("---\nid: body-frag\n---\n" + "A" * 3800 + "\n", encoding="utf-8")
         fail = run_cli(ws.compile_args("build") + ["--out", str(out)])
@@ -4345,7 +4451,7 @@ class RuleMarkerTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 text = out.read_text(encoding="utf-8")
                 self.assertIn("WHEN local task -> DO local winner.", text)
-                self.assertNotIn("WHEN tasked -> DO execute and report outcome.", text)
+                self.assertNotIn("WHEN tasked -> DO execute+report outcome.", text)
                 self.assertNotIn("bpc.manage:rule", text)
                 self.assertEqual(text.count("local task"), 1)
 
@@ -4356,7 +4462,7 @@ class RuleMarkerTests(unittest.TestCase):
             self._core(
                 "dup-identical",
                 [
-                    "- WHEN tasked -> DO execute and report outcome. "
+                    "- WHEN tasked -> DO execute+report outcome. "
                     "<!-- bpc.manage:rule id=worker.task -->"
                 ],
             ),
@@ -4369,7 +4475,7 @@ class RuleMarkerTests(unittest.TestCase):
         proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         text = out.read_text(encoding="utf-8")
-        self.assertEqual(text.count("WHEN tasked -> DO execute and report outcome."), 1)
+        self.assertEqual(text.count("WHEN tasked -> DO execute+report outcome."), 1)
         self.assertNotIn("bpc.manage:rule", text)
 
         # Identical rule id/body across two local contributors also dedupes.

@@ -73,6 +73,38 @@ MUTANTS = [
             )""",
     ),
     (
+        "doctor intake timer state check disabled",
+        "tests",
+        "test_doctor_checks_intake_timer_and_latest",
+        "core/projection.py",
+        """    intake_timer_code, intake_timer_detail = _timer_check(INTAKE_SYNC_TIMER_UNIT)
+    record(intake_timer_code, "intake-timer", intake_timer_detail)""",
+        """    intake_timer_code, intake_timer_detail = 0, "skipped"
+    record(intake_timer_code, "intake-timer", intake_timer_detail)""",
+    ),
+    (
+        "doctor missing intake LATEST accepted",
+        "tests",
+        "test_doctor_checks_intake_timer_and_latest",
+        "core/projection.py",
+        """    if data is None:
+        return 1, "shared/inbox/LATEST.json not found""",
+        """    if data is None:
+        return 0, "shared/inbox/LATEST.json missing accepted""",
+    ),
+    (
+        "doctor intake LATEST schema validation disabled",
+        "tests",
+        "test_doctor_checks_intake_timer_and_latest",
+        "core/projection.py",
+        """    if data is None:
+        return None
+    return _intake_sync_validate_latest(data)""",
+        """    if data is None:
+        return None
+    return data""",
+    ),
+    (
         "self-review marker path containment skipped",
         "tests",
         "test_protocol_exit_codes_and_self_review_marker",
@@ -142,12 +174,12 @@ MUTANTS = [
         """    state_path = codync_home / "diy" / "projections.json"
     state_bytes = pretty_json_bytes(state)
 
-    if outreach_changed:""",
+    print("  [skipped] outreach (retired)")""",
         """    state_path = codync_home / "diy" / "projections.json"
     state_bytes = pretty_json_bytes(state)
     atomic_write_bytes(state_path, state_bytes, 0o600)
 
-    if outreach_changed:""",
+    print("  [skipped] outreach (retired)")""",
     ),
     (
         "require-blackboard flag ignored",
@@ -378,93 +410,56 @@ MUTANTS = [
         """    group_ids = {groups[0]["id"]}""",
     ),
     (
-        "audit unanswered mention wave window disabled",
+        "audit stray mention detection disabled",
         "tests",
-        "test_audit_io_unanswered_agent_mentions_report_precedence_and_target_windows",
+        "test_audit_io_stray_bot_mentions_detected_and_exempted",
         "core/projection.py",
-        "AUDIT_UNANSWERED_WAVE_WINDOW_MS = 10 * 60 * 1000",
-        "AUDIT_UNANSWERED_WAVE_WINDOW_MS = 10**12",
-    ),
-    (
-        "audit unanswered mention target window disabled",
-        "tests",
-        "test_audit_io_unanswered_agent_mentions_comma_split_and_cc_word",
-        "core/projection.py",
-        "AUDIT_UNANSWERED_TARGET_WINDOW_MS = 10 * 60 * 1000",
-        "AUDIT_UNANSWERED_TARGET_WINDOW_MS = 0",
-    ),
-    (
-        "audit unanswered mention thanks/cc guard disabled",
-        "tests",
-        "test_audit_io_unanswered_agent_mentions_report_wave",
-        "core/projection.py",
-        "            if guarded and not _audit_direct_request_to_mention(",
-        "            if False and not _audit_direct_request_to_mention(",
-    ),
-    (
-        "audit unanswered mention thread-linked report disabled",
-        "tests",
-        "test_audit_io_unanswered_agent_mentions_thread_linked_and_dispatch",
-        "core/projection.py",
-        '                if entry.get("seq") in linked_reports or text.startswith("Finished:"):',
-        '                if text.startswith("Finished:"):',
-    ),
-    (
-        "audit unanswered mention target thread-lane activity disabled",
-        "tests",
-        "test_audit_io_unanswered_agent_mentions_target_thread_lane_activity",
-        "core/projection.py",
-        "    for thread_id in thread_ids:",
-        "    for thread_id in ():",
-    ),
-    (
-        "audit unanswered mention reply membership gate disabled",
-        "tests",
-        "test_audit_io_unanswered_agent_mentions_reply_wave_membership_and_target_time",
-        "core/projection.py",
-        '        if author not in current["mentions"]:',
+        "        if not _audit_text_mentions(text, pattern, handle_map, apply_guard=False):",
         "        if False:",
     ),
     (
-        "audit unanswered mention target seq gate disabled",
+        "audit stray same-turn send_message exemption disabled",
         "tests",
-        "test_audit_io_unanswered_agent_mentions_reply_wave_membership_and_target_time",
+        "test_audit_io_stray_bot_mentions_detected_and_exempted",
         "core/projection.py",
-        '''        if (
-            not isinstance(seq, int)
-            or seq <= mention_seq
-            or created is None
-            or created < mention_ms
-            or created > end_ms
-        ):
-            continue
-        data = entry.get("data")''',
-        '''        if (
-            not isinstance(seq, int)
-            or False
-            or created is None
-            or created < mention_ms
-            or created > end_ms
-        ):
-            continue
-        data = entry.get("data")''',
+        "        if turn is not None and (group_id, author, turn) in send_message_turns:",
+        "        if False:",
     ),
     (
-        "audit unanswered mention human-between-thread-and-report check disabled",
+        "audit stray request envelope exemption disabled",
         "tests",
-        "test_audit_io_unanswered_agent_mentions_reply_wave_membership_and_target_time",
+        "test_audit_io_stray_bot_mentions_request_envelope_and_multiple_mentions",
         "core/projection.py",
-        "                if any(c_seq < user_seq < seq for user_seq in group_user_seqs):",
-        "                if False:",
+        "        if _audit_valid_request_envelope(data):",
+        "        if False:",
     ),
     (
-        "audit unanswered mention report-author exclusion disabled",
+        "audit stray thread-lane exclusion disabled",
         "tests",
-        "test_audit_io_unanswered_agent_mentions_reply_wave_membership_and_target_time",
+        "test_audit_io_stray_bot_mentions_detected_and_exempted",
         "core/projection.py",
-        '''                or target == current["author"]
-                or target in current["mentions"]''',
-        '''                target in current["mentions"]''',
+        '''    group_members = {
+        group["id"]: set(group["config"]["members"])
+        for group in groups
+        if not _audit_is_thread_lane_group(group)
+    }
+    if not group_members:
+        return "ok", "count=0", False''',
+        '''    group_members = {
+        group["id"]: set(group["config"]["members"])
+        for group in groups
+        if True
+    }
+    if not group_members:
+        return "ok", "count=0", False''',
+    ),
+    (
+        "audit stray send_message tool variants disabled",
+        "tests",
+        "test_audit_io_stray_bot_mentions_tool_title_name_variants",
+        "core/projection.py",
+        "        if _audit_is_send_message_tool(title, tool_name):",
+        "        if False:",
     ),
     (
         "sanitization scanner match detection disabled",
@@ -489,15 +484,19 @@ MUTANTS = [
         "tests",
         "test_intake_sync_threshold_watermarks_and_merge_followups",
         "core/projection.py",
-        "        else:\n"
-        "            skipped += 1\n"
-        "    else:\n"
-        "        watermark = last_scanned_seq",
-        "        else:\n"
-        "            skipped += 1\n"
-        "            watermark = last_scanned_seq\n"
-        "    else:\n"
-        "        watermark = last_scanned_seq",
+        '''        else:
+            if dry_run:
+                print(_intake_sync_dry_run_skip(batch, batch_bytes))
+            skipped += 1
+    else:
+        watermark = last_scanned_seq''',
+        '''        else:
+            if dry_run:
+                print(_intake_sync_dry_run_skip(batch, batch_bytes))
+            skipped += 1
+            watermark = last_scanned_seq
+    else:
+        watermark = last_scanned_seq''',
     ),
     (
         "intake sync completed agent watermark advance disabled",
@@ -591,6 +590,66 @@ MUTANTS = [
         "                latest_path=latest_path,\n"
         "                bootstrap=bootstrap,\n"
         "            )",
+    ),
+    (
+        "intake sync dry-run executes real writes",
+        "tests",
+        "test_intake_sync_dry_run_read_only_plan",
+        "core/projection.py",
+        """            bootstrap=bootstrap,
+            dry_run=True,
+        )""",
+        """            bootstrap=bootstrap,
+            dry_run=False,
+        )""",
+    ),
+    (
+        "outreach retirement state marker broken",
+        "tests",
+        "test_sync_projects_three_surfaces_backs_up_outreach_and_installs_on_demand",
+        "core/projection.py",
+        '        "outreach": {"retired": True},',
+        '        "outreach": {"retired": False},',
+    ),
+    (
+        "doctor retired timer active state accepted",
+        "tests",
+        "test_retired_timer_and_host_connectivity_checks_unit",
+        "core/projection.py",
+        '''    if state == "active":
+        return 1, f"{unit} retired unit is unexpectedly active"''',
+        '''    if state == "active":
+        return 0, f"{unit} retired (state={state})"''',
+    ),
+    (
+        "doctor retired timer query error accepted",
+        "tests",
+        "test_retired_timer_and_host_connectivity_checks_unit",
+        "core/projection.py",
+        '''    except (OSError, subprocess.TimeoutExpired) as error:
+        return 2, f"cannot query retired timer state: {error}"''',
+        '''    except (OSError, subprocess.TimeoutExpired):
+        return 0, f"{unit} retired (state=unknown)"''',
+    ),
+    (
+        "doctor host connectivity token failure accepted",
+        "tests",
+        "test_retired_timer_and_host_connectivity_checks_unit",
+        "core/projection.py",
+        '''    except _host.HostError as error:
+        return 1, f"host token unreadable: {error}"''',
+        '''    except _host.HostError as error:
+        return 0, f"host token unreadable accepted: {error}"''',
+    ),
+    (
+        "doctor host connectivity refused port accepted",
+        "tests",
+        "test_retired_timer_and_host_connectivity_checks_unit",
+        "core/projection.py",
+        '''    except OSError as error:
+        return 1, f"host port 127.0.0.1:{port} unreachable: {error}"''',
+        '''    except OSError:
+        return 0, f"host port 127.0.0.1:{port} reachable"''',
     ),
     (
         "intake sync preview includes later lines",

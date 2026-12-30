@@ -71,7 +71,7 @@
       "type": "object",
       "additionalProperties": false,
       "default": {
-        "warn_chars": 1600,
+        "warn_chars": 2000,
         "max_chars": 3800
       },
       "properties": {
@@ -79,8 +79,8 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 3800,
-          "default": 1600,
-          "description": "Warn threshold for compiled standing-instruction length in characters. Recommended compiled range is about 1000-1600 characters for the 4-section templates; crossing warn_chars emits a warning but does not fail."
+          "default": 2000,
+          "description": "Warn threshold for compiled standing-instruction length in characters. Recommended compiled range is about 1000-2000 characters for the 2.66.1-native 4-section templates; crossing warn_chars emits a warning but does not fail."
         },
         "max_chars": {
           "type": "integer",

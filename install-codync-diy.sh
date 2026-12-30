@@ -2,32 +2,38 @@
 # Install the Codync DIY stack.
 #
 # 1. Print the compatibility matrix from compatibility.json.
-# 2. Unless --skip-outreach is given, run the in-repo outreach extension installer.
-# 3. Register codync_outreach in Claude Code (~/.claude.json) for each explicit
-#    --claude-project and for existing bot workspaces under
-#    $CODYNC_HOME/bots/*/workspace.
+# 2. The legacy in-repo outreach extension and its Claude Code codync_outreach
+#    MCP registration are retired and skipped by default. They run only when
+#    --enable-retired-outreach is explicitly passed.
 set -euo pipefail
 
 ALLOW_DOWNGRADE=0
+ENABLE_RETIRED_OUTREACH=0
 SKIP_OUTREACH=0
 CLAUDE_PROJECTS=()
 
 usage() {
   cat <<'USAGE'
-Install Codync DIY (compatibility summary, outreach extension, Claude Code MCP
-registration).
+Install Codync DIY (compatibility summary; retired outreach is skipped by
+default).
 
 Usage: bash install-codync-diy.sh [options]
 
 Options:
-  --allow-downgrade      Forward --allow-downgrade to the outreach installer
-                         (permit migrating from an older installed version).
-  --claude-project DIR   Register codync_outreach in Claude Code for DIR.
-                         Repeatable. Existing bot workspaces under
-                         $CODYNC_HOME/bots/*/workspace are also discovered.
-  --skip-outreach        Skip running the outreach extension installer. Intended
-                         for isolated testing of the packaging layer; only the
-                         Claude Code registration is applied.
+  --enable-retired-outreach
+                         Run the legacy retired outreach extension installer
+                         and register codync_outreach in Claude Code (~/.claude.json).
+                         Not recommended for production: outreach is retired and
+                         replaced by Codync 2.66.1 native send_message + rounds +
+                         publish_artifact.
+  --allow-downgrade      Forward --allow-downgrade to the legacy outreach
+                         installer. Requires --enable-retired-outreach.
+  --claude-project DIR   With --enable-retired-outreach, register codync_outreach
+                         in Claude Code for DIR. Repeatable. Existing bot
+                         workspaces under $CODYNC_HOME/bots/*/workspace are also
+                         discovered.
+  --skip-outreach        Deprecated no-op: retired outreach is skipped by default.
+                         Conflicts with --enable-retired-outreach.
   -h, --help             Show this help and exit.
 
 Environment:
@@ -39,6 +45,10 @@ USAGE
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --enable-retired-outreach)
+      ENABLE_RETIRED_OUTREACH=1
+      shift
+      ;;
     --allow-downgrade)
       ALLOW_DOWNGRADE=1
       shift
@@ -77,6 +87,18 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$SKIP_OUTREACH" -eq 1 ] && [ "$ENABLE_RETIRED_OUTREACH" -eq 1 ]; then
+  echo "  !! --skip-outreach conflicts with --enable-retired-outreach" >&2
+  exit 2
+fi
+if [ "$ALLOW_DOWNGRADE" -eq 1 ] && [ "$ENABLE_RETIRED_OUTREACH" -eq 0 ]; then
+  echo "  !! --allow-downgrade requires --enable-retired-outreach (retired outreach is skipped by default)" >&2
+  exit 2
+fi
+if [ "$SKIP_OUTREACH" -eq 1 ]; then
+  echo "  warning: --skip-outreach is deprecated and now a no-op; retired outreach is skipped by default" >&2
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPAT_JSON="$ROOT/compatibility.json"
@@ -137,11 +159,14 @@ def main(path):
     modules = data.get("modules", {})
     for module_id, details in modules.items():
         print(
-            "  module %s: version=%s path=%s"
+            "  module %s: version=%s path=%s%s"
             % (
                 module_id,
                 details.get("version", "?"),
                 details.get("path", "?"),
+                " status=%s" % details.get("status")
+                if details.get("status")
+                else "",
             )
         )
         for requirement in details.get("requirements", []):
@@ -154,27 +179,30 @@ def main(path):
 main(sys.argv[1])
 PYEOF
 
-if [ "$SKIP_OUTREACH" -eq 0 ]; then
-  if [ ! -f "$OUTREACH_INSTALL" ]; then
-    echo "  !! missing outreach extension installer: $OUTREACH_INSTALL" >&2
-    echo "     checkout is missing the extension; re-clone the repo or run: git checkout -- extensions/outreach" >&2
-    exit 1
-  fi
-  echo "== Installing outreach extension =="
-  outreach_args=()
-  if [ "$ALLOW_DOWNGRADE" -eq 1 ]; then
-    outreach_args+=(--allow-downgrade)
-  fi
-  if ! bash "$OUTREACH_INSTALL" "${outreach_args[@]}"; then
-    echo "  !! outreach extension installer failed" >&2
-    exit 1
-  fi
-else
-  echo "== Skipping outreach extension installer (--skip-outreach) =="
+if [ "$ENABLE_RETIRED_OUTREACH" -eq 0 ]; then
+  echo "== Skipping retired outreach extension installer and codync_outreach registration =="
+  echo "  outreach: retired/archived 2026-12-30; use --enable-retired-outreach to run legacy install+registration"
+  echo "  replacement: Codync 2.66.1 native send_message + rounds + publish_artifact"
+  echo "Done."
+  exit 0
 fi
 
-# Collect explicit project directories plus existing auto-discovered bot
-# workspaces. Never auto-register $HOME itself.
+if [ ! -f "$OUTREACH_INSTALL" ]; then
+  echo "  !! missing outreach extension installer: $OUTREACH_INSTALL" >&2
+  echo "     checkout is missing the retired extension; re-clone the repo or run: git checkout -- extensions/outreach" >&2
+  exit 1
+fi
+echo "== Installing retired outreach extension (--enable-retired-outreach) =="
+outreach_args=()
+if [ "$ALLOW_DOWNGRADE" -eq 1 ]; then
+  outreach_args+=(--allow-downgrade)
+fi
+if ! bash "$OUTREACH_INSTALL" "${outreach_args[@]}"; then
+  echo "  !! outreach extension installer failed" >&2
+  exit 1
+fi
+
+# Legacy Claude Code MCP registration path (explicit opt-in only).
 PROJECTS=()
 for project in "${CLAUDE_PROJECTS[@]+"${CLAUDE_PROJECTS[@]}"}"; do
   PROJECTS+=("$project")

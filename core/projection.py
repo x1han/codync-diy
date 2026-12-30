@@ -5,7 +5,7 @@ Consumers: the root ``codync-diy`` CLI (``tools/cli.py``) and the legacy
 storage primitives; validation goes through ``core.profile``.
 
 Non-dry-run ``sync`` holds a per-``CODYNC_HOME`` exclusive file lock, renders
-the outreach, blackboard, and state bytes before touching any target, creates
+the blackboard and state bytes before touching any target, creates
 exclusive backups, atomically writes each projection output, and writes
 ``diy/projections.json`` last as the commit point.  A crash before that commit
 may leave already-written outputs and/or best-effort backups on disk; rerunning
@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -49,7 +50,7 @@ from .storage import (
     resolve_path_checked,
 )
 
-VERSION = "0.6.6"
+VERSION = "0.7.0"
 SYNC_LOCK_TIMEOUT = 30.0
 AUDIT_HOURS_MIN = 1
 AUDIT_HOURS_MAX = 720
@@ -64,6 +65,9 @@ INTAKE_SYNC_ARCHIVE_THRESHOLD = 1600
 INTAKE_SYNC_LATEST_LIMIT = 50
 INTAKE_SYNC_PREVIEW_MAX_CHARS = 80
 INTAKE_SYNC_LOCK_TIMEOUT = 1.0
+INTAKE_SYNC_TIMER_UNIT = "codync-diy-intake.timer"
+RETIRED_OUTREACH_TIMER_UNIT = "codync-outreach-deliver.timer"
+HOST_CONNECTIVITY_TIMEOUT = 1.0
 INTAKE_TOOL_NONCE_PREFIXES = (
     "outreach-brief-",
     "outreach-deliver-",
@@ -109,13 +113,6 @@ AUDIT_UNANSWERED_THANKS_CC_RE = re.compile(
     re.IGNORECASE,
 )
 AUDIT_UNANSWERED_TASK_TITLE_RE = re.compile(r'<task_brief\b[^>]*\btitle="([^"]*)"')
-
-OUTREACH_DEFAULTS = {
-    "briefing_mode": "dri",
-    "allow_cross_group_reach": False,
-    "brief_quota_without_boss": 3,
-    "strict_workorder": False,
-}
 BLACKBOARD_BINDINGS_SCHEMA = "codync-diy/blackboard-bindings/v1"
 PROJECTIONS_SCHEMA = "codync-diy/projections/v1"
 SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -268,22 +265,6 @@ def run_bpc(args: list[str], codync_home: Path) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def run_outreach_preflight(codync_home: Path) -> tuple[int, str, str]:
-    env = dict(os.environ)
-    env["CODYNC_HOME"] = str(codync_home)
-    with package_root_path() as root:
-        script = root / "extensions" / "outreach" / "codync-outreach-mcp.py"
-        proc = subprocess.run(
-            [sys.executable, str(script), "--preflight"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-        )
-    return proc.returncode, proc.stdout, proc.stderr
-
-
 def load_profile(
     path: Path, *, require_blackboard: bool = False
 ) -> tuple[dict, str]:
@@ -386,35 +367,6 @@ def bpc_base_args(
 def parse_bundle_sha(text: str) -> str | None:
     match = BUNDLE_SHA_RE.search(text)
     return match.group(1) if match else None
-
-
-def expected_outreach_managed(profile: dict) -> dict:
-    managed = dict(OUTREACH_DEFAULTS)
-    block = profile.get("outreach")
-    if isinstance(block, dict):
-        for key, value in block.items():
-            managed[key] = value
-    return managed
-
-
-def project_outreach_bytes(
-    existing: dict | None, managed: dict
-) -> tuple[dict, dict]:
-    """Return (new_document, effective_managed_values)."""
-    doc = dict(existing) if existing is not None else {"version": 1, "groups": {}}
-    defaults = doc.get("defaults")
-    if defaults is None:
-        defaults = {}
-    if not isinstance(defaults, dict):
-        raise CliError(1, "existing group_policy.json defaults must be an object")
-    defaults = dict(defaults)
-    for key, value in managed.items():
-        defaults[key] = value
-        if key in doc:
-            doc[key] = value
-    doc["defaults"] = defaults
-    effective = {key: defaults.get(key) for key in managed}
-    return doc, effective
 
 
 def _merge_member(
@@ -680,23 +632,8 @@ def _command_sync_locked(args, codync_home: Path) -> int:
             + (f" installed_on_demand={installed}" if installed else "")
         )
 
-    # 3. Pre-render outreach group_policy.json bytes/hashes.
-    managed = expected_outreach_managed(profile)
-    outreach_path = codync_home / "outreach" / "group_policy.json"
-    existing_doc = None
-    old_bytes = None
-    if outreach_path.exists():
-        existing_doc, old_bytes = parse_json_object(
-            outreach_path, "existing group_policy.json", missing_code=1
-        )
-    else:
-        old_bytes = None
-    new_doc, effective = project_outreach_bytes(existing_doc, managed)
-    new_bytes = pretty_json_bytes(new_doc)
-    managed_sha = sha256_bytes(canonical_json(effective))
-    outreach_file_sha = sha256_bytes(new_bytes)
-    outreach_changed = old_bytes is None or old_bytes != new_bytes
-    old_file_sha = sha256_bytes(old_bytes) if old_bytes is not None else None
+    # 3. Outreach projection is retired: never read, back up, or write
+    # $CODYNC_HOME/outreach/group_policy.json; record retired state only.
 
     # 4. Pre-render blackboard team bindings bytes/hashes when configured.
     blackboard_path = codync_home / "blackboard" / "team_bindings.json"
@@ -718,11 +655,7 @@ def _command_sync_locked(args, codync_home: Path) -> int:
         bb_changed = bb_old_bytes is None or bb_old_bytes != blackboard_bytes
 
     if dry_run:
-        print(
-            f"  [dry-run] outreach: path=outreach/group_policy.json "
-            f"changed={'yes' if outreach_changed else 'no'} "
-            f"file_sha256={outreach_file_sha} managed_sha256={managed_sha}"
-        )
+        print("  [skipped] outreach (retired)")
         if blackboard_configured:
             print(
                 f"  [dry-run] blackboard: path=blackboard/team_bindings.json "
@@ -735,9 +668,6 @@ def _command_sync_locked(args, codync_home: Path) -> int:
 
     # 5. Create exclusive backups, pre-render state, then write outputs with
     # diy/projections.json last as the commit point.
-    backup_name = None
-    if outreach_changed and old_bytes is not None:
-        backup_name = backup_existing(outreach_path).name
     bb_backup = None
     if blackboard_configured and bb_changed and bb_old_bytes is not None:
         bb_backup = backup_existing(blackboard_path).name
@@ -754,28 +684,14 @@ def _command_sync_locked(args, codync_home: Path) -> int:
     state = {
         "schema": PROJECTIONS_SCHEMA,
         "profile_sha256": profile_sha,
-        "outreach": {
-            "path": "outreach/group_policy.json",
-            "managed_fields": sorted(managed),
-            "managed_sha256": managed_sha,
-            "file_sha256": outreach_file_sha,
-            "previous_file_sha256": old_file_sha,
-            "backup": backup_name,
-        },
+        "outreach": {"retired": True},
         "blackboard": blackboard_state,
         "manifests": manifest_state,
     }
     state_path = codync_home / "diy" / "projections.json"
     state_bytes = pretty_json_bytes(state)
 
-    if outreach_changed:
-        atomic_write_bytes(outreach_path, new_bytes, 0o644)
-    print(
-        f"  [ok] outreach: path=outreach/group_policy.json "
-        f"changed={'yes' if outreach_changed else 'no'} "
-        f"file_sha256={outreach_file_sha} managed_sha256={managed_sha}"
-        + (f" backup={backup_name}" if backup_name else "")
-    )
+    print("  [skipped] outreach (retired)")
     if blackboard_configured:
         if bb_changed:
             atomic_write_bytes(blackboard_path, blackboard_bytes, 0o644)
@@ -873,57 +789,8 @@ def command_check(args) -> int:
                 f"drift profile_sha256={profile_sha} state={recorded}",
             )
 
-    # 4. Outreach projection hash + managed-field consistency.
-    if profile is not None and state is not None:
-        outreach_state = state.get("outreach")
-        outreach_path = codync_home / "outreach" / "group_policy.json"
-        try:
-            doc, raw = parse_json_object(
-                outreach_path, "outreach group_policy.json", missing_code=1
-            )
-            actual_file_sha = sha256_bytes(raw)
-            recorded_file = (
-                outreach_state.get("file_sha256")
-                if isinstance(outreach_state, dict)
-                else None
-            )
-            managed = expected_outreach_managed(profile)
-            defaults = doc.get("defaults")
-            if not isinstance(defaults, dict):
-                defaults = {}
-            effective = {key: defaults.get(key) for key in managed}
-            top_ok = all(
-                (key not in doc) or doc.get(key) == value
-                for key, value in managed.items()
-            )
-            managed_sha = sha256_bytes(canonical_json(effective))
-            recorded_managed = (
-                outreach_state.get("managed_sha256")
-                if isinstance(outreach_state, dict)
-                else None
-            )
-            if (
-                actual_file_sha == recorded_file
-                and managed_sha == recorded_managed
-                and effective == managed
-                and top_ok
-            ):
-                record(
-                    0,
-                    "outreach-hash",
-                    f"group_policy.json matches managed_sha256={managed_sha}",
-                )
-            else:
-                reasons = []
-                if actual_file_sha != recorded_file:
-                    reasons.append("file_sha256 drift")
-                if managed_sha != recorded_managed or effective != managed:
-                    reasons.append("managed fields drift")
-                if not top_ok:
-                    reasons.append("top-level managed field drift")
-                record(1, "outreach-hash", "; ".join(reasons))
-        except CliError as error:
-            record(error.code, "outreach-hash", redact(error.message, codync_home))
+    # 4. Outreach projection is retired; report skipped only.
+    lines.append("[skipped] outreach (retired)")
 
     # 5. Blackboard projection hash consistency (or explicit skip).
     if profile is not None:
@@ -1045,22 +912,6 @@ def command_check(args) -> int:
                 detail,
             )
 
-    # 7. Outreach preflight.
-    preflight_code, preflight_out, preflight_err = run_outreach_preflight(codync_home)
-    if preflight_code == 0:
-        ok_lines = [line for line in preflight_out.splitlines() if line.startswith("[ok]")]
-        record(
-            0,
-            "outreach-preflight",
-            f"{len(ok_lines)} checks passed",
-        )
-    else:
-        detail = redact(
-            (preflight_out or preflight_err).strip(), codync_home
-        )
-        detail = " | ".join(detail.splitlines()[-4:]) if detail else "preflight failed"
-        record(1, "outreach-preflight", detail)
-
     print("codync-diy check:")
     for line in lines:
         print("  " + line)
@@ -1085,13 +936,13 @@ def _check_db_schema(db_path: Path) -> tuple[int, str]:
     return _host.check_db_schema(db_path, REQUIRED_DB_COLUMNS)
 
 
-def _timer_check() -> tuple[int, str]:
+def _timer_check(unit: str = INTAKE_SYNC_TIMER_UNIT) -> tuple[int, str]:
     systemctl = shutil.which("systemctl")
     if systemctl is None:
         return 0, "skipped (systemctl unavailable on this host)"
     try:
         proc = subprocess.run(
-            [systemctl, "--user", "is-active", "codync-outreach-deliver.timer"],
+            [systemctl, "--user", "is-active", unit],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1102,8 +953,50 @@ def _timer_check() -> tuple[int, str]:
         return 2, f"cannot query timer state: {error}"
     state = (proc.stdout or proc.stderr or "").strip()
     if proc.returncode == 0 and state == "active":
-        return 0, "codync-outreach-deliver.timer is active"
-    return 1, f"codync-outreach-deliver.timer state={state or 'unknown'}"
+        return 0, f"{unit} is active"
+    return 1, f"{unit} state={state or 'unknown'}"
+
+
+def _retired_timer_check(unit: str = RETIRED_OUTREACH_TIMER_UNIT) -> tuple[int, str]:
+    """Retired units must not be active; inactive/missing is retired/skipped."""
+    systemctl = shutil.which("systemctl")
+    if systemctl is None:
+        return 0, f"{unit} retired (systemctl unavailable; skipped)"
+    try:
+        proc = subprocess.run(
+            [systemctl, "--user", "is-active", unit],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 2, f"cannot query retired timer state: {error}"
+    state = (proc.stdout or proc.stderr or "").strip()
+    if state == "active":
+        return 1, f"{unit} retired unit is unexpectedly active"
+    return 0, f"{unit} retired (state={state or 'unknown'})"
+
+
+def _host_connectivity_check(codync_home: Path) -> tuple[int, str]:
+    """Read-only local connectivity check: token readable + loopback TCP port."""
+    try:
+        _host.load_token(codync_home)
+    except _host.HostError as error:
+        return 1, f"host token unreadable: {error}"
+    try:
+        port = _host.get_port()
+    except _host.HostError as error:
+        return 1, str(error)
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", port), timeout=HOST_CONNECTIVITY_TIMEOUT
+        ):
+            pass
+    except OSError as error:
+        return 1, f"host port 127.0.0.1:{port} unreachable: {error}"
+    return 0, f"host token readable; port 127.0.0.1:{port} reachable"
 
 
 # --- read-only group I/O audit (doctor --audit-io) ---------------------------
@@ -2028,12 +1921,36 @@ def _audit_target_active(
     return False
 
 
-def _audit_metric_unanswered_agent_mentions(
+def _audit_is_send_message_tool(title: str, tool_name: str) -> bool:
+    if tool_name.strip() == "send_message":
+        return True
+    lowered = title.strip().lower()
+    return (
+        lowered == "send_message"
+        or lowered.endswith("_send_message")
+        or lowered.endswith("__send_message")
+    )
+
+
+def _audit_valid_request_envelope(data: dict) -> bool:
+    request = data.get("request")
+    if not isinstance(request, dict):
+        return False
+    request_id = request.get("id")
+    request_from = request.get("from")
+    if not isinstance(request_id, str) or not request_id.strip():
+        return False
+    if not isinstance(request_from, str) or not request_from.strip():
+        return False
+    to = request.get("to")
+    state = request.get("state")
+    return isinstance(to, list) or isinstance(state, str)
+
+
+def _audit_metric_stray_bot_mentions(
     groups: list[dict],
     entries: list[dict],
     bot_rows: list[dict],
-    since_ms: float,
-    until_ms: float,
 ) -> tuple[str, str, bool]:
     group_members = {
         group["id"]: set(group["config"]["members"])
@@ -2046,106 +1963,53 @@ def _audit_metric_unanswered_agent_mentions(
         group_id: _audit_compile_group_mentions(bot_rows, members)
         for group_id, members in group_members.items()
     }
-    linked_reports = _audit_linked_report_seqs(groups, entries, bot_rows)
-    thread_owner = _audit_thread_owner_map(bot_rows)
-    threads_by_owner: dict[str, list[str]] = {}
-    for thread_id, owner in thread_owner.items():
-        threads_by_owner.setdefault(owner, []).append(thread_id)
-    lane_entries: dict[str, list[dict]] = {}
+    send_message_turns: set[tuple] = set()
     for entry in entries:
-        lane_entries.setdefault(entry.get("bot_id"), []).append(entry)
-    ordered = sorted(
-        entries,
-        key=lambda entry: entry.get("seq")
-        if isinstance(entry.get("seq"), int)
-        else 0,
-    )
-    active: dict[str, dict] = {}
-    flagged: set = set()
-    for entry in ordered:
         group_id = entry.get("bot_id")
         if group_id not in group_members:
             continue
-        created = entry.get("created_at")
-        if created is None:
+        if entry.get("kind") != "tool":
             continue
-        kind = entry.get("kind")
-        if kind == "user":
-            active.pop(group_id, None)
-            continue
-        current = active.get(group_id)
-        if (
-            current is not None
-            and created > current["time"] + AUDIT_UNANSWERED_WAVE_WINDOW_MS
-        ):
-            active.pop(group_id, None)
-            current = None
         data = entry.get("data")
         if not isinstance(data, dict):
             continue
         author = data.get("author")
-        text = data.get("text")
-        if (
-            kind == "agent"
-            and isinstance(author, str)
-            and author in group_members[group_id]
-        ):
-            if isinstance(text, str) and text.strip() not in ("", "(pass)"):
-                if entry.get("seq") in linked_reports or text.startswith("Finished:"):
-                    pattern, handle_map = mention_maps[group_id]
-                    report_mentions = set()
-                    if pattern is not None:
-                        report_mentions.update(
-                            _audit_text_mentions(
-                                text, pattern, handle_map, apply_guard=False
-                            )
-                        )
-                    active[group_id] = {
-                        "seq": entry.get("seq"),
-                        "time": created,
-                        "author": author,
-                        "mentions": report_mentions,
-                    }
-                    continue
-        if current is None or kind != "agent":
+        turn = entry.get("turn")
+        if not isinstance(author, str) or not author or turn is None:
             continue
+        title, tool_name, _inp, _raw = _audit_tool_info(data)
+        if _audit_is_send_message_tool(title, tool_name):
+            send_message_turns.add((group_id, author, turn))
+    flagged: set = set()
+    for entry in entries:
+        group_id = entry.get("bot_id")
+        if group_id not in group_members:
+            continue
+        if entry.get("kind") != "agent":
+            continue
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        author = data.get("author")
         if not isinstance(author, str) or author not in group_members[group_id]:
             continue
+        text = data.get("text")
         if not isinstance(text, str) or text.strip() in ("", "(pass)"):
-            continue
-        if author == current["author"] or created < current["time"]:
-            continue
-        if author not in current["mentions"]:
-            continue
-        if created < since_ms or created > until_ms:
-            continue
-        if created + AUDIT_UNANSWERED_TARGET_WINDOW_MS > until_ms:
             continue
         pattern, handle_map = mention_maps[group_id]
         if pattern is None:
             continue
-        targets = _audit_text_mentions(text, pattern, handle_map, apply_guard=True)
-        end_ms = created + AUDIT_UNANSWERED_TARGET_WINDOW_MS
-        for target in targets:
-            if (
-                target == author
-                or target == current["author"]
-                or target in current["mentions"]
-            ):
-                continue
-            if _audit_target_active(
-                target,
-                group_id,
-                entry.get("seq"),
-                created,
-                end_ms,
-                lane_entries,
-                tuple(threads_by_owner.get(target, ())),
-            ):
-                continue
-            flagged.add(entry.get("seq"))
-            break
-    seqs = sorted(seq for seq in flagged if isinstance(seq, int))
+        if not _audit_text_mentions(text, pattern, handle_map, apply_guard=False):
+            continue
+        if _audit_valid_request_envelope(data):
+            continue
+        turn = entry.get("turn")
+        if turn is not None and (group_id, author, turn) in send_message_turns:
+            continue
+        seq = entry.get("seq")
+        if isinstance(seq, int):
+            flagged.add(seq)
+    seqs = sorted(flagged)
     if seqs:
         detail = f"count={len(seqs)} seqs={_audit_seqs(seqs)}"
         return "WARN", detail, True
@@ -2233,19 +2097,10 @@ def command_doctor_audit_io(
     until_ms = int(time.time() * 1000)
     since_ms = until_ms - hours * 3600 * 1000
     try:
-        link_entries = _host.load_window_entries(
-            db_path,
-            since_ms - AUDIT_UNANSWERED_REPORT_LINK_LOOKBACK_MS,
-            until_ms,
-        )
+        entries = _host.load_window_entries(db_path, since_ms, until_ms)
     except _host.HostError:
         fail(2, "entries", "cannot read window entries")
         return finish()
-    entries = [
-        entry
-        for entry in link_entries
-        if since_ms <= entry["created_at"] <= until_ms
-    ]
     admin_ids = {context["admin_id"], context["admin_target"]}
     aliases = _audit_admin_aliases(context["admin_row"], profile)
     mention_re = _audit_mention_regex(aliases)
@@ -2288,10 +2143,8 @@ def command_doctor_audit_io(
         ),
     )
     add_metric(
-        "unanswered_agent_mentions",
-        _audit_metric_unanswered_agent_mentions(
-            groups, link_entries, bot_rows, since_ms, until_ms
-        ),
+        "stray_bot_mentions",
+        _audit_metric_stray_bot_mentions(groups, entries, bot_rows),
     )
     return finish(warnings)
 
@@ -2333,23 +2186,13 @@ def command_doctor(args) -> int:
             _step(lines, "FAIL", name, detail)
             failures.append((1, name))
 
-    # 1. Host connectivity via the outreach preflight (token/db/bots/api).
-    preflight_code, preflight_out, preflight_err = run_outreach_preflight(codync_home)
-    if preflight_code == 0:
-        ok_lines = [
-            line for line in preflight_out.splitlines() if line.startswith("[ok]")
-        ]
-        record(
-            0,
-            "host-connectivity",
-            f"preflight ok ({len(ok_lines)} checks passed)",
-        )
-    else:
-        detail = redact(
-            (preflight_out or preflight_err).strip(), codync_home
-        )
-        detail = " | ".join(detail.splitlines()[-4:]) if detail else "preflight failed"
-        record(1, "host-connectivity", detail)
+    # 1. Read-only local host connectivity (token + loopback TCP port).
+    connectivity_code, connectivity_detail = _host_connectivity_check(codync_home)
+    record(
+        connectivity_code,
+        "host-connectivity",
+        redact(connectivity_detail, codync_home),
+    )
 
     # 2. DB schema.
     schema_code, schema_detail = _check_db_schema(codync_home / "codync.db")
@@ -2387,48 +2230,8 @@ def command_doctor(args) -> int:
                 f"drift profile_sha256={profile_sha} state={recorded}",
             )
 
-    if profile is not None and state is not None:
-        outreach_state = state.get("outreach")
-        outreach_path = codync_home / "outreach" / "group_policy.json"
-        try:
-            doc, raw = parse_json_object(
-                outreach_path, "outreach group_policy.json", missing_code=1
-            )
-            actual_file_sha = sha256_bytes(raw)
-            recorded_file = (
-                outreach_state.get("file_sha256")
-                if isinstance(outreach_state, dict)
-                else None
-            )
-            managed = expected_outreach_managed(profile)
-            defaults = doc.get("defaults")
-            if not isinstance(defaults, dict):
-                defaults = {}
-            effective = {key: defaults.get(key) for key in managed}
-            managed_sha = sha256_bytes(canonical_json(effective))
-            recorded_managed = (
-                outreach_state.get("managed_sha256")
-                if isinstance(outreach_state, dict)
-                else None
-            )
-            if (
-                actual_file_sha == recorded_file
-                and managed_sha == recorded_managed
-                and effective == managed
-            ):
-                record(
-                    0,
-                    "outreach-hash",
-                    f"group_policy.json matches managed_sha256={managed_sha}",
-                )
-            else:
-                record(
-                    1,
-                    "outreach-hash",
-                    f"drift file_sha256={actual_file_sha} recorded={recorded_file}",
-                )
-        except CliError as error:
-            record(error.code, "outreach-hash", redact(error.message, codync_home))
+    # Outreach projection is retired; no outreach-hash or group_policy read.
+    lines.append("[skipped] outreach (retired)")
 
     if profile is not None:
         if "blackboard" not in profile:
@@ -2554,9 +2357,20 @@ def command_doctor(args) -> int:
                     f"matches state sha256={compiled_sha}",
                 )
 
-    # 5. Delivery timer state.
-    timer_code, timer_detail = _timer_check()
-    record(timer_code, "timer", timer_detail)
+    # 5. Retired delivery timer, intake timer, and intake readiness.
+    retired_code, retired_detail = _retired_timer_check()
+    if retired_code == 0:
+        lines.append(f"[retired/skipped] timer: {retired_detail}")
+    else:
+        record(retired_code, "timer", redact(retired_detail, codync_home))
+    intake_timer_code, intake_timer_detail = _timer_check(INTAKE_SYNC_TIMER_UNIT)
+    record(intake_timer_code, "intake-timer", intake_timer_detail)
+    intake_latest_code, intake_latest_detail = _intake_latest_check(codync_home)
+    record(
+        intake_latest_code,
+        "intake-latest",
+        redact(intake_latest_detail, codync_home),
+    )
 
     # 6. wt.manage diagnostics (read-only) for profiles with configured projects.
     projects = profile.get("projects") if isinstance(profile, dict) else None
@@ -3221,6 +3035,18 @@ def _intake_sync_load_latest(path: Path) -> dict | None:
     return _intake_sync_validate_latest(data)
 
 
+def _intake_latest_check(codync_home: Path) -> tuple[int, str]:
+    """Read-only doctor check for shared/inbox/LATEST.json."""
+    latest_path = codync_home / "shared" / "inbox" / "LATEST.json"
+    try:
+        data = _intake_sync_load_latest(latest_path)
+    except CliError as error:
+        return error.code, redact(error.message, codync_home)
+    if data is None:
+        return 1, "shared/inbox/LATEST.json not found"
+    return 0, f"shared/inbox/LATEST.json readable archives={len(data['archives'])}"
+
+
 def _intake_sync_merge_archives(
     existing: list[dict], new_items: list[dict]
 ) -> list[dict]:
@@ -3273,9 +3099,54 @@ def _intake_sync_publish_batch(
     return item, line
 
 
+def _intake_sync_seq_text(entries: list[dict]) -> str:
+    first = entries[0]["seq"]
+    last = entries[-1]["seq"]
+    return str(first) if len(entries) == 1 else f"{first}-{last}"
+
+
+def _intake_sync_dry_run_batch(entries: list[dict], home_real: Path) -> str:
+    """Compute a would-be archive line without creating or modifying anything."""
+    data, _chars = _intake_payload(entries)
+    filename = _intake_default_filename(entries)
+    target = home_real / "shared" / "inbox" / filename
+    if PACKAGE_ROOT is not None and path_is_within(target, PACKAGE_ROOT):
+        raise CliError(
+            2, "intake sync: refusing to write inside the public repository"
+        )
+    info = _intake_sync_lstat(target, "archive target")
+    status = "saved"
+    if info is not None:
+        try:
+            existing = target.read_bytes()
+        except OSError as error:
+            raise CliError(
+                2, f"intake sync: cannot read existing target: {error}"
+            ) from error
+        if existing != data:
+            raise CliError(
+                2, "intake: target already exists with different content"
+            )
+        status = "unchanged"
+    return (
+        f"codync-diy intake sync: dry-run would_archive status={status} "
+        f"path={json.dumps(str(target), ensure_ascii=False)} "
+        f"sha256={sha256_bytes(data)} seq={_intake_sync_seq_text(entries)} "
+        f"bytes={len(data)}"
+    )
+
+
+def _intake_sync_dry_run_skip(entries: list[dict], batch_bytes: int) -> str:
+    return (
+        f"codync-diy intake sync: dry-run would_skip "
+        f"seq={_intake_sync_seq_text(entries)} bytes={batch_bytes}"
+    )
+
+
 def command_intake_sync(args) -> int:
     codync_home = resolve_codync_home(getattr(args, "codync_home", None))
     ensure_home_outside_repo(codync_home)
+    dry_run = bool(getattr(args, "dry_run", False))
     bootstrap = getattr(args, "bootstrap_last_seq", None)
     if bootstrap is not None and (
         isinstance(bootstrap, bool)
@@ -3319,6 +3190,17 @@ def command_intake_sync(args) -> int:
     if state_info is not None:
         _intake_sync_load_state(state_path, group["id"])
     _intake_sync_load_latest(latest_path)
+    if dry_run:
+        return _intake_sync_run_locked(
+            codync_home=codync_home,
+            home_real=home_real,
+            db_path=db_path,
+            group=group,
+            state_path=state_path,
+            latest_path=latest_path,
+            bootstrap=bootstrap,
+            dry_run=True,
+        )
     _intake_prepare_diy_dir(home_real)
     lock_path = home_real / "diy" / "intake-sync.lock"
     try:
@@ -3352,6 +3234,7 @@ def _intake_sync_run_locked(
     state_path: Path,
     latest_path: Path,
     bootstrap: int | None,
+    dry_run: bool = False,
 ) -> int:
     state = _intake_sync_load_state(state_path, group["id"])
     if bootstrap is not None and state is not None:
@@ -3396,13 +3279,26 @@ def _intake_sync_run_locked(
                     if _intake_is_completed_agent(data):
                         if batch:
                             if _intake_sync_should_archive(batch_bytes):
-                                item, line = _intake_sync_publish_batch(
-                                    batch, home_real
-                                )
-                                print(line)
-                                new_items.append(item)
+                                if dry_run:
+                                    print(
+                                        _intake_sync_dry_run_batch(
+                                            batch, home_real
+                                        )
+                                    )
+                                else:
+                                    item, line = _intake_sync_publish_batch(
+                                        batch, home_real
+                                    )
+                                    print(line)
+                                    new_items.append(item)
                                 archived += 1
                             else:
+                                if dry_run:
+                                    print(
+                                        _intake_sync_dry_run_skip(
+                                            batch, batch_bytes
+                                        )
+                                    )
                                 skipped += 1
                             batch = []
                             batch_bytes = 0
@@ -3426,15 +3322,26 @@ def _intake_sync_run_locked(
         connection.close()
     if batch:
         if _intake_sync_should_archive(batch_bytes):
-            item, line = _intake_sync_publish_batch(batch, home_real)
-            print(line)
-            new_items.append(item)
+            if dry_run:
+                print(_intake_sync_dry_run_batch(batch, home_real))
+            else:
+                item, line = _intake_sync_publish_batch(batch, home_real)
+                print(line)
+                new_items.append(item)
             archived += 1
             watermark = last_scanned_seq
         else:
+            if dry_run:
+                print(_intake_sync_dry_run_skip(batch, batch_bytes))
             skipped += 1
     else:
         watermark = last_scanned_seq
+    if dry_run:
+        print(
+            f"codync-diy intake sync: status=dry-run scanned={scanned} "
+            f"would_archive={archived} skipped={skipped} last_seq={watermark}"
+        )
+        return 0
     if new_items:
         existing_archives = latest["archives"] if latest is not None else []
         updated_archives = _intake_sync_merge_archives(
@@ -3478,7 +3385,6 @@ def command_init(args) -> int:
     for directory in (
         profile_path.parent,
         manifests_dir,
-        codync_home / "outreach",
         codync_home / "blackboard",
         codync_home / "bpc.manage" / "state",
     ):
@@ -3516,10 +3422,7 @@ def command_status(args) -> int:
     count = len(manifests) if isinstance(manifests, dict) else 0
     print("codync-diy status:")
     print(f"  profile_sha256={state.get('profile_sha256')}")
-    outreach_state = state.get("outreach")
-    print(
-        f"  outreach={outreach_state.get('file_sha256') if isinstance(outreach_state, dict) else None}"
-    )
+    print("  outreach=retired")
     blackboard_state = state.get("blackboard")
     if isinstance(blackboard_state, dict) and blackboard_state.get("skipped"):
         print("  blackboard=skipped")

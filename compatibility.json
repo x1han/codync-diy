@@ -1,29 +1,40 @@
 {
   "schema_version": 1,
   "schema": {
-    "description": "Compatibility matrix for the codync-diy monorepo and its bundled extension components (no submodules). The installer prints this matrix but does not enforce the codync-host version; the outreach installer/preflight performs the runtime checks."
+    "description": "Compatibility matrix for the codync-diy monorepo and its bundled extension components (no submodules). The installer prints this matrix but does not enforce the codync-host version; legacy extensions/outreach is retired/archived and skipped by default, and active checks run through codync-diy doctor/check."
   },
   "host": "codync-host",
   "tested": [
     {
-      "version": "2.64.3",
+      "version": "2.66.1",
       "status": "tested",
+      "verified_at": "2026-12-30",
+      "notes": "Linux + systemd --user; live isolated-group verification of native send_message + rounds + publish_artifact, stray_bot_mentions audit shape, and doctor intake/host checks"
+    },
+    {
+      "version": "2.64.3",
+      "status": "historical",
       "verified_at": "2026-12-18",
-      "notes": "Linux + systemd --user; live acceptance in isolated test group; Claude Code backend required manual MCP registration before codync-diy"
+      "notes": "Historical baseline for the retired outreach extension; superseded by codync-host 2.66.1 native send_message + rounds + publish_artifact"
     }
   ],
   "supported_runtime": "Linux + systemd --user, Python 3.12 (stdlib only)",
-  "installer_behavior": "Prints the compatibility matrix summary from compatibility.json; does not enforce host version. The bundled extensions/outreach installer and its preflight perform the actual runtime checks (host service, token, database, host API, systemd user timer). No submodules are required.",
+  "installer_behavior": "Prints the compatibility matrix summary from compatibility.json; does not enforce host version. The bundled extensions/outreach installer and codync_outreach Claude Code MCP registration are retired and skipped by default; the legacy outreach path runs only with explicit --enable-retired-outreach (--skip-outreach is a deprecated no-op, --allow-downgrade requires --enable-retired-outreach). Active modules rely on codync-diy doctor/check read-only local checks (token + loopback TCP port + host DB schema); no submodules are required.",
   "modules": {
     "outreach": {
       "version": "1.0.0",
       "path": "extensions/outreach",
+      "status": "retired",
+      "retired": true,
+      "retired_at": "2026-12-30",
+      "replacement": "Codync 2.66.1 native send_message + rounds + publish_artifact",
       "requirements": [
+        "RETIRED/ARCHIVED 2026-12-30: do not patch or reinstall into production; replaced by Codync 2.66.1 native send_message + rounds + publish_artifact",
         "Linux + systemd --user",
         "Python 3.12 (stdlib only)",
         "codync-host service running with local API on 127.0.0.1:19222",
         "~/.codync/token and ~/.codync/codync.db present",
-        "Claude Code backend bots need codync_outreach registered in their project config"
+        "Claude Code backend bots need codync_outreach registered in their project config (legacy installer requires --enable-retired-outreach)"
       ]
     },
     "blackboard": {
@@ -33,7 +44,8 @@
         "Python 3.12 (stdlib only)",
         "Git for workspace commits, git archive sandboxes, and direct-patch worktrees",
         "POSIX /proc for collaboration process-tree tracking and cleanup on Linux",
-        "No codync-host runtime dependency; tested baseline codync-host 2.64.3",
+        "No codync-host runtime dependency; tested baseline codync-host 2.66.1",
+        "Collaboration contract uses native Codync 2.66.1 send_message/add_task threads; optional CodyncOutreachAdapter is a generic legacy bridge only and the outreach runtime is retired",
         "Optional team profile at $CODYNC_HOME/diy/team_profile.json for high-speed collaboration",
         "Optional developer, verifier, and lens backend CLIs; Claude Code 2.1.352 was used for the v0.1.0 benchmark",
         "Optional read-only team bindings loader consumes $CODYNC_HOME/blackboard/team_bindings.json projected by codync-diy sync (schema codync-diy/blackboard-bindings/v1)",
@@ -45,13 +57,13 @@
       "path": "extensions/bpc.manage",
       "requirements": [
         "Python 3.12 (stdlib only; no third-party runtime dependencies)",
-        "validate-profile, validate, build, install-on-demand, and offline diff (--against, --left/--right) require no codync-host runtime dependency; tested baseline codync-host 2.64.3",
+        "validate-profile, validate, build, install-on-demand, and offline diff (--against, --left/--right) require no codync-host runtime dependency; tested baseline codync-host 2.66.1",
         "install-on-demand and compiled commands resolve the on_demand install root via --install-root, manifest on_demand_install_root, the host bot config.cwd read from $CODYNC_HOME/codync.db, or $CODYNC_HOME/bots/<bot-id>/workspace; installed documents are read-only (0444) and hash-verified; optional on_demand registry at <state-dir>/on_demand-registry.json (enabled by explicit --state-dir, --codync-home, or non-empty CODYNC_HOME; state dir 0700/file 0600) plus --prune removes only owned unmodified orphan paths for the same root+deploy target",
         "check-live and diff --live read $CODYNC_HOME/codync.db read-only and require a readable non-empty $CODYNC_HOME/token",
-        "apply, rollback, and repair-mirrors write only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions use 4-section templates (identity/core-reflexes/hard-prohibitions + generated on-demand-pointers), rule_id inline markers in reserved bullets (local overrides builtin for core reflexes; locked prohibitions require identical bodies), real WHEN routine task/scope ambiguous mode wording, warn at 1600 chars by default, and are hard-capped at 3800 characters (host updateBot limit is 4000); rollback consumes existing bpc.manage/rollback/v1 snapshots including group mirror snapshots and verifies readback hash; repair-mirrors repairs description-only drift on active group mirrors after main apply",
+        "apply, rollback, and repair-mirrors write only through the host local API POST http://127.0.0.1:19222/api/updateBot; compiled instructions use 4-section templates (identity/core-reflexes/hard-prohibitions + generated on-demand-pointers), rule_id inline markers in reserved bullets (local overrides builtin for core reflexes; locked prohibitions require identical bodies), real `WHEN task -> DO ...; mix ...; else collaboration.` mode wording, warn at 2000 chars by default, and are hard-capped at 3800 characters (host updateBot limit is 4000); rollback consumes existing bpc.manage/rollback/v1 snapshots including group mirror snapshots and verifies readback hash; repair-mirrors repairs description-only drift on active group mirrors after main apply",
         "on_demand entries support resident true/false (Layer3 non-resident docs are installed/hash-verified but omitted from compiled pointers, and every non-resident installed path must be referenced as a boundary-delimited path token in compiled text or a resident on_demand source); --strict-layers is automatic when reserved-section contributions exist and can be forced with --strict-layers or disabled with --no-strict-layers; it scans resident public-layer content for dynamic org/company/member/manifest/Layer3-stem terms, private paths (/home/, /Users/, /root/, /opt/, /srv/, drive, UNC, tilde paths), and retired tool ids, and requires the base H1 headings in order with non-empty bodies plus On-Demand Pointers when resident pointers exist",
         "shared team_profile.json schema bpc.manage/v1 supports the new organization/companies/members shape and remains backward compatible with admin/workers/lenses profiles; manifest.company may select the active company or any declared companies[] id (selected company drives {{company.id}}/{{company.name}} while organization.* remains organization-level)",
-        "governance mode is derived from lead presence (legacy lead slot or members governance_role=lead) and injected as {{governance.mode}} (mbe_with_lead or single_admin) with per-role scope variables; public templates embed the public-closeout channel contract and calibrated >15s main-chat command boundary with stable rule ids",
+        "governance mode is derived from lead presence (legacy lead slot or members governance_role=lead) and injected as {{governance.mode}} (mbe_with_lead or single_admin) with per-role scope variables; public templates embed the Codync 2.66.1 native collaboration contract (governance.send_message, governance.collab, governance.last_tagged), public-closeout wording (never use private chat), and calibrated >15s main-chat command boundary with stable rule ids",
         "Uses repository-root core/profile.py, core/storage.py, and core/host.py; check-live and apply validate all deleted=0 active group mirror rows against the main bot record by default; resolve_live_target excludes group mirror rows for name-based main resolution; repair-mirrors inspects active mirrors via active_group_mirrors/mirror_config_differences"
       ]
     },
@@ -68,20 +80,21 @@
         "wt open --mode verify supports --ref <sha-or-ref> (mutually exclusive with --base, rejected for dev): skips fetch with fetch=skipped_ref, resolves the ref to a commit before creating anything, and creates a detached worktree at that exact SHA",
         "wt close cleans and matches branches as before, adapts AM close eligibility by probing am worktree check-close --json with strict _am_check_json and falling back for AM v0.6.2 to clean check + dedicated am status --json topology parser (rc0/1 accepted without weakening; every worktree entry needs non-empty string path, exactly one realpath match, and boolean bare/prunable/clean/unlanded; bare/prunable true or clean false or unlanded true blocks exit 1, malformed/missing topology/entry/field exit 2) + local default-branch ahead/ancestry check for dev; verify close requires detached HEAD equal to lease base_sha (exit 1 with --abort guidance), remains detached-only under AM v0.6.2 without enforced readonly (enforced readonly requires AM v0.7.0+); close --abort on a dirty worktree requires explicit --force and --force without --abort is rejected",
         "wt close refreshes main only after successful close and never merges feature branches: a clean default-branch checkout fast-forwards strictly to refs/remotes/<remote>/<default_branch> when HEAD is its ancestor; local main ahead returns skipped_local_ahead with a warning (exit 0, main unchanged); aborted, diverged, dirty, and no-remote states skip refresh",
-        "Uses repository-root core/profile.py and core/storage.py; core doctor integrates read-only worktree diagnostics via doctor_for_profile when profile projects are configured"
+        "Uses repository-root core/profile.py and core/storage.py; core doctor integrates read-only worktree diagnostics via doctor_for_profile when profile projects are configured",
+        "Tested with codync-host 2.66.1 and the core doctor read-only local connectivity/timer checks"
       ]
     }
   },
   "root": {
-    "version": "0.6.6",
+    "version": "0.7.0",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "requirements": [
       "Python 3.12 (stdlib only; no third-party runtime dependencies)",
       "Run from the repository checkout (./codync-diy), symlink the root executable to PATH, or pip install . for the self-contained wheel (packages extensions/ and schemas/ assets); wrapper forwards to ops/codync-diy.py and tools/cli.py; pyproject.toml registers codync-diy = tools.cli:main",
       "Shares repository-root core/ (profile validator, storage/path safety, host read-only access, protocol helpers, projection) with blackboard, bpc.manage, and wt.manage",
-      "Consumes the shared team_profile.json and invokes outreach/bpc.manage as subprocesses for extension commands; sync/check/doctor/init/status/run/rollback/gc/intake/wt are exposed by the unified CLI",
-      "sync writes projections under $CODYNC_HOME (outreach/group_policy.json, blackboard/team_bindings.json, diy/projections.json) and read-only on_demand documents; check chains outreach --preflight, bpc.manage check-live, and hash consistency checks; doctor reports unsynced manifests as untracked rather than drift; read-only doctor --audit-io [--hours N] opens SQLite with mode=ro and reports governance/chat audit metrics with exit 0 warnings, 1 fail, 2 undecidable; read-only intake sync [--bootstrap-last-seq N] streams entries after the persisted watermark, archives unanswered human batches over 1600 raw UTF-8 bytes to 0444 inbox files, maintains 0600 diy/intake-state.json and shared/inbox/LATEST.json (max 50), holds a 0600 single-writer lock, makes no DB/API/network calls, and ships generic ops/systemd/codync-diy-intake.{service,timer} templates (20s timer)",
+      "Consumes the shared team_profile.json and invokes bpc.manage as a subprocess for extension commands; outreach is retired/archived and never invoked by active paths; sync/check/doctor/init/status/run/rollback/gc/intake/wt are exposed by the unified CLI",
+      "sync writes projections under $CODYNC_HOME (blackboard/team_bindings.json, diy/projections.json with outreach {\"retired\": true}) and read-only on_demand documents, never touching $CODYNC_HOME/outreach; check chains bpc.manage check-live and hash consistency checks and reports [skipped] outreach (retired); doctor reports unsynced manifests as untracked rather than drift, uses a read-only local host connectivity check (token + loopback TCP port), reports [retired/skipped] timer for codync-outreach-deliver.timer (unexpected active is FAIL), and verifies codync-diy-intake.timer is active plus shared/inbox/LATEST.json is readable; read-only doctor --audit-io [--hours N] opens SQLite with mode=ro and reports six governance/chat audit metrics including stray_bot_mentions (native send_message same-turn tool and valid data.request envelope exemptions) with exit 0 warnings, 1 fail, 2 undecidable; read-only intake sync [--bootstrap-last-seq N] [--dry-run] streams entries after the persisted watermark, archives unanswered human batches over 1600 raw UTF-8 bytes to 0444 inbox files, maintains 0600 diy/intake-state.json and shared/inbox/LATEST.json (max 50), holds a 0600 single-writer lock, makes no DB/API/network calls, and ships generic ops/systemd/codync-diy-intake.{service,timer} templates (20s timer); --dry-run writes no files, directories, locks, or modes",
       "All sync/check/doctor/rollback tests run offline with a temp CODYNC_HOME, temp SQLite, and mock local HTTP host; no real Bot config, group_policy, or credentials are required"
     ]
   }

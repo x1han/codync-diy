@@ -20,12 +20,12 @@
         "deep review",
         "verification plan"
       ],
-      "summary": "Deeper review checklist loaded only when a trigger matches."
+      "summary": "Deep review."
     }
   ],
   "overrides": [],
   "budget": {
-    "warn_chars": 1600,
+    "warn_chars": 2000,
     "max_chars": 3800
   },
   "deploy": {
