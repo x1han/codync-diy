@@ -116,6 +116,37 @@
       "$ref": "#/$defs/blackboard",
       "description": "Optional collaboration runtime configuration consumed by blackboard from the same shared profile."
     },
+    "comm": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional comm.manage PreToolUse guard configuration; omitted fields keep the module defaults and explicit CLI flags override the profile.",
+      "properties": {
+        "cooldown_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 86400,
+          "description": "Per-target cooldown window in seconds for send_message (default 0)."
+        },
+        "dedupe_window_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 86400,
+          "description": "Identical-payload duplicate loop window in seconds (default 60)."
+        },
+        "rate_window_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 86400,
+          "description": "Per-caller rate window in seconds (default 60)."
+        },
+        "max_calls_per_window": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000,
+          "description": "Maximum guarded calls per caller per rate window (default 12)."
+        }
+      }
+    },
     "worktree_root": {
       "$ref": "#/$defs/absoluteOrTildePath",
       "description": "Optional root directory for managed git worktrees. Defaults at runtime to ~/worktrees."

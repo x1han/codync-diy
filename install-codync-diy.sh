@@ -197,7 +197,7 @@ outreach_args=()
 if [ "$ALLOW_DOWNGRADE" -eq 1 ]; then
   outreach_args+=(--allow-downgrade)
 fi
-if ! bash "$OUTREACH_INSTALL" "${outreach_args[@]}"; then
+if ! CODYNC_ENABLE_RETIRED_OUTREACH=1 bash "$OUTREACH_INSTALL" "${outreach_args[@]}"; then
   echo "  !! outreach extension installer failed" >&2
   exit 1
 fi

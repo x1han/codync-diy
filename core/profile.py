@@ -5,8 +5,8 @@ This module is the single semantic validator for `team_profile.json`
 ``blackboard`` all call the functions in this file.  Keep it dependency-free
 (standard library only) and Python 3.12 compatible.
 
-The ``blackboard`` block is optional for bpc.manage/outreach-only profiles and
-required by the blackboard runtime.  When the block is present, validation
+The ``blackboard`` block is optional for bpc.manage profiles and required by
+the blackboard runtime.  When the block is present, validation
 always runs the full cross-reference, lens-capability and global-identifier
 checks regardless of who calls it.
 """
@@ -14,6 +14,7 @@ checks regardless of who calls it.
 from __future__ import annotations
 
 import json
+import math
 import posixpath
 import re
 from pathlib import Path
@@ -45,9 +46,20 @@ IDENTITY_ANCHOR_FIELDS = (
     "members",
     "outreach",
     "blackboard",
+    "comm",
     "worktree_root",
     "projects",
 )
+COMM_FIELDS = (
+    "cooldown_seconds",
+    "dedupe_window_seconds",
+    "rate_window_seconds",
+    "max_calls_per_window",
+)
+COMM_SECONDS_MIN = 0.0
+COMM_SECONDS_MAX = 86400.0
+COMM_MAX_CALLS_MIN = 1
+COMM_MAX_CALLS_MAX = 10000
 ROLE_ENTRY_FIELDS = (
     "name",
     "title",
@@ -549,6 +561,37 @@ def _validate_outreach_block(block: Any, field: str) -> None:
             _nonempty_str(block[key], f"{field}.{key}", 4000)
 
 
+def _validate_comm_block(block: Any, field: str) -> dict:
+    block = _require_obj(block, field)
+    _check_keys(block, field, allowed=COMM_FIELDS)
+    normalized: dict = {}
+    for key in ("cooldown_seconds", "dedupe_window_seconds", "rate_window_seconds"):
+        if key not in block:
+            continue
+        value = block[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            _fail(f"{field}.{key}", "must be a finite number of seconds")
+        try:
+            number = float(value)
+        except (OverflowError, ValueError, TypeError):
+            _fail(f"{field}.{key}", "must be a finite number of seconds")
+        if not math.isfinite(number) or number < COMM_SECONDS_MIN or number > COMM_SECONDS_MAX:
+            _fail(
+                f"{field}.{key}",
+                f"must be a finite number between {int(COMM_SECONDS_MIN)} and {int(COMM_SECONDS_MAX)} seconds",
+            )
+        normalized[key] = number
+    if "max_calls_per_window" in block:
+        value = block["max_calls_per_window"]
+        if not _is_int(value) or not COMM_MAX_CALLS_MIN <= value <= COMM_MAX_CALLS_MAX:
+            _fail(
+                f"{field}.max_calls_per_window",
+                f"must be an integer between {COMM_MAX_CALLS_MIN} and {COMM_MAX_CALLS_MAX}",
+            )
+        normalized["max_calls_per_window"] = value
+    return normalized
+
+
 def _role_capabilities(profile: dict, bot: str) -> list[str] | None:
     """Return merged capability tags for a bot/member key if declared, else None."""
     found = False
@@ -824,7 +867,7 @@ def validate_team_profile(
 ) -> dict:
     """Validate a shared team profile and return the normalized runtime view.
 
-    ``require_blackboard=False`` is used by bpc.manage/outreach-only callers:
+    ``require_blackboard=False`` is used by bpc.manage callers:
     the ``blackboard`` block may be absent, but when present it is always fully
     validated (cross-references, lens capabilities, global identifier
     uniqueness).  The blackboard runtime calls with the default ``True``.
@@ -930,6 +973,9 @@ def validate_team_profile(
         _fail("team_profile", "missing required field 'lenses'")
     if "outreach" in profile:
         _validate_outreach_block(profile["outreach"], "team_profile.outreach")
+    comm = None
+    if "comm" in profile:
+        comm = _validate_comm_block(profile["comm"], "team_profile.comm")
 
     if "blackboard" not in profile:
         if require_blackboard:
@@ -944,6 +990,7 @@ def validate_team_profile(
             **({"organization": profile["organization"]} if "organization" in profile else {}),
             **({"companies": profile.get("companies", [])}),
             **({"outreach": profile["outreach"]} if "outreach" in profile else {}),
+            **({"comm": comm} if comm is not None else {}),
             **({"worktree_root": worktree_root} if worktree_root is not None else {}),
             **({"projects": projects} if projects is not None else {}),
         }
@@ -981,6 +1028,7 @@ def validate_team_profile(
         **({"organization": profile["organization"]} if "organization" in profile else {}),
         **({"companies": profile.get("companies", [])}),
         **({"outreach": profile["outreach"]} if "outreach" in profile else {}),
+        **({"comm": comm} if comm is not None else {}),
         **({"worktree_root": worktree_root} if worktree_root is not None else {}),
         **({"projects": projects} if projects is not None else {}),
     }

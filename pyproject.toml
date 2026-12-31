@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codync-diy"
-version = "0.7.0"
-description = "Codync DIY unified product: shared core, projection CLI, retired outreach archive, blackboard, bpc.manage, and wt.manage"
+version = "0.8.0"
+description = "Codync DIY unified product: shared core, projection CLI, retired outreach archive, blackboard, bpc.manage, wt.manage, and comm.manage"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []

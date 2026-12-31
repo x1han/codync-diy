@@ -25,6 +25,7 @@ OUTREACH_DIR = ROOT / "extensions" / "outreach"
 BLACKBOARD_DIR = ROOT / "extensions" / "blackboard"
 BPC_MANAGE_DIR = ROOT / "extensions" / "bpc.manage"
 WT_MANAGE_DIR = ROOT / "extensions" / "wt.manage"
+COMM_MANAGE_DIR = ROOT / "extensions" / "comm.manage"
 BACKUP_RE = re.compile(r"\.bak\.\d{8}T\d{6}Z$")
 BASH = shutil.which("bash") or "bash"
 
@@ -73,7 +74,7 @@ class SchemaTests(unittest.TestCase):
 
         self.assertEqual(
             [item["id"] for item in data["modules"]],
-            ["outreach", "blackboard", "bpc.manage", "wt.manage"],
+            ["outreach", "blackboard", "bpc.manage", "wt.manage", "comm.manage"],
         )
         outreach = data["modules"][0]
         self.assertEqual(outreach["path"], "extensions/outreach")
@@ -118,6 +119,16 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(wt_manage["tested_hosts"], ["codync-host 2.66.1"])
         self.assertIsInstance(wt_manage["verify"], list)
         self.assertTrue(wt_manage["verify"])
+
+        comm_manage = data["modules"][4]
+        self.assertEqual(comm_manage["path"], "extensions/comm.manage")
+        self.assertEqual(comm_manage["version"], "0.2.0")
+        self.assertEqual(comm_manage["layer"], "L6 communication interceptor")
+        self.assertEqual(comm_manage["entry"], "extensions/comm.manage")
+        self.assertIs(comm_manage["frozen"], False)
+        self.assertEqual(comm_manage["tested_hosts"], ["codync-host 2.66.1"])
+        self.assertIsInstance(comm_manage["verify"], list)
+        self.assertTrue(comm_manage["verify"])
         for module in data["modules"]:
             self.assertNotIn("repo", module)
             self.assertNotIn("submodule", module)
@@ -128,7 +139,7 @@ class SchemaTests(unittest.TestCase):
             for command in module["verify"]:
                 self.assertNotIn("modules/", command)
         root = data["root"]
-        self.assertEqual(root["version"], "0.7.0")
+        self.assertEqual(root["version"], "0.8.0")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertTrue((ROOT / root["entry"]).is_file())
@@ -200,8 +211,17 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(wt_manage["requirements"])
         self.assertIn("worktrees.json", " ".join(wt_manage["requirements"]))
         self.assertIn(".am/project.json", " ".join(wt_manage["requirements"]))
+        comm_manage = data["modules"]["comm.manage"]
+        self.assertEqual(comm_manage["version"], "0.2.0")
+        self.assertEqual(comm_manage["path"], "extensions/comm.manage")
+        self.assertNotIn("pinned_tag", comm_manage)
+        self.assertNotIn("pinned_commit", comm_manage)
+        self.assertIsInstance(comm_manage["requirements"], list)
+        self.assertTrue(comm_manage["requirements"])
+        self.assertIn("PreToolUse", " ".join(comm_manage["requirements"]))
+        self.assertIn("guard-state.json", " ".join(comm_manage["requirements"]))
         root = data["root"]
-        self.assertEqual(root["version"], "0.7.0")
+        self.assertEqual(root["version"], "0.8.0")
         self.assertEqual(root["entry"], "codync-diy")
         self.assertEqual(root["module"], "ops/codync-diy.py")
         self.assertIsInstance(root["requirements"], list)
@@ -244,6 +264,14 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue((WT_MANAGE_DIR / "README.md").is_file())
         self.assertTrue((WT_MANAGE_DIR / "tests" / "test_wt_manage.py").is_file())
         self.assertTrue((WT_MANAGE_DIR / "tests" / "mutation-wt-manage.py").is_file())
+        self.assertTrue(COMM_MANAGE_DIR.is_dir())
+        self.assertTrue((COMM_MANAGE_DIR / "comm_manage.py").is_file())
+        self.assertTrue((COMM_MANAGE_DIR / "README.md").is_file())
+        self.assertTrue((COMM_MANAGE_DIR / "SPEC.md").is_file())
+        self.assertTrue((COMM_MANAGE_DIR / "tests" / "test_comm_manage.py").is_file())
+        self.assertTrue(
+            (COMM_MANAGE_DIR / "tests" / "mutation-comm-manage.py").is_file()
+        )
         self.assertTrue(
             (OUTREACH_DIR / "ops" / "install-codync-outreach-mcp.sh").is_file()
         )
@@ -258,7 +286,13 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(ROOT_CLI.is_file())
         self.assertTrue(os.access(ROOT_CLI, os.X_OK))
         self.assertTrue(ROOT_SCRIPT.is_file())
-        for extension in (OUTREACH_DIR, BLACKBOARD_DIR, BPC_MANAGE_DIR, WT_MANAGE_DIR):
+        for extension in (
+            OUTREACH_DIR,
+            BLACKBOARD_DIR,
+            BPC_MANAGE_DIR,
+            WT_MANAGE_DIR,
+            COMM_MANAGE_DIR,
+        ):
             self.assertEqual(list(extension.rglob(".git")), [])
 
     def test_no_gitmodules_or_gitlinks(self):
@@ -670,6 +704,37 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("--skip-outreach conflicts with --enable-retired-outreach", result.stderr)
         self.assertFalse((self.fake_home / ".claude.json").exists())
 
+    def test_retired_outreach_installer_direct_call_requires_env(self):
+        installer = (
+            OUTREACH_DIR / "ops" / "install-codync-outreach-mcp.sh"
+        )
+        fake_home = self.base / "refused-home"
+        fake_home.mkdir()
+        env = os.environ.copy()
+        env["HOME"] = str(fake_home)
+        env["CODYNC_HOME"] = str(self.cody_home)
+        env.pop("CODYNC_ENABLE_RETIRED_OUTREACH", None)
+        refused = subprocess.run(
+            [BASH, str(installer)],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("CODYNC_ENABLE_RETIRED_OUTREACH=1", refused.stderr)
+        self.assertEqual(sorted(p.name for p in fake_home.iterdir()), [])
+        env["CODYNC_ENABLE_RETIRED_OUTREACH"] = "1"
+        allowed = subprocess.run(
+            [BASH, str(installer), "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn("Usage: install-codync-outreach-mcp.sh", allowed.stdout)
+
     def test_enable_restores_legacy_install_and_registration(self):
         temp_root = self.make_repo_copy(name="repo-legacy")
         fake_install = (
@@ -681,7 +746,8 @@ class InstallerTests(unittest.TestCase):
         )
         fake_install.write_text(
             "#!/usr/bin/env bash\n"
-            'printf "INSTALLER_ARGS:%s\\n" "$*"\n',
+            'printf "INSTALLER_ARGS:%s\\n" "$*"\n'
+            'printf "INSTALLER_ENV:%s\\n" "${CODYNC_ENABLE_RETIRED_OUTREACH:-}"\n',
             encoding="utf-8",
         )
         bot_a = self.cody_home / "bots" / "a" / "workspace"
@@ -707,6 +773,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("Registering codync_outreach in Claude Code", result.stdout)
         self.assertIn("Summary", result.stdout)
         self.assertIn("INSTALLER_ARGS:--allow-downgrade", result.stdout)
+        self.assertIn("INSTALLER_ENV:1", result.stdout)
 
         config_path = self.fake_home / ".claude.json"
         data = json.loads(config_path.read_text(encoding="utf-8"))
@@ -1009,17 +1076,21 @@ class RootCliTests(unittest.TestCase):
     def test_cli_help_version_and_usage_exit_code(self):
         version = self.run_cli(["--version"], direct=True)
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.7.0")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.8.0")
+
         help_proc = self.run_cli(["--help"])
         self.assertEqual(help_proc.returncode, 0)
         for verb in ("init", "doctor", "sync", "check", "status", "run", "rollback", "gc", "collab", "intake", "wt"):
             self.assertIn(verb, help_proc.stdout)
+        doctor_help = self.run_cli(["doctor", "--help"])
+        self.assertEqual(doctor_help.returncode, 0, doctor_help.stderr)
+        self.assertIn("--strict-wt", doctor_help.stdout)
         bad = self.run_cli(["unknown-command"])
         self.assertEqual(bad.returncode, 2)
         no_cmd = self.run_cli([])
         self.assertEqual(no_cmd.returncode, 2)
 
-    def test_sync_projects_three_surfaces_backs_up_outreach_and_installs_on_demand(self):
+    def test_sync_projects_three_surfaces_without_touching_outreach_and_installs_on_demand(self):
         policy_path = self.home / "outreach" / "group_policy.json"
         policy_path.parent.mkdir(parents=True)
         old_policy = {
@@ -1034,12 +1105,15 @@ class RootCliTests(unittest.TestCase):
         }
         old_bytes = (json.dumps(old_policy, indent=2) + "\n").encode("utf-8")
         policy_path.write_bytes(old_bytes)
+        old_mtime_ns = policy_path.stat().st_mtime_ns
 
         proc = self.run_cli(self.sync_args())
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
         self.assertIn("[skipped] outreach (retired)", proc.stdout)
         self.assertEqual(policy_path.read_bytes(), old_bytes)
+        self.assertEqual(policy_path.stat().st_mtime_ns, old_mtime_ns)
+        self.assertEqual(sorted(p.name for p in policy_path.parent.iterdir()), ["group_policy.json"])
         self.assertEqual(list(policy_path.parent.glob("group_policy.json.bak.*")), [])
 
         bindings = json.loads(
@@ -1095,7 +1169,64 @@ class RootCliTests(unittest.TestCase):
         self.assertIn("changed=no", rerun.stdout)
         self.assertIn("[skipped] outreach (retired)", rerun.stdout)
         self.assertEqual(policy_path.read_bytes(), old_bytes)
+        self.assertEqual(policy_path.stat().st_mtime_ns, old_mtime_ns)
+        self.assertEqual(sorted(p.name for p in policy_path.parent.iterdir()), ["group_policy.json"])
         self.assertEqual(list(policy_path.parent.glob("group_policy.json.bak.*")), [])
+
+    def test_sync_fresh_home_creates_no_outreach_state(self):
+        proc = self.run_cli(self.sync_args())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("[skipped] outreach (retired)", proc.stdout)
+        self.assertFalse((self.home / "outreach").exists())
+        self.assert_no_leak(proc.stdout + proc.stderr)
+
+    def test_command_is_write_op_calibration_table(self):
+        from core import projection
+
+        false_cases = [
+            "git tag -l",
+            "git tag --list",
+            "git tag",
+            "git tag -n",
+            "git tag -n5",
+            "git tag -l 'v*'",
+            "git -C repo tag -l",
+            "git tag --contains abc",
+            "git tag --points-at HEAD",
+            "git tag --sort=refname",
+            "git tag --verify v1",
+            "git tag -v v1",
+            "git tag --format='%(refname)'",
+            "ls -la 2>/dev/null",
+            "ls -la 2> /dev/null",
+            "cmd >/dev/null",
+            "cmd &>/dev/null",
+            "cmd 2>&1",
+            "git status --porcelain 2>/dev/null",
+        ]
+        true_cases = [
+            "git tag v0.7.1",
+            "git tag -a v1 -m x",
+            "git tag -d v1",
+            "git tag -f v1",
+            "git tag -ld v1",
+            "git tag -la v1",
+            "git tag -- -l",
+            "git tag -l && git tag v1",
+            "cat > /tmp/x <<'EOF'",
+            "echo x >/tmp/y",
+            "echo hi > file",
+            "echo hi > /dev/null2",
+            "rm x 2>/dev/null",
+            "sed -i 's/a/b/' x",
+            "perl -i -pe 's/a/b/' x",
+        ]
+        for command in false_cases:
+            with self.subTest(command=command):
+                self.assertFalse(projection._command_is_write_op(command))
+        for command in true_cases:
+            with self.subTest(command=command):
+                self.assertTrue(projection._command_is_write_op(command))
 
     def test_sync_dry_run_writes_nothing_and_apply_uses_public_update_bot(self):
         proc = self.run_cli(self.sync_args("--dry-run"))
@@ -2173,6 +2304,272 @@ class SharedCoreTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("table bots is missing", detail)
 
+    def test_connect_ro_query_only_and_resolve_thread_owner(self) -> None:
+        from core import host
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            db_path = home / "codync.db"
+            self.assertIsNone(host.resolve_thread_owner(db_path, "task-group"))
+            self.assertIsNone(host.resolve_thread_owner(db_path, " "))
+            self.assertIsNone(host.resolve_thread_owner(db_path, 123))
+
+            connection = sqlite3.connect(str(db_path))
+            try:
+                connection.execute(
+                    "create table thread_archive "
+                    "(task text, thread text, bot text, data text)"
+                )
+                connection.execute(
+                    "create table parked_threads (id text, bot text, config text)"
+                )
+                connection.execute(
+                    "create table bots "
+                    "(id text primary key, deleted integer default 0, config text)"
+                )
+                connection.executemany(
+                    "insert into thread_archive (task, thread, bot, data) "
+                    "values (?, ?, ?, ?)",
+                    [
+                        (
+                            "task-group",
+                            "thread-group",
+                            "bot-exec",
+                            json.dumps({"chat": {"group": {"id": "group-main"}}}),
+                        ),
+                        ("task-bot", None, "bot-a", "{}"),
+                        ("task-bad", None, "bot-a", "{bad json"),
+                        ("task-amb", None, "bot-a", "{}"),
+                        (
+                            "task-multig",
+                            None,
+                            "bot-a",
+                            json.dumps({"chat": {"group": {"id": "group-main"}}}),
+                        ),
+                    ],
+                )
+                connection.executemany(
+                    "insert into parked_threads (id, bot, config) values (?, ?, ?)",
+                    [
+                        (
+                            "task-park",
+                            "bot-fallback",
+                            json.dumps({"threadOf": "bot-b"}),
+                        ),
+                        ("task-park-fallback", "bot-c", "{}"),
+                        (
+                            "task-park-group",
+                            None,
+                            json.dumps({"chat": {"group": {"id": "group-main"}}}),
+                        ),
+                        (
+                            "task-amb",
+                            "bot-fallback",
+                            json.dumps({"threadOf": "bot-b"}),
+                        ),
+                        ("task-park-bad", None, "{bad config"),
+                        (
+                            "task-multig",
+                            None,
+                            json.dumps({"chat": {"group": {"id": "group-other"}}}),
+                        ),
+                    ],
+                )
+                connection.executemany(
+                    "insert into bots (id, deleted, config) values (?, ?, ?)",
+                    [
+                        (
+                            "thread-lane",
+                            0,
+                            json.dumps({"threadOf": "bot-d"}),
+                        ),
+                        ("group-main", 0, json.dumps({"kind": "group"})),
+                        (
+                            "thread-in-group",
+                            0,
+                            json.dumps({"threadOf": "group-main"}),
+                        ),
+                        ("thread-bad", 0, "{bad config"),
+                    ],
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            before_bytes = db_path.read_bytes()
+            connection = host.connect_ro(db_path)
+            try:
+                self.assertEqual(
+                    connection.execute("PRAGMA query_only").fetchone()[0], 1
+                )
+                with self.assertRaises(sqlite3.OperationalError):
+                    connection.execute("create table forbidden (x)")
+            finally:
+                connection.close()
+
+            self.assertEqual(
+                host.resolve_thread_owner(db_path, "task-group"),
+                {"kind": "group", "id": "group-main"},
+            )
+            self.assertEqual(
+                host.resolve_thread_owner(db_path, "thread-group"),
+                {"kind": "group", "id": "group-main"},
+            )
+            self.assertEqual(
+                host.resolve_thread_owner(db_path, "task-bot"),
+                {"kind": "bot", "id": "bot-a"},
+            )
+            self.assertEqual(
+                host.resolve_thread_owner(db_path, "task-park"),
+                {"kind": "bot", "id": "bot-b"},
+            )
+            self.assertEqual(
+                host.resolve_thread_owner(db_path, "task-park-fallback"),
+                {"kind": "bot", "id": "bot-c"},
+            )
+            self.assertEqual(
+                host.resolve_thread_owner(db_path, "task-park-group"),
+                {"kind": "group", "id": "group-main"},
+            )
+            self.assertEqual(
+                host.resolve_thread_owner(db_path, "lane"),
+                {"kind": "bot", "id": "bot-d"},
+            )
+            self.assertEqual(
+                host.resolve_thread_owner(db_path, "thread-lane"),
+                {"kind": "bot", "id": "bot-d"},
+            )
+            self.assertEqual(
+                host.resolve_thread_owner(db_path, "thread-in-group"),
+                {"kind": "group", "id": "group-main"},
+            )
+            self.assertIsNone(host.resolve_thread_owner(db_path, "task-bad"))
+            self.assertIsNone(host.resolve_thread_owner(db_path, "task-park-bad"))
+            self.assertIsNone(host.resolve_thread_owner(db_path, "task-amb"))
+            self.assertIsNone(host.resolve_thread_owner(db_path, "task-multig"))
+            self.assertIsNone(host.resolve_thread_owner(db_path, "thread-bad"))
+            self.assertIsNone(host.resolve_thread_owner(db_path, "missing"))
+            self.assertEqual(db_path.read_bytes(), before_bytes)
+
+            partial_db = home / "partial.db"
+            connection = sqlite3.connect(str(partial_db))
+            try:
+                connection.execute(
+                    "create table bots "
+                    "(id text primary key, deleted integer default 0, config text)"
+                )
+                connection.execute(
+                    "insert into bots (id, deleted, config) values (?, ?, ?)",
+                    ("thread-only", 0, json.dumps({"threadOf": "bot-z"})),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            self.assertEqual(
+                host.resolve_thread_owner(partial_db, "only"),
+                {"kind": "bot", "id": "bot-z"},
+            )
+            self.assertIn("resolve_thread_owner", host.__all__)
+
+    def test_profile_comm_block_validation_and_runtime_paths(self) -> None:
+        from core import profile as shared
+
+        schema = json.loads(
+            (ROOT / "schemas" / "team-profile.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        comm_schema = schema["properties"]["comm"]
+        self.assertIs(comm_schema["additionalProperties"], False)
+        self.assertEqual(
+            set(comm_schema["properties"]),
+            {
+                "cooldown_seconds",
+                "dedupe_window_seconds",
+                "rate_window_seconds",
+                "max_calls_per_window",
+            },
+        )
+        self.assertEqual(comm_schema["properties"]["cooldown_seconds"]["minimum"], 0)
+        self.assertEqual(
+            comm_schema["properties"]["cooldown_seconds"]["maximum"], 86400
+        )
+        self.assertEqual(
+            comm_schema["properties"]["max_calls_per_window"]["minimum"], 1
+        )
+        self.assertEqual(
+            comm_schema["properties"]["max_calls_per_window"]["maximum"], 10000
+        )
+
+        example = json.loads(
+            (ROOT / "schemas" / "examples" / "team_profile.example.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        with_comm = json.loads(json.dumps(example))
+        with_comm["comm"] = {
+            "cooldown_seconds": 30,
+            "dedupe_window_seconds": 0,
+            "rate_window_seconds": 60.5,
+            "max_calls_per_window": 12,
+        }
+        runtime = shared.validate_team_profile(
+            with_comm, allow_runtime=False, require_blackboard=True
+        )
+        self.assertEqual(
+            runtime["comm"],
+            {
+                "cooldown_seconds": 30.0,
+                "dedupe_window_seconds": 0.0,
+                "rate_window_seconds": 60.5,
+                "max_calls_per_window": 12,
+            },
+        )
+        with_comm_partial = json.loads(json.dumps(with_comm))
+        del with_comm_partial["blackboard"]
+        partial = shared.validate_team_profile(
+            with_comm_partial, allow_runtime=False, require_blackboard=False
+        )
+        self.assertEqual(partial["comm"], runtime["comm"])
+        without_comm = json.loads(json.dumps(example))
+        full_no_comm = shared.validate_team_profile(
+            without_comm, allow_runtime=False, require_blackboard=True
+        )
+        self.assertNotIn("comm", full_no_comm)
+        partial_no_comm = json.loads(json.dumps(example))
+        del partial_no_comm["blackboard"]
+        partial_runtime = shared.validate_team_profile(
+            partial_no_comm, allow_runtime=False, require_blackboard=False
+        )
+        self.assertNotIn("comm", partial_runtime)
+
+        invalid_blocks = [
+            [],
+            "bad",
+            {"unknown": 1},
+            {"cooldown_seconds": -1},
+            {"cooldown_seconds": True},
+            {"cooldown_seconds": "5"},
+            {"cooldown_seconds": float("nan")},
+            {"cooldown_seconds": float("inf")},
+            {"cooldown_seconds": 10 ** 400},
+            {"cooldown_seconds": 86401},
+            {"dedupe_window_seconds": -0.1},
+            {"rate_window_seconds": 86401},
+            {"max_calls_per_window": 0},
+            {"max_calls_per_window": 10001},
+            {"max_calls_per_window": 2.0},
+            {"max_calls_per_window": True},
+        ]
+        for block in invalid_blocks:
+            bad = json.loads(json.dumps(example))
+            bad["comm"] = block
+            with self.assertRaises(shared.ProfileValidationError) as cm:
+                shared.validate_team_profile(
+                    bad, allow_runtime=False, require_blackboard=False
+                )
+            self.assertIn("team_profile.comm", str(cm.exception))
+
     def test_profile_validator_shared_semantics(self):
         from core import profile as shared
 
@@ -2218,13 +2615,20 @@ class SharedCoreTests(unittest.TestCase):
             )
         self.assertIn("team_profile.company.name", str(cm.exception))
         self.assertIn("unpaired surrogate", str(cm.exception))
+        bad_outreach = json.loads(json.dumps(example))
+        bad_outreach["outreach"] = {"brief_quota_without_boss": 1001}
+        with self.assertRaises(shared.ProfileValidationError) as cm:
+            shared.validate_team_profile(
+                bad_outreach, allow_runtime=False, require_blackboard=False
+            )
+        self.assertIn("outreach", str(cm.exception))
 
     def test_pyproject_and_version_metadata(self):
         import tomllib
 
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["name"], "codync-diy")
-        self.assertEqual(data["project"]["version"], "0.7.0")
+        self.assertEqual(data["project"]["version"], "0.8.0")
         self.assertEqual(data["project"]["requires-python"], ">=3.12")
         self.assertEqual(data["project"]["dependencies"], [])
         self.assertEqual(
@@ -2239,8 +2643,8 @@ class SharedCoreTests(unittest.TestCase):
         from core import projection
         from tools import cli
 
-        self.assertEqual(projection.VERSION, "0.7.0")
-        self.assertEqual(cli.VERSION, "0.7.0")
+        self.assertEqual(projection.VERSION, "0.8.0")
+        self.assertEqual(cli.VERSION, "0.8.0")
 
 
 class GovernanceModeTests(unittest.TestCase):
@@ -6079,7 +6483,8 @@ class IntakeSyncTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertEqual(version.returncode, 0)
-        self.assertEqual(version.stdout.strip(), "codync-diy 0.7.0")
+        self.assertEqual(version.stdout.strip(), "codync-diy 0.8.0")
+
 
         service = ROOT / "ops" / "systemd" / "codync-diy-intake.service"
         timer = ROOT / "ops" / "systemd" / "codync-diy-intake.timer"

@@ -41,7 +41,7 @@
         "codync-host 2.64.3"
       ],
       "verify": [
-        "bash extensions/outreach/ops/install-codync-outreach-mcp.sh --help",
+        "CODYNC_ENABLE_RETIRED_OUTREACH=1 bash extensions/outreach/ops/install-codync-outreach-mcp.sh --help",
         "python3 extensions/outreach/tests/test-outreach.py extensions/outreach/codync-outreach-mcp.py extensions/outreach/codync-outreach-deliver.py",
         "python3 extensions/outreach/codync-outreach-mcp.py --preflight"
       ]
@@ -90,11 +90,26 @@
         "python3 -m unittest discover -s extensions/wt.manage/tests -v",
         "python3 extensions/wt.manage/tests/mutation-wt-manage.py"
       ]
+    },
+    {
+      "id": "comm.manage",
+      "path": "extensions/comm.manage",
+      "version": "0.2.0",
+      "layer": "L6 communication interceptor",
+      "entry": "extensions/comm.manage",
+      "frozen": false,
+      "tested_hosts": [
+        "codync-host 2.66.1"
+      ],
+      "verify": [
+        "python3 -m unittest discover -s extensions/comm.manage/tests -v",
+        "python3 extensions/comm.manage/tests/mutation-comm-manage.py"
+      ]
     }
   ],
   "future_modules": [],
   "root": {
-    "version": "0.7.0",
+    "version": "0.8.0",
     "entry": "codync-diy",
     "module": "ops/codync-diy.py",
     "verify": [

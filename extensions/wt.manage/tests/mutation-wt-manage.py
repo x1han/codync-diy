@@ -243,6 +243,22 @@ MUTANTS = [
         )
         return "merge_failed", warnings''',
     ),
+    (
+        "Claude hook install change detection disabled",
+        "test_hook_install_status_preserves_settings_and_is_idempotent",
+        '''        if before != after:
+            changed = True''',
+        '''        if False:
+            changed = True''',
+    ),
+    (
+        "Claude hook install drops existing hooks",
+        "test_hook_install_status_preserves_settings_and_is_idempotent",
+        '''        kept.append(entry)
+        after = json.dumps(kept, sort_keys=True)''',
+        '''        kept = [entry]
+        after = json.dumps(kept, sort_keys=True)''',
+    ),
 ]
 
 

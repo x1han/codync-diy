@@ -50,7 +50,7 @@ from .storage import (
     resolve_path_checked,
 )
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 SYNC_LOCK_TIMEOUT = 30.0
 AUDIT_HOURS_MIN = 1
 AUDIT_HOURS_MAX = 720
@@ -98,11 +98,55 @@ AUDIT_PERL_INPLACE_RE = re.compile(
 )
 AUDIT_GIT_MUTATION_RE = re.compile(
     AUDIT_COMMAND_PREFIX
-    + r"git\b[^\n;&|]*?\s(?:commit|push|tag|reset|checkout|merge|rebase)"
+    + r"git\b[^\n;&|]*?\s(?:commit|push|reset|checkout|merge|rebase)"
     r"(?=\s|$|[;&|()\n])"
 )
-AUDIT_REDIRECT_EXCLUDE_RE = re.compile(r"2\s*>\s*&1")
+AUDIT_GIT_TAG_RE = re.compile(
+    AUDIT_COMMAND_PREFIX + r"git\b(?P<rest>[^\n;&|]*)"
+)
+AUDIT_REDIRECT_EXCLUDE_RE = re.compile(
+    r"2\s*>\s*&1|(?:[0-9]+|&)?\s*>>?\s*/dev/null(?![A-Za-z0-9_./-])"
+)
 AUDIT_REDIRECT_RE = re.compile(r"(?<![<>&-])>>?")
+AUDIT_GIT_TAG_READONLY_FLAGS = frozenset(
+    {
+        "-l",
+        "-v",
+        "--list",
+        "-n",
+        "--contains",
+        "--no-contains",
+        "--points-at",
+        "--merged",
+        "--no-merged",
+        "--sort",
+        "--format",
+        "--column",
+        "--omit-empty",
+        "--verify",
+    }
+)
+AUDIT_GIT_TAG_MUTATION_FLAGS = frozenset(
+    {
+        "-a",
+        "-s",
+        "-u",
+        "-f",
+        "-d",
+        "-m",
+        "-F",
+        "-e",
+        "--annotate",
+        "--sign",
+        "--local-user",
+        "--force",
+        "--delete",
+        "--message",
+        "--file",
+        "--edit",
+        "--cleanup",
+    }
+)
 AUDIT_UNANSWERED_WAVE_WINDOW_MS = 10 * 60 * 1000
 AUDIT_UNANSWERED_TARGET_WINDOW_MS = 10 * 60 * 1000
 AUDIT_UNANSWERED_REPORT_LINK_LOOKBACK_MS = 24 * 3600 * 1000
@@ -186,6 +230,42 @@ def load_wt_manage():
         except (Exception, SystemExit) as error:
             raise CliError(2, f"cannot load wt.manage module: {error}") from error
     return _WT_MANAGE_MODULE
+
+
+_COMM_MANAGE_MODULE = None
+
+
+def load_comm_manage():
+    """Load extensions/comm.manage/comm_manage.py once, zip-safe."""
+    global _COMM_MANAGE_MODULE
+    if _COMM_MANAGE_MODULE is None:
+        try:
+            with package_root_path() as root:
+                script = root / "extensions" / "comm.manage" / "comm_manage.py"
+                if not script.is_file():
+                    raise CliError(
+                        2, f"cannot load comm.manage module: {script} is missing"
+                    )
+                spec = importlib.util.spec_from_file_location(
+                    "codync_diy_comm_manage", script
+                )
+                if spec is None or spec.loader is None:
+                    raise CliError(2, f"cannot load comm.manage module: {script}")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                if not callable(getattr(module, "add_comm_parser", None)) or not callable(
+                    getattr(module, "dispatch", None)
+                ):
+                    raise CliError(
+                        2,
+                        f"cannot load comm.manage module: {script} is missing add_comm_parser/dispatch",
+                    )
+            _COMM_MANAGE_MODULE = module
+        except CliError:
+            raise
+        except (Exception, SystemExit) as error:
+            raise CliError(2, f"cannot load comm.manage module: {error}") from error
+    return _COMM_MANAGE_MODULE
 
 
 class CliError(Exception):
@@ -1057,6 +1137,54 @@ def _audit_command(data: dict, inp: dict, raw_input: str) -> str:
     return ""
 
 
+def _git_tag_command_mutates(segment: str) -> bool:
+    tokens = segment.split()
+    git_indexes = [
+        index for index, token in enumerate(tokens) if token in ("git", "git.exe")
+    ]
+    if not git_indexes:
+        return False
+    git_index = git_indexes[0]
+    tokens = tokens[git_index:]
+    try:
+        tag_index = tokens.index("tag", 1)
+    except ValueError:
+        return False
+    args = tokens[tag_index + 1 :]
+    if not args:
+        return False
+    readonly = False
+    after_double_dash = False
+    for arg in args:
+        if after_double_dash:
+            if not readonly:
+                return True
+            continue
+        if arg == "--":
+            after_double_dash = True
+            continue
+        if arg in AUDIT_GIT_TAG_MUTATION_FLAGS:
+            return True
+        if arg.startswith("--"):
+            if arg.split("=", 1)[0] in AUDIT_GIT_TAG_READONLY_FLAGS:
+                readonly = True
+            continue
+        if arg.startswith("-"):
+            letters = arg[1:]
+            if set(letters) & set("asufdmFe"):
+                return True
+            if letters and letters[0] == "n" and letters[1:].isdigit():
+                readonly = True
+                continue
+            if letters and all(ch in "lvn" for ch in letters):
+                readonly = True
+                continue
+            continue
+        if not readonly:
+            return True
+    return not readonly
+
+
 def _command_is_write_op(command: str) -> bool:
     if not isinstance(command, str) or not command.strip():
         return False
@@ -1070,6 +1198,9 @@ def _command_is_write_op(command: str) -> bool:
         AUDIT_GIT_MUTATION_RE,
     ):
         if pattern.search(command):
+            return True
+    for match in AUDIT_GIT_TAG_RE.finditer(command):
+        if _git_tag_command_mutates(match.group(0).strip()):
             return True
     return False
 
@@ -2373,7 +2504,10 @@ def command_doctor(args) -> int:
     )
 
     # 6. wt.manage diagnostics (read-only) for profiles with configured projects.
+    # External project findings (code 1) are advisory by default; --strict-wt
+    # restores blocking behavior. Diagnostic/tool errors (code 2) always block.
     projects = profile.get("projects") if isinstance(profile, dict) else None
+    strict_wt = bool(getattr(args, "strict_wt", False))
     if not isinstance(profile, dict):
         lines.append("[skipped] wt.manage (profile unavailable)")
     elif isinstance(projects, dict) and projects:
@@ -2381,7 +2515,11 @@ def command_doctor(args) -> int:
             wt_code, wt_detail = load_wt_manage().doctor_for_profile(
                 profile_path, codync_home
             )
-            record(wt_code, "wt.manage", redact(wt_detail, codync_home))
+            detail = redact(wt_detail, codync_home)
+            if wt_code == 1 and not strict_wt:
+                lines.append(f"[WARN] wt.manage: {detail}")
+            else:
+                record(wt_code, "wt.manage", detail)
         except Exception as error:  # pragma: no cover - defensive integration guard
             record(2, "wt.manage", redact(f"wt.manage doctor failed: {error}", codync_home))
     else:

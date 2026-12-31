@@ -120,9 +120,15 @@ def connect_ro(db_path: Path) -> sqlite3.Connection:
         raise HostError(str(error)) from error
     quoted = urllib.parse.quote(str(resolved), safe="/")
     try:
-        return sqlite3.connect(f"file:{quoted}?mode=ro", uri=True)
+        connection = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True)
     except sqlite3.Error as error:
         raise HostError(f"cannot open host database read-only: {error}") from error
+    try:
+        connection.execute("PRAGMA query_only=ON")
+    except sqlite3.Error as error:
+        connection.close()
+        raise HostError(f"cannot enable read-only query mode: {error}") from error
+    return connection
 
 
 def load_bot_rows(
@@ -286,6 +292,254 @@ def lookup_bot_cwd(codync_home: Path, target: str) -> tuple[str | None, Path | N
     if isinstance(cwd, str) and cwd.strip():
         return row["id"], Path(cwd)
     return row["id"], None
+
+
+def _thread_ref_candidates(thread_ref: str) -> list[str]:
+    raw = thread_ref.strip()
+    if not raw:
+        return []
+    candidates = [raw]
+    if raw.startswith("thread-"):
+        bare = raw[len("thread-"):].strip()
+        if bare and bare not in candidates:
+            candidates.append(bare)
+    else:
+        prefixed = "thread-" + raw
+        if prefixed not in candidates:
+            candidates.append(prefixed)
+    return candidates
+
+
+def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        rows = connection.execute(f"pragma table_info({table})").fetchall()
+    except sqlite3.Error:
+        return set()
+    return {
+        row[1]
+        for row in rows
+        if len(row) > 1 and isinstance(row[1], str)
+    }
+
+
+def _parse_thread_json(raw: Any) -> tuple[bool, dict | None]:
+    """Return (ok, object). Empty/NULL is ok-with-no-data; malformed is not ok."""
+    if raw is None:
+        return True, None
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return False, None
+    if not isinstance(raw, str):
+        return False, None
+    if not raw.strip():
+        return True, None
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError):
+        return False, None
+    if not isinstance(decoded, dict):
+        return False, None
+    return True, decoded
+
+
+def _json_group_id(value: dict | None) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    for container in (value.get("chat"), value):
+        if not isinstance(container, dict):
+            continue
+        group = container.get("group")
+        if isinstance(group, dict):
+            group_id = group.get("id")
+            if isinstance(group_id, str) and group_id.strip():
+                return group_id.strip()
+    return None
+
+
+def resolve_thread_owner(db_path: Path, thread_ref: str) -> dict | None:
+    """Resolve thread ownership from the host DB read-only.
+
+    Returns ``{"kind": "group"|"bot", "id": ...}`` or ``None`` when ownership
+    is absent, ambiguous, malformed, or the database/tables are unavailable.
+    Group evidence (``data.chat.group.id`` / group ``threadOf``) is
+    authoritative over bot/threadOf evidence.
+    """
+    if not isinstance(thread_ref, str):
+        return None
+    candidates = _thread_ref_candidates(thread_ref)
+    if not candidates:
+        return None
+    path = Path(db_path)
+    if not path.is_file():
+        return None
+    try:
+        connection = connect_ro(path)
+    except (HostError, OSError, sqlite3.Error):
+        return None
+    try:
+        group_ids: set[str] = set()
+        bot_ids: set[str] = set()
+        placeholders = ",".join("?" for _ in candidates)
+        bot_cols = _table_columns(connection, "bots")
+
+        archive_cols = _table_columns(connection, "thread_archive")
+        if archive_cols:
+            match_cols = [column for column in ("task", "thread") if column in archive_cols]
+            if match_cols:
+                select_cols = [
+                    column
+                    for column in ("task", "thread", "bot", "data")
+                    if column in archive_cols
+                ]
+                where = " or ".join(
+                    f"{column} in ({placeholders})" for column in match_cols
+                )
+                params = tuple(candidates) * len(match_cols)
+                try:
+                    rows = connection.execute(
+                        f"select {', '.join(select_cols)} from thread_archive where {where}",
+                        params,
+                    ).fetchall()
+                except sqlite3.Error:
+                    return None
+                for row in rows:
+                    record = dict(zip(select_cols, row))
+                    if "data" in record:
+                        ok, data = _parse_thread_json(record["data"])
+                        if not ok:
+                            return None
+                        group_id = _json_group_id(data)
+                        if group_id:
+                            group_ids.add(group_id)
+                    bot = record.get("bot")
+                    if isinstance(bot, str) and bot.strip():
+                        bot_ids.add(bot.strip())
+
+        parked_cols = _table_columns(connection, "parked_threads")
+        if parked_cols and "id" in parked_cols:
+            select_cols = [
+                column for column in ("id", "bot", "config") if column in parked_cols
+            ]
+            try:
+                rows = connection.execute(
+                    f"select {', '.join(select_cols)} from parked_threads "
+                    f"where id in ({placeholders})",
+                    tuple(candidates),
+                ).fetchall()
+            except sqlite3.Error:
+                return None
+            for row in rows:
+                record = dict(zip(select_cols, row))
+                owner: str | None = None
+                if "config" in record:
+                    ok, config = _parse_thread_json(record["config"])
+                    if not ok:
+                        return None
+                    if config is not None:
+                        group_id = _json_group_id(config)
+                        if group_id:
+                            group_ids.add(group_id)
+                        thread_of = config.get("threadOf")
+                        if isinstance(thread_of, str) and thread_of.strip():
+                            owner = thread_of.strip()
+                if owner is None:
+                    bot = record.get("bot")
+                    if isinstance(bot, str) and bot.strip():
+                        owner = bot.strip()
+                if owner:
+                    bot_ids.add(owner)
+
+        if bot_cols and "id" in bot_cols:
+            select_cols = [
+                column for column in ("id", "config") if column in bot_cols
+            ]
+            try:
+                rows = connection.execute(
+                    f"select {', '.join(select_cols)} from bots "
+                    f"where id in ({placeholders})",
+                    tuple(candidates),
+                ).fetchall()
+            except sqlite3.Error:
+                return None
+            for row in rows:
+                record = dict(zip(select_cols, row))
+                if "config" not in record:
+                    continue
+                ok, config = _parse_thread_json(record["config"])
+                if not ok:
+                    return None
+                config = config or {}
+                group_id = _json_group_id(config)
+                if group_id:
+                    group_ids.add(group_id)
+                    continue
+                if config.get("kind") == "group":
+                    row_id = record.get("id")
+                    if isinstance(row_id, str) and row_id.strip():
+                        group_ids.add(row_id.strip())
+                    continue
+                thread_of = config.get("threadOf")
+                if isinstance(thread_of, str) and thread_of.strip():
+                    target_id = thread_of.strip()
+                    target_is_group = False
+                    try:
+                        target_row = connection.execute(
+                            f"select {', '.join(select_cols)} from bots where id = ?",
+                            (target_id,),
+                        ).fetchone()
+                    except sqlite3.Error:
+                        target_row = None
+                    if target_row is not None:
+                        target_record = dict(zip(select_cols, target_row))
+                        if "config" in target_record:
+                            ok, target_config = _parse_thread_json(
+                                target_record["config"]
+                            )
+                            if not ok:
+                                return None
+                            if (
+                                target_config is not None
+                                and target_config.get("kind") == "group"
+                            ):
+                                target_is_group = True
+                    if target_is_group:
+                        group_ids.add(target_id)
+                    else:
+                        bot_ids.add(target_id)
+
+        if bot_ids and bot_cols and "config" in bot_cols:
+            for owner_id in list(bot_ids):
+                try:
+                    owner_row = connection.execute(
+                        "select config from bots where id = ?", (owner_id,)
+                    ).fetchone()
+                except sqlite3.Error:
+                    return None
+                if owner_row is None:
+                    continue
+                ok, owner_config = _parse_thread_json(owner_row[0])
+                if not ok:
+                    return None
+                if isinstance(owner_config, dict) and owner_config.get("kind") == "group":
+                    group_ids.add(owner_id)
+                    bot_ids.discard(owner_id)
+
+        if group_ids:
+            if len(group_ids) == 1:
+                return {"kind": "group", "id": next(iter(group_ids))}
+            return None
+        if len(bot_ids) == 1:
+            return {"kind": "bot", "id": next(iter(bot_ids))}
+        return None
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return None
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
 
 
 def check_db_schema(
@@ -516,6 +770,7 @@ __all__ = [
     "load_all_bot_rows",
     "load_window_entries",
     "lookup_bot_cwd",
+    "resolve_thread_owner",
     "check_db_schema",
     "fetch_bot_config",
     "readback_description",

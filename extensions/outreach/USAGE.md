@@ -1,8 +1,8 @@
 # codync-outreach
 
-> **已退役/归档（RETIRED 2026-12-30）**：本扩展不再安装、不再默认启用，也不得修补后重装回生产；请使用 Codync 2.66.1 原生 `send_message` + `rounds` + `publish_artifact`。以下内容仅作历史归档参考；仅显式 `--enable-retired-outreach` 才会恢复旧的安装路径。详见 [README](README.md)。
+> **已退役/归档（RETIRED 2026-12-30）**：本扩展不再安装、不再默认启用，也不得修补后重装回生产；请使用 Codync 2.66.1 原生 `send_message` + `rounds` + `publish_artifact`。以下内容仅作历史归档参考；仅显式 `--enable-retired-outreach` 才会恢复旧的安装路径；直接执行归档 installer 还需显式 `CODYNC_ENABLE_RETIRED_OUTREACH=1`。详见 [README](README.md)。
 
-> **Component guide**: this is the component guide for the `extensions/outreach` outreach extension inside the [x1han/codync-diy](https://github.com/x1han/codync-diy) monorepo (folded in from the former standalone `codync-outreach` repo). Paths written as `extensions/outreach/...` are relative to the `codync-diy` repo root; inside this component directory, use the same paths without that prefix (for example `bash ops/install-codync-outreach-mcp.sh`). Whole-stack installation and the compatibility matrix live at the `codync-diy` repo root.
+> **Component guide**: this is the component guide for the `extensions/outreach` outreach extension inside the [x1han/codync-diy](https://github.com/x1han/codync-diy) monorepo (folded in from the former standalone `codync-outreach` repo). Paths written as `extensions/outreach/...` are relative to the `codync-diy` repo root; inside this component directory, use the same paths without that prefix (for example `CODYNC_ENABLE_RETIRED_OUTREACH=1 bash ops/install-codync-outreach-mcp.sh`). Whole-stack installation and the compatibility matrix live at the `codync-diy` repo root.
 
 [English TL;DR](#english-tldr--quick-start) · [安装](#安装) · [预检](#预检-preflight) · [工具](#工具一览) · [权限与信任模型](#权限与信任模型) · [Live acceptance](#live-acceptance-codync-host-2643)
 
@@ -38,8 +38,8 @@ Quick start on Linux (systemd --user, Python 3):
 ```bash
 git clone https://github.com/x1han/codync-diy.git
 cd codync-diy
-bash extensions/outreach/ops/install-codync-outreach-mcp.sh
-# 或在 extensions/outreach 目录内：bash ops/install-codync-outreach-mcp.sh
+CODYNC_ENABLE_RETIRED_OUTREACH=1 bash extensions/outreach/ops/install-codync-outreach-mcp.sh
+# 或在 extensions/outreach 目录内：CODYNC_ENABLE_RETIRED_OUTREACH=1 bash ops/install-codync-outreach-mcp.sh
 python3 ~/.local/bin/codync-outreach-mcp.py --preflight
 ```
 
@@ -168,7 +168,7 @@ extensions/outreach/
 ```bash
 git clone https://github.com/x1han/codync-diy.git
 cd codync-diy
-bash extensions/outreach/ops/install-codync-outreach-mcp.sh
+CODYNC_ENABLE_RETIRED_OUTREACH=1 bash extensions/outreach/ops/install-codync-outreach-mcp.sh
 ```
 
 安装脚本会做这些事：
@@ -187,14 +187,14 @@ bash extensions/outreach/ops/install-codync-outreach-mcp.sh
 
 ### 升级、旧版迁移与回滚
 
-- **正常升级**：重新运行 `bash extensions/outreach/ops/install-codync-outreach-mcp.sh`。安装脚本比较暂存 `SERVER_VERSION` 与已安装 `SERVER_VERSION`；新版本或相同版本允许继续，暂存版本更旧时默认拒绝，避免陈旧目录覆盖已安装版本。
+- **正常升级**：重新运行 `CODYNC_ENABLE_RETIRED_OUTREACH=1 bash extensions/outreach/ops/install-codync-outreach-mcp.sh`。安装脚本比较暂存 `SERVER_VERSION` 与已安装 `SERVER_VERSION`；新版本或相同版本允许继续，暂存版本更旧时默认拒绝，避免陈旧目录覆盖已安装版本。
 - **旧版迁移**：若已安装的是旧部署且 `SERVER_VERSION` 更老（例如旧版记录为 `5.0.0`，公开版本为 `1.0.0`），确认这是从旧部署迁移到本组件后，显式运行：
 
   ```bash
-  bash extensions/outreach/ops/install-codync-outreach-mcp.sh --allow-downgrade
+  CODYNC_ENABLE_RETIRED_OUTREACH=1 bash extensions/outreach/ops/install-codync-outreach-mcp.sh --allow-downgrade
   ```
 
-  脚本会打印 warning 并继续安装 `1.0.0`；不带该参数时仍会拒绝并提示使用 `--allow-downgrade`。`bash extensions/outreach/ops/install-codync-outreach-mcp.sh --help` 查看用法。迁移不会删除旧状态目录；`group_policy.json` 若已存在则不会被覆盖。
+  脚本会打印 warning 并继续安装 `1.0.0`；不带该参数时仍会拒绝并提示使用 `--allow-downgrade`。`CODYNC_ENABLE_RETIRED_OUTREACH=1 bash extensions/outreach/ops/install-codync-outreach-mcp.sh --help` 查看用法。迁移不会删除旧状态目录；`group_policy.json` 若已存在则不会被覆盖。
 - **回滚**：本扩展不修改宿主二进制。回滚到旧部署时，重新部署旧版本文件并运行旧版安装流程，或按下方“卸载与回滚”移除本扩展安装物；MCP 配置备份位于 `~/.gemini/config/mcp_config.json.bak.*`。不要用 `--allow-downgrade` 把陈旧暂存目录当作正常升级来绕过版本检查。
 
 ---

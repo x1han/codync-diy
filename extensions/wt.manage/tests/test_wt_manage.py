@@ -3015,6 +3015,86 @@ class WorktreeCliTests(unittest.TestCase):
             "[skipped] wt.manage (no projects configured)", out2.getvalue()
         )
 
+    def test_core_doctor_wt_advisory_and_strict(self):
+        import hashlib
+
+        fx = Fixture(self)
+        from core import projection
+
+        state_path = fx.home / "diy" / "projections.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        profile_sha = hashlib.sha256(fx.profile_path.read_bytes()).hexdigest()
+        state_path.write_text(
+            json.dumps(
+                {
+                    "schema": "codync-diy/projections/v1",
+                    "profile_sha256": profile_sha,
+                    "manifests": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def run_doctor(wt_result, *, strict=None, connectivity=(0, "ok")):
+            args = SimpleNamespace(
+                profile=str(fx.profile_path),
+                codync_home=str(fx.home),
+                manifests_dir=str(fx.base / "missing-manifests"),
+                local_root=None,
+                builtin_root=None,
+                audit_io=False,
+            )
+            if strict is not None:
+                args.strict_wt = strict
+            fake_wt = SimpleNamespace(
+                doctor_for_profile=lambda *_: wt_result,
+            )
+            out = io.StringIO()
+            with mock.patch.object(
+                projection, "load_wt_manage", return_value=fake_wt
+            ), mock.patch.object(
+                projection, "load_manifests", return_value=[]
+            ), mock.patch.object(
+                projection,
+                "_host_connectivity_check",
+                return_value=connectivity,
+            ), mock.patch.object(
+                projection, "_check_db_schema", return_value=(0, "ok")
+            ), mock.patch.object(
+                projection, "_retired_timer_check", return_value=(0, "retired")
+            ), mock.patch.object(
+                projection, "_timer_check", return_value=(0, "ok")
+            ), mock.patch.object(
+                projection, "_intake_latest_check", return_value=(0, "ok")
+            ):
+                with redirect_stdout(out):
+                    code = projection.command_doctor(args)
+            return code, out.getvalue()
+
+        issue = (1, "projects=1 active_leases=0 issues=1 errors=0")
+        error = (2, "projects=1 active_leases=0 issues=0 errors=1")
+        code, text = run_doctor(issue)
+        self.assertEqual(code, 0, text)
+        self.assertIn("[WARN] wt.manage:", text)
+        self.assertNotIn("[FAIL] wt.manage:", text)
+
+        code, text = run_doctor(issue, strict=True)
+        self.assertEqual(code, 1, text)
+        self.assertIn("[FAIL] wt.manage:", text)
+
+        code, text = run_doctor(error)
+        self.assertEqual(code, 2, text)
+        self.assertIn("[UNDECIDABLE] wt.manage:", text)
+
+        code, text = run_doctor(error, strict=True)
+        self.assertEqual(code, 2, text)
+        self.assertIn("[UNDECIDABLE] wt.manage:", text)
+
+        code, text = run_doctor(issue, connectivity=(1, "token unreadable"))
+        self.assertEqual(code, 1, text)
+        self.assertIn("[FAIL] host-connectivity:", text)
+        self.assertIn("[WARN] wt.manage:", text)
+
 
 @POSIX_ONLY
 class WorktreeClaudeHookTests(unittest.TestCase):

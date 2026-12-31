@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified codync-diy CLI (stdlib only, Python 3.12+).
 
-Verbs: init, doctor, sync, check, status, run, rollback, gc, collab, intake, wt.
+Verbs: init, doctor, sync, check, status, run, rollback, gc, collab, intake, wt, comm.
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="store_true", help="print version and exit")
     sub = parser.add_subparsers(
         dest="command",
-        metavar="{init,doctor,sync,check,status,run,rollback,gc,collab,intake,wt}",
+        metavar="{init,doctor,sync,check,status,run,rollback,gc,collab,intake,wt,comm}",
     )
 
     init_parser = sub.add_parser(
@@ -87,6 +87,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=24,
         help="audit window in hours for --audit-io (1-720, default 24)",
+    )
+    doctor_parser.add_argument(
+        "--strict-wt",
+        action="store_true",
+        help=(
+            "treat wt.manage external-project findings as blocking failures "
+            "(default: advisory WARN; wt.manage tool errors stay blocking)"
+        ),
     )
 
     sync_parser = sub.add_parser(
@@ -245,6 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="team_profile.json path (default: $CODYNC_HOME/diy/team_profile.json)",
     )
     projection.load_wt_manage().add_wt_parser(sub)
+    projection.load_comm_manage().add_comm_parser(sub)
     return parser
 
 
@@ -275,6 +284,8 @@ def main(argv=None) -> int:
             return command_intake_sync(args)
         if args.command == "wt":
             return projection.load_wt_manage().dispatch(args)
+        if args.command == "comm":
+            return projection.load_comm_manage().dispatch(args)
         return handlers[args.command](args)
     except CliError as error:
         codync_home = resolve_codync_home(getattr(args, "codync_home", None))

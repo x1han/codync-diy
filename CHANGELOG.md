@@ -5,6 +5,79 @@
 - Only root semantic tags are released (`v0.2.0` → `v0.3.0` and so on).
 - Components do not get separate git tags; component versions live in `registry.json`.
 
+## 0.8.0 — 2026-12-31
+
+- Hardening release merging the v0.7.1 maintenance calibration with
+  `extensions/comm.manage` 0.2.0:
+  - `doctor --audit-io` `main_chat_heavy_exec` `write_ops` calibration: ignore
+    exact `/dev/null` redirects (`2>/dev/null`, `>/dev/null`, `&>/dev/null`) and
+    `2>&1`, and classify read-only `git tag` forms (`-l`/`--list`/`-n`/`--contains`/
+    `--points-at`/`--format`/`--sort`/`--verify`) as non-mutating while keeping
+    real redirects and tag creation/deletion as write ops; table-driven tests
+    and mutation coverage added.
+  - `doctor` reports `wt.manage` external-project findings (code 1) as
+    `[WARN] wt.manage` advisory without failing default exit code; new
+    `--strict-wt` restores blocking FAIL behavior; `wt.manage` diagnostic/tool
+    errors (code 2) remain blocking. `--strict-wt` help documents the advisory
+    default.
+  - Archived `extensions/outreach/ops/install-codync-outreach-mcp.sh` now
+    requires exact `CODYNC_ENABLE_RETIRED_OUTREACH=1` (guard runs before arg
+    parsing; refusal exits 2 with no side effects); `install-codync-diy.sh`
+    injects the env var only in the explicit `--enable-retired-outreach`
+    branch; legacy profile `outreach` block validation remains, stale
+    `outreach-only` docstrings and USAGE examples updated.
+  - `extensions/comm.manage` 0.2.0 (L6 communication interceptor): hardening
+    of the zero-forwarding Claude Code `PreToolUse` guard for Codync 2.66.1
+    native `mcp__chat__send_message` / `mcp__chat__add_task`:
+    - Rule 3 handles are lightweight syntactic checks only (no disk existence
+      check); only Rule 1 `[file-fallback]` verifies an existing regular file +
+      SHA-256, and fallback paths are not restricted to the bot workspace
+      (`/tmp`, `$CODYNC_HOME/shared/inbox/` valid). Rule 3 `send_message`
+      structured delegation now detects quoted `task_id` keys (`"task_id":`,
+      `'task_id':`, `"taskId":`, `task_id=`), parses balanced embedded JSON
+      objects (string/escape-aware, recursive, decoded escaped paths), rejects
+      placeholder/empty `task_id`, non-meaningful goals and missing handles,
+      and fails closed on malformed JSON with a quoted `task_id`.
+    - Rule 2 `thread:` targets resolve ownership read-only from
+      `$CODYNC_HOME/codync.db` through `core/host.py`
+      `resolve_thread_owner` (`thread_archive`, `parked_threads`, `bots`;
+      group evidence authoritative), then apply the same MBE role-routing and
+      cross-group rules as `bot:`/`group:`. Unresolved/ambiguous/malformed
+      ownership fails closed unless the caller owns the thread or the text has
+      an explicit escalation marker; known cross-group threads have no
+      escalation bypass.
+    - `hook run` hardening: Claude Code Hooks block only on `exit 2`;
+      all `CommError` and unexpected `Exception` during `hook run` become
+      sanitized single-line stderr `exit 2` with no traceback and no leaked
+      exception text; subprocess probes added.
+    - Rule 4 defaults now `cooldown_seconds=0.0`, `dedupe_window_seconds=60.0`,
+      `rate_window_seconds=60.0`, `max_calls_per_window=12`; optional
+      `team_profile.json` `comm` block (schema + `core/profile.py` allowlist/
+      validation on both runtime return paths) overrides defaults and explicit
+      CLI flags override the profile. Rule 4 counts calls that passed the hook,
+      not confirmed host enqueue, with no host-result writeback.
+    - Hook ops: `hook install` embeds `--codync-home <resolved absolute path>`
+      and writes a 0600 timestamped backup via `atomic_exclusive_backup` before
+      modifying existing settings (no backup when new/unchanged); new
+      `hook uninstall` removes only comm.manage PreToolUse entries while
+      preserving AM `am hook-dispatch`/other hooks and config (idempotent,
+      backup before write); read-only `hook status` verifies installed script
+      path, `--bot` profile key, loadable `--profile`/`--manifests-dir`, and
+      matching `--codync-home`, reporting `problems` with exit 1 when
+      missing/invalid.
+    - Minimal best-effort block-count audit at
+      `$CODYNC_HOME/comm.manage/audit.log` (0600 file, 0700 dir, `O_APPEND`,
+      no symlink following, single JSONL line with only
+      `ts`/`caller`/`rule`/`blocked`; no message text/targets/payload; failures
+      never change decisions or emit tracebacks).
+    - Docs/CI/tests: `comm.manage` SPEC/README v0.2.0, `comm hook` CI smoke and
+      comm.manage unit + mutation jobs, wheel content check, 33 offline unit
+      tests and 59/59 mutation coverage.
+  - Test/mutation debt: added `MIRROR_IGNORED_FIELDS` widening mutant,
+    strengthened `sync` no-write-outreach tests (fresh home and existing legacy
+    policy mtime/bytes/no-bak), added wt hook preservation/idempotence mutants,
+    and fixed stale fixture wording in bpc.manage tests.
+
 ## 0.7.0 — 2026-12-30
 
 - Codync 2.66.1 native collaboration adaptation and legacy outreach retirement:

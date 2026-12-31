@@ -29,6 +29,12 @@
 # see examples/team-rules-template.md for an optional reference.
 set -uo pipefail
 
+if [ "${CODYNC_ENABLE_RETIRED_OUTREACH:-}" != "1" ]; then
+  echo "  !! outreach is retired/archived (2026-12-30); this legacy installer is disabled." >&2
+  echo "     Set CODYNC_ENABLE_RETIRED_OUTREACH=1 explicitly to run it (not for production)." >&2
+  exit 2
+fi
+
 ALLOW_DOWNGRADE=0
 usage() {
   cat <<'USAGE'

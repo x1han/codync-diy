@@ -60,8 +60,13 @@ PY
 run_installer() {
   local log="$1"
   shift
+  local enable="${RETIRED_OUTREACH:-0}"
   (
     unset CODYNC_HOME CODYNC_PORT CODYNC_MCP_CONFIG CODYNC_SKILL_DIR
+    unset CODYNC_ENABLE_RETIRED_OUTREACH
+    if [ "$enable" = "1" ]; then
+      export CODYNC_ENABLE_RETIRED_OUTREACH=1
+    fi
     export HOME="$home"
     export PATH="$shim:$PATH"
     export PYTHON=python3
@@ -69,9 +74,34 @@ run_installer() {
   ) >"$log" 2>&1
 }
 
+# 0. Direct invocation without the explicit retired-extension env is blocked.
+set +e
+run_installer "$work/guard.log"
+guard_status=$?
+set -e
+if [ "$guard_status" -ne 2 ]; then
+  echo "!! installer should refuse direct invocation without CODYNC_ENABLE_RETIRED_OUTREACH=1 (got $guard_status)"
+  cat "$work/guard.log"
+  exit 1
+fi
+grep -q "CODYNC_ENABLE_RETIRED_OUTREACH=1" "$work/guard.log" || {
+  echo "!! guard refusal did not name CODYNC_ENABLE_RETIRED_OUTREACH=1"
+  cat "$work/guard.log"
+  exit 1
+}
+if [ -f "$home/.gemini/config/mcp_config.json" ]; then
+  echo "!! guarded refusal wrote mcp_config.json"
+  exit 1
+fi
+grep -q 'SERVER_VERSION = "5.0.0"' "$home/.local/bin/codync-outreach-mcp.py" || {
+  echo "!! guarded refusal changed the installed legacy server"
+  exit 1
+}
+echo "  ok   direct invocation blocked without CODYNC_ENABLE_RETIRED_OUTREACH=1"
+
 # 1. Without --allow-downgrade: refused, legacy install untouched.
 set +e
-run_installer "$work/refuse.log"
+RETIRED_OUTREACH=1 run_installer "$work/refuse.log"
 refuse_status=$?
 set -e
 if [ "$refuse_status" -eq 0 ]; then
@@ -100,7 +130,7 @@ fi
 echo "  ok   legacy 5.0.0 downgrade refused without --allow-downgrade"
 
 # 2. With --allow-downgrade: migration proceeds and installs 1.0.0.
-if ! run_installer "$work/allow.log" --allow-downgrade; then
+if ! RETIRED_OUTREACH=1 run_installer "$work/allow.log" --allow-downgrade; then
   echo "!! installer failed with --allow-downgrade"
   cat "$work/allow.log"
   exit 1
@@ -162,6 +192,8 @@ mkdir -p "$fresh"
 set +e
 (
   unset CODYNC_HOME CODYNC_PORT CODYNC_MCP_CONFIG CODYNC_SKILL_DIR
+  unset CODYNC_ENABLE_RETIRED_OUTREACH
+  export CODYNC_ENABLE_RETIRED_OUTREACH=1
   export HOME="$fresh"
   export PATH="$shim:$PATH"
   export PYTHON=python3

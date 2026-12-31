@@ -4451,7 +4451,7 @@ class RuleMarkerTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 text = out.read_text(encoding="utf-8")
                 self.assertIn("WHEN local task -> DO local winner.", text)
-                self.assertNotIn("WHEN tasked -> DO execute+report outcome.", text)
+                self.assertNotIn("WHEN tasked -> DO execute; report outcome.", text)
                 self.assertNotIn("bpc.manage:rule", text)
                 self.assertEqual(text.count("local task"), 1)
 
@@ -4462,7 +4462,7 @@ class RuleMarkerTests(unittest.TestCase):
             self._core(
                 "dup-identical",
                 [
-                    "- WHEN tasked -> DO execute+report outcome. "
+                    "- WHEN tasked -> DO execute; report outcome. "
                     "<!-- bpc.manage:rule id=worker.task -->"
                 ],
             ),
@@ -4475,7 +4475,7 @@ class RuleMarkerTests(unittest.TestCase):
         proc = run_cli(ws.compile_args("build") + ["--out", str(out)])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         text = out.read_text(encoding="utf-8")
-        self.assertEqual(text.count("WHEN tasked -> DO execute+report outcome."), 1)
+        self.assertEqual(text.count("WHEN tasked -> DO execute; report outcome."), 1)
         self.assertNotIn("bpc.manage:rule", text)
 
         # Identical rule id/body across two local contributors also dedupes.

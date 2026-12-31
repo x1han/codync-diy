@@ -92,6 +92,7 @@ jobs:
           ./codync-diy --help >/dev/null
           python3 -m tools.cli --version
           python3 -m tools.cli --help >/dev/null
+          ./codync-diy comm --help >/dev/null
 
       - name: Run root tests
         shell: bash
@@ -116,6 +117,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s extensions/wt.manage/tests -v
+
+      - name: Run comm.manage tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s extensions/comm.manage/tests -v
 
       - name: Run outreach tests
         shell: bash
@@ -167,6 +174,9 @@ jobs:
               "extensions/bpc.manage/templates/roles/worker.md",
               "extensions/wt.manage/wt_manage.py",
               "extensions/wt.manage/README.md",
+              "extensions/comm.manage/comm_manage.py",
+              "extensions/comm.manage/README.md",
+              "extensions/comm.manage/SPEC.md",
               "extensions/outreach/codync-outreach-mcp.py",
               "extensions/outreach/codync-outreach-deliver.py",
               "extensions/outreach/codync-outreach-room.py",
@@ -209,11 +219,12 @@ jobs:
           cd "$smoke"
           cli="$target/bin/codync-diy"
           version="$("$cli" --version)"
-          test "$version" = "codync-diy 0.7.0"
+          test "$version" = "codync-diy 0.8.0"
           "$cli" init --codync-home "$home"
           test -f "$home/diy/team_profile.json"
           "$cli" run --help >/dev/null
           "$cli" wt --help >/dev/null
+          "$cli" comm --help >/dev/null
           "$cli" run validate-profile --profile "$home/diy/team_profile.json"
           cat > "$smoke/manifest.json" <<'JSON'
           {
@@ -338,3 +349,17 @@ jobs:
         run: |
           set -euo pipefail
           python3 extensions/wt.manage/tests/mutation-wt-manage.py
+
+  mutation-comm-manage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run comm.manage mutation harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 extensions/comm.manage/tests/mutation-comm-manage.py
